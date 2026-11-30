@@ -613,7 +613,7 @@ class workflow(_Config):
     """Skip re-scaling dwi scans to have matching b=0 intensities."""
     output_spaces = None
     """Canonical ``--output-spaces`` tokens, as a list of strings. ``None`` means the
-    default, ``acpc:res-nativemin``."""
+    default, ``acpc:res-nativemin MNI152NLin2009cAsym``."""
     write_jacobian_4d = False
     """Write the Jacobian intensity modulation as one map per DWI volume instead of
     its mean over volumes."""
