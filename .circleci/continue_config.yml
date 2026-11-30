@@ -171,9 +171,13 @@ jobs:
     steps:
       - checkout:
           path: /tmp/src/qsiprep
+      # The deps key covers every file that goes into the test image other than the
+      # application code, which tests mount from the checkout: Dockerfile (including
+      # the BASE_IMAGE tag), pixi.lock, and the scripts Dockerfile runs. Dockerfile.base
+      # is covered through the BASE_IMAGE tag, which must change with it (checked below).
       - restore_cache:
           keys:
-            - build-v6-deps-{{ checksum "Dockerfile" }}-{{ checksum "pixi.lock" }}
+            - build-v7-deps-{{ checksum "Dockerfile" }}-{{ checksum "pixi.lock" }}-{{ checksum "scripts/fetch_templates.py" }}
       - run: *docker_auth
       - run: *setup_docker_registry
       - run:
@@ -194,6 +198,32 @@ jobs:
               echo "No successful cached image prep for current Docker inputs; rebuilding test image."
               echo "BUILD_TEST_IMAGE=1" >> "$BASH_ENV"
             fi
+      - run:
+          name: Check that Dockerfile.base changes bump the base image tag
+          command: |
+            # The base image is rebuilt only when its tag is missing from Docker Hub,
+            # and the test image cache is keyed on Dockerfile, which holds the tag.
+            # An edit to Dockerfile.base without a new tag would silently reuse both.
+            if [[ "${CIRCLE_BRANCH:-}" == "main" || -n "${CIRCLE_TAG:-}" ]]; then
+              echo "Not a pull request branch; skipping."
+              exit 0
+            fi
+            if ! git fetch --quiet origin main; then
+              echo "Could not fetch origin/main; skipping the base image tag check."
+              exit 0
+            fi
+            MERGE_BASE="$(git merge-base HEAD origin/main)"
+            if git diff --quiet "$MERGE_BASE" HEAD -- Dockerfile.base; then
+              echo "Dockerfile.base is unchanged."
+              exit 0
+            fi
+            OLD_BASE_IMAGE="$(git show "$MERGE_BASE:Dockerfile" | grep "BASE_IMAGE=" | head -1 | cut -d= -f2)"
+            if [[ "$OLD_BASE_IMAGE" == "$BASE_IMAGE" ]]; then
+              echo "Dockerfile.base changed, but BASE_IMAGE in Dockerfile is still $BASE_IMAGE."
+              echo "Bump its date tag so the base image is rebuilt and the test image cache is not reused."
+              exit 1
+            fi
+            echo "Dockerfile.base changed and BASE_IMAGE moved from $OLD_BASE_IMAGE to $BASE_IMAGE."
       - run:
           name: Build base Docker image if needed
           no_output_timeout: 90m
@@ -234,10 +264,12 @@ jobs:
                 fi
               done && [ "$e" -eq "0" ]
             }
+            # A pennlinc/qsiprep:test image already on this machine is never reused:
+            # docker layer caching can leave one from any earlier run, of any branch.
+            # The cached registry image matches the deps cache key, and pulling it skips
+            # the layers the machine already has.
             if [[ "$BUILD_TEST_IMAGE" == "1" || "$BASE_WAS_BUILT" == "1" ]]; then
               build_test_image_with_retry
-            elif docker image inspect pennlinc/qsiprep:test > /dev/null 2>&1; then
-              echo "Reusing existing local test image (no Dockerfile/pixi/base-triggered rebuild required)."
             elif docker pull localhost:5000/qsiprep-test; then
               docker tag localhost:5000/qsiprep-test pennlinc/qsiprep:test
               echo "Reusing cached test image from local registry (no Dockerfile/pixi/base-triggered rebuild required)."
@@ -355,7 +387,7 @@ jobs:
             - /tmp/docker
             - /tmp/images
       - save_cache:
-          key: build-v6-deps-{{ checksum "Dockerfile" }}-{{ checksum "pixi.lock" }}
+          key: build-v7-deps-{{ checksum "Dockerfile" }}-{{ checksum "pixi.lock" }}-{{ checksum "scripts/fetch_templates.py" }}
           paths:
             - /tmp/docker
             - /tmp/images
