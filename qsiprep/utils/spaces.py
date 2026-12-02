@@ -42,8 +42,14 @@ NATIVE_FRAMES = (ANAT, DWIREF)
 DWI_SPACES = (ACPC, *NATIVE_FRAMES)
 #: The resolution a DWI space gets when it names none.
 DEFAULT_DWI_RESOLUTION = 'nativemin'
+#: The DWI space written when --output-spaces is not given.
+DEFAULT_DWI_OUTPUT_SPACE = f'{ACPC}:res-{DEFAULT_DWI_RESOLUTION}'
+#: The template whose transforms are written when --output-spaces is not given, and that
+#: anchors AC-PC alignment when no infant template is requested. QSIRecon needs its
+#: transforms for atlases and template-space scalar maps.
+DEFAULT_TEMPLATE = 'MNI152NLin2009cAsym'
 #: What --output-spaces means when it is not given.
-DEFAULT_OUTPUT_SPACES = (f'{ACPC}:res-{DEFAULT_DWI_RESOLUTION}',)
+DEFAULT_OUTPUT_SPACES = (DEFAULT_DWI_OUTPUT_SPACE, DEFAULT_TEMPLATE)
 VALID_KEYS = ('res', 'cohort')
 
 _MM_RE = re.compile(r'^(?P<sizes>[0-9p]+(?:x[0-9p]+){0,2})mm$')
@@ -463,7 +469,7 @@ def format_zooms(zooms) -> str:
     return ' x '.join(f'{float(value):g}' for value in zooms) + ' mm'
 
 
-DEFAULT_ANCHOR = 'MNI152NLin2009cAsym'
+DEFAULT_ANCHOR = DEFAULT_TEMPLATE
 #: Templates that make ACPC alignment infant-appropriate, most specific first.
 INFANT_ANCHORS = ('MNIInfant', 'UNCInfant')
 

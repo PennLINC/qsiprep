@@ -109,7 +109,7 @@ New options
   ``res-nativemin`` or ``res-nativemax``), and any number of TemplateFlow
   template spaces for the transforms and anatomical derivatives, with
   ``cohort-auto`` age-based cohort selection (:ref:`output_spaces_ref`). It is
-  optional and defaults to ``acpc:res-nativemin``.
+  optional and defaults to ``acpc:res-nativemin MNI152NLin2009cAsym``.
 * ``--hmc-method tortoise`` and ``--diffprep-config``: TORTOISE DIFFPREP
   head motion and eddy-current correction (:doc:`methods/hmc_tortoise`).
 * ``--sdc-method``: ``topup``, ``drbuddi`` or ``topup+drbuddi`` for reverse
@@ -177,7 +177,8 @@ Behavior changes
   FUGUE.
 * **SHORELine is deprecated** and prints a removal notice.
 * **Output resolution.** Without ``--output-spaces`` the preprocessed DWI is
-  written at ``acpc:res-nativemin``, the smallest voxel dimension of each
+  written at ``acpc:res-nativemin`` (with the ``MNI152NLin2009cAsym``
+  transforms), the smallest voxel dimension of each
   output's own runs, and named ``space-ACPC_res-nativemin``. Every output on a
   DWI grid carries its ``res-`` entity, even with one resolution, so `QSIRecon`_
   must select ACPC outputs by ``res-``. ``res-native``, the runs' own voxel
