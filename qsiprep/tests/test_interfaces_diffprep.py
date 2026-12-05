@@ -1280,7 +1280,6 @@ def test_drbuddi_keeps_its_up_down_rigid(tmp_path):
     for sloppy in (True, False):
         cmd = DRBUDDI(sloppy=sloppy, **common).cmdline
         assert '--DRBUDDI_disable_initial_rigid' not in cmd
-        assert '--DRBUDDI_start_with_diffeomorphic_for_rigid_reg' not in cmd
 
     assert DRBUDDI(sloppy=True, **common).cmdline.count('--DRBUDDI_stage') == 4
     assert '--DRBUDDI_stage' not in DRBUDDI(sloppy=False, **common).cmdline
@@ -1294,7 +1293,6 @@ def test_drbuddi_keeps_its_up_down_rigid(tmp_path):
             config.execution.sloppy = sloppy
             wf = _build(groups, t2w_sdc=False, name=f'up_down_rigid_{sloppy}')
             node = wf.get_node('drbuddi_sdc_wf.drbuddi')
-            assert not isdefined(node.inputs.start_with_diffeomorphic_for_rigid_reg)
             assert not isdefined(node.inputs.disable_initial_rigid)
     finally:
         config.execution.sloppy = False

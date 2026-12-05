@@ -445,16 +445,6 @@ class _DRBUDDIInputSpec(TORTOISEInputSpec):
         "registration to the blip-up b=0 that precedes DRBUDDI's diffeomorphic stages. "
         'The structural images are still rigidly registered. Default: False',
     )
-    start_with_diffeomorphic_for_rigid_reg = traits.Bool(
-        False,
-        argstr='--DRBUDDI_start_with_diffeomorphic_for_rigid_reg',
-        desc='DRBUDDI performs an initial registration between the up and down data. '
-        'This registration starts with rigid, followed by a quick diffeomorphic '
-        'and finalized by another rigid. This parameter, when set to 1 disables '
-        'the very initial rigid registration and starts with the quick diffemorphic. '
-        'This is helpful with VERY DISTORTED data, for which the initial rigid '
-        'registration is problematic. Default: False',
-    )
     estimate_learning_rate_per_iteration = traits.Bool(
         False,
         argstr='--DRBUDDI_estimate_LR_per_iteration %d',
