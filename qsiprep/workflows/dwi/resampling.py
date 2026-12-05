@@ -125,7 +125,8 @@ def init_dwi_trans_wf(
         DWI series NIfTI file
         Used to recover original information lost during processing
     hmc_xforms
-        List of affine transforms aligning each volume to ``ref_image`` in ITK format
+        Per-volume head motion transforms (affines, or DIFFPREP's displacement fields)
+        aligning each volume to ``ref_image``, in ITK format
     fieldwarps
         a :abbr:`DFM (displacements field map)` in ITK format
     gradwarp_field

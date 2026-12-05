@@ -1,6 +1,7 @@
 """Construction tests for the gradwarp workflow and its wiring."""
 
 import inspect
+import json
 
 import pytest
 
@@ -272,20 +273,30 @@ def test_is_displacement_field_covers_every_accepted_extension(gradient_file, ex
 
 # --- Backend-specific resampling boilerplate ---------------------------------
 #
-# eddy and DIFFPREP write out motion/eddy-corrected volumes before qsiprep's
-# final resampling, so the composed chain carries no HMC transform at all.
-# Claiming a single raw-to-final interpolation there would be a methods-section
-# error.
+# eddy, and DIFFPREP under extra arguments that keep its corrected series as the
+# output, write out motion/eddy-corrected volumes before qsiprep's final
+# resampling, so the composed chain carries no HMC transform at all. Claiming a
+# single raw-to-final interpolation there would be a methods-section error.
+
+
+def _diffprep_config(tmp_path, monkeypatch, extra_args):
+    path = tmp_path / 'diffprep.json'
+    path.write_text(json.dumps({'extra_args': extra_args}))
+    monkeypatch.setattr(config.workflow, 'diffprep_config', str(path))
 
 
 @pytest.mark.parametrize('warp_dim', ['3D', '1D'])
-@pytest.mark.parametrize(('hmc_method', 'backend'), [('eddy', '`eddy`'), ('tortoise', 'DIFFPREP')])
+@pytest.mark.parametrize(
+    ('hmc_method', 'extra_args', 'backend'),
+    [('eddy', [], '`eddy`'), ('tortoise', ['--s2v', '1'], 'DIFFPREP')],
+)
 def test_boilerplate_does_not_claim_single_resampling_for_preresampling_backends(
-    hmc_method, backend, warp_dim
+    tmp_path, monkeypatch, hmc_method, extra_args, backend, warp_dim
 ):
     from qsiprep.workflows.dwi.gradwarp import gradwarp_boilerplate
 
     config.workflow.hmc_method = hmc_method
+    _diffprep_config(tmp_path, monkeypatch, extra_args)
     text = gradwarp_boilerplate(warp_dim)
 
     assert 'resampled only once' not in text
@@ -305,6 +316,20 @@ def test_boilerplate_claims_single_resampling_for_transform_preserving_backends(
 
     assert 'resampled only once' in text
     assert '`eddy`' not in text
+    assert 'DIFFPREP' not in text
+
+
+@pytest.mark.parametrize('warp_dim', ['3D', '1D'])
+def test_boilerplate_claims_single_resampling_when_diffprep_transforms_are_deferred(
+    tmp_path, monkeypatch, warp_dim
+):
+    from qsiprep.workflows.dwi.gradwarp import gradwarp_boilerplate
+
+    config.workflow.hmc_method = 'tortoise'
+    _diffprep_config(tmp_path, monkeypatch, [])
+    text = gradwarp_boilerplate(warp_dim)
+
+    assert 'resampled only once' in text
     assert 'DIFFPREP' not in text
 
 

@@ -26,6 +26,7 @@ from nipype.interfaces.base import (
 from nipype.utils.filemanip import fname_presuffix
 from niworkflows.viz.utils import compose_view, cuts_from_bbox
 
+from ..utils.jacobian import okan_displacement_field
 from ..utils.versions import tortoise_version, versioned
 from ..viz.utils import plot_denoise
 from .denoise import (
@@ -443,16 +444,6 @@ class _DRBUDDIInputSpec(TORTOISEInputSpec):
         desc='Use the blip-down b=0 as given: skip the rigid + diffeomorphic + rigid '
         "registration to the blip-up b=0 that precedes DRBUDDI's diffeomorphic stages. "
         'The structural images are still rigidly registered. Default: False',
-    )
-    start_with_diffeomorphic_for_rigid_reg = traits.Bool(
-        False,
-        argstr='--DRBUDDI_start_with_diffeomorphic_for_rigid_reg',
-        desc='DRBUDDI performs an initial registration between the up and down data. '
-        'This registration starts with rigid, followed by a quick diffeomorphic '
-        'and finalized by another rigid. This parameter, when set to 1 disables '
-        'the very initial rigid registration and starts with the quick diffemorphic. '
-        'This is helpful with VERY DISTORTED data, for which the initial rigid '
-        'registration is problematic. Default: False',
     )
     estimate_learning_rate_per_iteration = traits.Bool(
         False,
@@ -1012,10 +1003,47 @@ _DIFFPREP_MIN_VOLUMES = 20
 _DIFFPREP_MIN_TENSOR_VOLUMES = 15
 #: Extra arguments that change any of the above, which the text cannot follow
 _DIFFPREP_SETTINGS_ARGS = ('--s2v', '--repol', '--niter', '--dti_bval', '--hardi_bval')
+#: Extra arguments under which DIFFPREP's input, resampled through its transforms, is not its
+#: corrected series: slice-to-volume correction regrids each slice from scattered points, and
+#: ``--denoising for_reg`` with Gibbs removal rewrites the input after DIFFPREP read it. Outlier
+#: replacement is not among them: it happens in the input, which DIFFPREP writes
+#: (``_native_repol.nii``). Nor is ``--drift``: TORTOISE only fits it after DIFFPREP and scales
+#: its own final output, which QSIPrep does not use. ``--rot_eddy_center`` is refused in
+#: extra_args by ``load_diffprep_config``.
+_DIFFPREP_RESAMPLING_ARGS = ('--s2v', '--denoising')
+
+#: The point each ``rot_eddy_center`` puts at the origin of DIFFPREP's frame, which its
+#: rotations and eddy-current polynomial are centered on. TORTOISE's help describes
+#: ``center_slice`` as (0, 0, center slice), but ``DIFFPREP::ChangeImageHeaderToDP`` computes
+#: it as the center voxel, and so does :func:`qsiprep.utils.jacobian._okan_coordinate_frame`.
+DIFFPREP_CENTER_TEXT = {
+    'isocenter': 'the scanner isocenter',
+    'center_voxel': 'the center voxel of the image',
+    'center_slice': (
+        'the center voxel of the image (the "center_slice" setting, which DIFFPREP computes '
+        'as the center voxel)'
+    ),
+}
+
+
+def defer_diffprep_resampling(extra_args):
+    """Whether the output can be resampled from DIFFPREP's input through its transforms.
+
+    Otherwise it is resampled from DIFFPREP's corrected series. Any of
+    :data:`_DIFFPREP_RESAMPLING_ARGS` turns this off, whatever its value: falling back costs
+    only an interpolation.
+    """
+    return not set(' '.join(extra_args or ()).split()).intersection(_DIFFPREP_RESAMPLING_ARGS)
 
 
 def generate_diffprep_boilerplate(
-    correction_mode, run_bvals=None, b0_id=-1, is_human_brain=True, niter=None, extra_args=()
+    correction_mode,
+    run_bvals=None,
+    b0_id=-1,
+    is_human_brain=True,
+    niter=None,
+    extra_args=(),
+    rot_eddy_center='isocenter',
 ):
     """Generate methods boilerplate describing the DIFFPREP HMC backend.
 
@@ -1028,7 +1056,7 @@ def generate_diffprep_boilerplate(
     """
     # The transform always has 24 parameters, but only those switched on in the
     # mode's settings/mecc_settings/<mode>.mec optimization_flags are estimated:
-    # 6 rigid (rigid.mec), 14 (quadratic.mec), 21 (cubic.mec). The last three, the
+    # 6 (motion.mec), 14 (quadratic.mec), 21 (cubic.mec). The last three, the
     # isocenter, never are.
     mode_desc = {
         'motion': ('rigid head motion only', 'The transform was rigid-body, with 6 parameters.'),
@@ -1072,10 +1100,14 @@ def generate_diffprep_boilerplate(
         refined = refined.pop() if len(refined) == 1 else None
 
     tortoise = versioned('*TORTOISE*', tortoise_version())
+    centered = 'The rotations'
+    if correction_mode != 'motion':
+        centered += ' and the eddy-current polynomial'
     desc = (
         f'\n\nHead motion was corrected with DIFFPREP from {tortoise} [@tortoisev4] in its '
         f'"{correction_mode}" mode, which corrects {corrects}. DIFFPREP registered each volume '
-        f'to {reference}. {transform}'
+        f'to {reference}. {transform} {centered} were centered on '
+        f'{DIFFPREP_CENTER_TEXT[rot_eddy_center]}.'
     )
     basis = ' The MAP-MRI basis is an anisotropic SHORE basis aligned to and scaled by the tensor.'
     if refined is True:
@@ -1108,7 +1140,20 @@ def generate_diffprep_boilerplate(
             'volumes) '
             f'and registered each volume again to the image the models predicted.{basis}'
         )
-    return desc + ' The b-matrix was rotated with the estimated motion.\n\n'
+    desc += ' The b-matrix was rotated with the estimated motion.'
+    if defer_diffprep_resampling(extra_args):
+        desc += (
+            " The output was not resampled from DIFFPREP's corrected series: each volume, "
+            "with any outliers DIFFPREP replaced, was resampled once, with DIFFPREP's "
+            'transform applied as a displacement field in the final resampling.'
+        )
+    else:
+        desc += (
+            ' Because the extra TORTOISE arguments can change the correction beyond these '
+            "transforms, the output was resampled from DIFFPREP's corrected series, so the "
+            'volumes were interpolated twice.'
+        )
+    return desc + '\n\n'
 
 
 def _count_b0s(bvals):
@@ -1236,7 +1281,9 @@ class _DIFFPREPInputSpec(TORTOISEInputSpec):
         'center_slice',
         usedefault=True,
         argstr='--rot_eddy_center %s',
-        desc='Rotation and eddy-currents center.',
+        desc='Rotation and eddy-current center (see DIFFPREP_CENTER_TEXT: "center_slice" is '
+        'the center voxel). QSIPrep applies the transforms about the same center, so this '
+        'must also go to DIFFPREPDisplacementFields and OkanQuadraticJacobian.',
     )
     niter = traits.Int(
         argstr='--niter %d',
@@ -1263,6 +1310,11 @@ class _DIFFPREPOutputSpec(TraitedSpec):
     transformations_file = File(
         exists=True,
         desc='Per-volume 24-parameter Okan-quadratic transforms as written by DIFFPREP.',
+    )
+    uncorrected_dwi_file = File(
+        exists=True,
+        desc='The series DIFFPREP resampled into its corrected series: what it read, with the '
+        'outliers it replaced when --repol replaced any.',
     )
 
 
@@ -1301,11 +1353,6 @@ class DIFFPREP(TORTOISECommandLine):
         # bmtxt_file and json_file are passed via sibling-stem lookup, not argstr
         if name in ('bmtxt_file', 'json_file'):
             return ''
-        # TORTOISEProcess documents "-c motion", but each mode loads
-        # settings/mecc_settings/<mode>.mec and there is no motion.mec, so it falls
-        # back to quadratic without an error. rigid.mec is its rigid-only setting.
-        if name == 'correction_mode' and value == 'motion':
-            return '-c rigid'
         return super()._format_arg(name, spec, value)
 
     def _parse_inputs(self, skip=None):
@@ -1344,6 +1391,19 @@ class DIFFPREP(TORTOISECommandLine):
         # Motion+eddy output, in the input's own grid.
         outputs['corrected_dwi_file'] = proc_base + '_moteddy.nii'
         outputs['corrected_bmtxt_file'] = proc_base + '_moteddy.bmtxt'
+        # TORTOISE's denoising and Gibbs removal, when extra_args turn them on, edit this
+        # copy in place, so it is what DIFFPREP read rather than the input. Outlier
+        # replacement without s2v resamples a copy with the outliers replaced instead.
+        repol = proc_base + '_native_repol.nii'
+        replaced = op.exists(proc_base + '_native_inclusion.nii')
+        s2v = op.exists(proc_base + '_s2v_transformations.txt')
+        if replaced and not s2v and not op.exists(repol):
+            raise RuntimeError(
+                f'DIFFPREP replaced outliers but did not write {repol}, the series it resampled. '
+                'This TORTOISE predates that output, so QSIPrep cannot apply its transforms '
+                'to the replaced volumes; use the TORTOISE in the QSIPrep image.'
+            )
+        outputs['uncorrected_dwi_file'] = repol if op.exists(repol) else proc_base + '.nii'
         return outputs
 
 
@@ -1447,9 +1507,9 @@ class DIFFPREPSplitOutputs(SimpleInterface):
     """Split TORTOISE's corrected 4D DWI + 6-col bmatrix into per-volume files.
 
     The outputs match the qsiprep contract: per-volume dwi/bval/bvec triples plus a
-    list of identity ITK transforms (DIFFPREP has already baked the motion+eddy
-    correction into the volumes, so downstream apply-transform nodes must be
-    no-ops).
+    list of identity ITK transforms, as the motion and eddy-current correction is
+    already in the volumes. The volumes and identities are the output only when
+    :func:`defer_diffprep_resampling` is False.
     """
 
     input_spec = _DIFFPREPSplitOutputsInputSpec
@@ -1509,6 +1569,76 @@ class DIFFPREPSplitOutputs(SimpleInterface):
         self._results['bval_files'] = per_vol_bvals
         self._results['b0_indices'] = b0_indices
         self._results['forward_transforms'] = forward_transforms
+        return runtime
+
+
+class _DIFFPREPDisplacementFieldsInputSpec(BaseInterfaceInputSpec):
+    dwi_file = File(
+        exists=True,
+        mandatory=True,
+        desc='the series DIFFPREP resampled (DIFFPREP.uncorrected_dwi_file)',
+    )
+    transformations_file = File(
+        exists=True, mandatory=True, desc="DIFFPREP's per-volume transforms of that series"
+    )
+    rot_eddy_center = traits.Enum(
+        'isocenter',
+        'center_voxel',
+        'center_slice',
+        usedefault=True,
+        desc='the rotation and eddy-current center DIFFPREP ran with; any other center '
+        'misplaces every moved volume',
+    )
+
+
+class _DIFFPREPDisplacementFieldsOutputSpec(TraitedSpec):
+    dwi_files = OutputMultiObject(File(exists=True), desc='the uncorrected volumes')
+    forward_transforms = OutputMultiObject(
+        File(exists=True), desc="each volume's transform as an ITK displacement field"
+    )
+
+
+class DIFFPREPDisplacementFields(SimpleInterface):
+    """Split the series DIFFPREP resampled, and write each volume's transform as a field.
+
+    ``antsApplyTransforms`` with a volume's field reproduces DIFFPREP's resampling of that
+    volume, so the field can go into the final resampling in place of DIFFPREP's corrected
+    volume and an identity transform.
+    """
+
+    input_spec = _DIFFPREPDisplacementFieldsInputSpec
+    output_spec = _DIFFPREPDisplacementFieldsOutputSpec
+
+    def _run_interface(self, runtime):
+        img = nb.load(self.inputs.dwi_file)
+        rows = _read_okan_transformations(self.inputs.transformations_file)
+        data = np.asanyarray(img.dataobj).reshape(img.shape[:3] + (-1,))
+        if len(rows) != data.shape[3]:
+            raise ValueError(
+                f'{len(rows)} DIFFPREP transforms for the {data.shape[3]} volumes of '
+                f'{self.inputs.dwi_file}'
+            )
+
+        dwi_files, fields = [], []
+        for vol, row in enumerate(rows):
+            dwi_file = op.join(runtime.cwd, f'diffprep_input_{vol:04d}.nii.gz')
+            vol_img = nb.Nifti1Image(data[..., vol].astype('float32'), img.affine, img.header)
+            vol_img.set_data_dtype('float32')
+            vol_img.to_filename(dwi_file)
+            dwi_files.append(dwi_file)
+
+            field = okan_displacement_field(
+                row, img.shape[:3], img.affine, self.inputs.rot_eddy_center
+            )
+            # ITK reads a displacement field as a 5D vector image: x, y, z, time, component.
+            # Uncompressed, as gzip saves little on smooth float fields and slows every read.
+            field_img = nb.Nifti1Image(field[..., np.newaxis, :].astype('float32'), img.affine)
+            field_img.header.set_intent('vector')
+            fields.append(op.join(runtime.cwd, f'diffprep_warp_{vol:04d}.nii'))
+            field_img.to_filename(fields[-1])
+
+        self._results['dwi_files'] = dwi_files
+        self._results['forward_transforms'] = fields
         return runtime
 
 
@@ -1667,6 +1797,12 @@ class _ConcatenateDIFFPREPGroupsInputSpec(BaseInterfaceInputSpec):
     group2_dwi_file = File(exists=True, mandatory=True)
     group2_bmtxt_file = File(exists=True, mandatory=True)
     group2_transformations_file = File(exists=True, mandatory=True)
+    group1_uncorrected_dwi_file = File(
+        exists=True, requires=['group2_uncorrected_dwi_file'], desc='the series DIFFPREP read'
+    )
+    group2_uncorrected_dwi_file = File(
+        exists=True, requires=['group1_uncorrected_dwi_file'], desc='the series DIFFPREP read'
+    )
     group_assignments = traits.List(
         traits.Int(),
         mandatory=True,
@@ -1679,6 +1815,7 @@ class _ConcatenateDIFFPREPGroupsOutputSpec(TraitedSpec):
     corrected_dwi_file = File(exists=True)
     corrected_bmtxt_file = File(exists=True)
     transformations_file = File(exists=True)
+    uncorrected_dwi_file = File(desc='only when both uncorrected series were given')
 
 
 class ConcatenateDIFFPREPGroups(SimpleInterface):
@@ -1691,85 +1828,89 @@ class ConcatenateDIFFPREPGroups(SimpleInterface):
     reconciling those two spaces is exactly DRBUDDI's job. This node only
     restores the per-volume order (so ``original_files`` still lines up with the
     recombined series that DRBUDDI re-splits) and stitches the rotated bmatrix
-    and per-volume transforms to match. The emitted triple is a drop-in for a
-    single DIFFPREP node's ``corrected_dwi_file`` / ``corrected_bmtxt_file`` /
-    ``transformations_file``, so every downstream node is unchanged.
+    and per-volume transforms to match. The outputs are a drop-in for a single
+    DIFFPREP node's, so every downstream node is unchanged.
     """
 
     input_spec = _ConcatenateDIFFPREPGroupsInputSpec
     output_spec = _ConcatenateDIFFPREPGroupsOutputSpec
 
     def _run_interface(self, runtime):
-        assignments = self.inputs.group_assignments
+        inputs = self.inputs
+        # Each position of the original order takes the next volume of its group, which
+        # handles interleaved groups, not just contiguous plus-then-minus blocks.
+        taken = {1: 0, 2: 0}
+        order = []
+        for group_id in inputs.group_assignments:
+            order.append((group_id, taken[group_id]))
+            taken[group_id] += 1
 
-        img1 = nb.load(self.inputs.group1_dwi_file)
-        img2 = nb.load(self.inputs.group2_dwi_file)
-        data1 = np.asanyarray(img1.dataobj)
-        data2 = np.asanyarray(img2.dataobj)
-        if data1.ndim < 4:
-            data1 = data1[..., np.newaxis]
-        if data2.ndim < 4:
-            data2 = data2[..., np.newaxis]
-        if data1.shape[:3] != data2.shape[:3]:
-            raise ValueError(
-                'The two per-direction DIFFPREP outputs are on different voxel '
-                f'grids ({data1.shape[:3]} vs {data2.shape[:3]}); they must share '
-                'a grid to be recombined into one series.'
+        bmats, xfs = {}, {}
+        for group_id in (1, 2):
+            bmats[group_id] = np.atleast_2d(
+                np.loadtxt(getattr(inputs, f'group{group_id}_bmtxt_file'))
             )
-
-        bmat1 = np.atleast_2d(np.loadtxt(self.inputs.group1_bmtxt_file))
-        bmat2 = np.atleast_2d(np.loadtxt(self.inputs.group2_bmtxt_file))
-        xf1 = _read_okan_transformations(self.inputs.group1_transformations_file)
-        xf2 = _read_okan_transformations(self.inputs.group2_transformations_file)
-
-        counts = {
-            1: (data1.shape[3], bmat1.shape[0], len(xf1)),
-            2: (data2.shape[3], bmat2.shape[0], len(xf2)),
-        }
-        for group_id, (n_dwi, n_bmat, n_xf) in counts.items():
-            n_expected = assignments.count(group_id)
-            if not n_dwi == n_bmat == n_xf == n_expected:
+            xfs[group_id] = _read_okan_transformations(
+                getattr(inputs, f'group{group_id}_transformations_file')
+            )
+            n_bmat, n_xf = len(bmats[group_id]), len(xfs[group_id])
+            if not n_bmat == n_xf == taken[group_id]:
                 raise ValueError(
                     f'group {group_id} DIFFPREP outputs disagree on volume count: '
-                    f'dwi={n_dwi}, bmtxt={n_bmat}, transforms={n_xf}, '
-                    f'assignments={n_expected}.'
+                    f'bmtxt={n_bmat}, transforms={n_xf}, assignments={taken[group_id]}.'
                 )
 
-        # Walk the original order, pulling the next available volume/row from
-        # whichever group each position belongs to. Handles interleaved groups,
-        # not just contiguous plus-then-minus blocks.
-        sources = {
-            1: {'data': data1, 'bmat': bmat1, 'xf': xf1},
-            2: {'data': data2, 'bmat': bmat2, 'xf': xf2},
-        }
-        cursors = {1: 0, 2: 0}
-        out_vols = []
-        out_bmat = []
-        out_xf = []
-        for group_id in assignments:
-            src = sources[group_id]
-            k = cursors[group_id]
-            out_vols.append(src['data'][..., k])
-            out_bmat.append(src['bmat'][k])
-            out_xf.append(src['xf'][k])
-            cursors[group_id] = k + 1
-
-        corrected_dwi = op.join(runtime.cwd, 'diffprep_rpe_corrected.nii.gz')
-        combined = np.stack(out_vols, axis=-1).astype('float32')
-        combined_img = nb.Nifti1Image(combined, img1.affine, img1.header)
-        combined_img.set_data_dtype('float32')
-        combined_img.to_filename(corrected_dwi)
+        self._results['corrected_dwi_file'] = _interleave_series(
+            inputs.group1_dwi_file,
+            inputs.group2_dwi_file,
+            order,
+            op.join(runtime.cwd, 'diffprep_rpe_corrected.nii.gz'),
+        )
+        if isdefined(inputs.group1_uncorrected_dwi_file):
+            self._results['uncorrected_dwi_file'] = _interleave_series(
+                inputs.group1_uncorrected_dwi_file,
+                inputs.group2_uncorrected_dwi_file,
+                order,
+                op.join(runtime.cwd, 'diffprep_rpe_uncorrected.nii.gz'),
+            )
 
         corrected_bmtxt = op.join(runtime.cwd, 'diffprep_rpe_corrected.bmtxt')
-        np.savetxt(corrected_bmtxt, np.vstack(out_bmat), fmt='%.10g')
+        np.savetxt(corrected_bmtxt, np.vstack([bmats[g][k] for g, k in order]), fmt='%.10g')
+        self._results['corrected_bmtxt_file'] = corrected_bmtxt
 
         transforms_file = op.join(runtime.cwd, 'diffprep_rpe_transformations.txt')
-        np.savetxt(transforms_file, np.vstack(out_xf), fmt='%.10g')
-
-        self._results['corrected_dwi_file'] = corrected_dwi
-        self._results['corrected_bmtxt_file'] = corrected_bmtxt
+        np.savetxt(transforms_file, np.vstack([xfs[g][k] for g, k in order]), fmt='%.10g')
         self._results['transformations_file'] = transforms_file
         return runtime
+
+
+def _interleave_series(group1_file, group2_file, order, out_file):
+    """Write the volumes of two per-group 4D series in ``order``, a list of (group, volume)."""
+    images = {1: nb.load(group1_file), 2: nb.load(group2_file)}
+    data = {
+        group_id: np.asanyarray(img.dataobj).reshape(img.shape[:3] + (-1,))
+        for group_id, img in images.items()
+    }
+    if data[1].shape[:3] != data[2].shape[:3]:
+        raise ValueError(
+            'The two per-direction DIFFPREP outputs are on different voxel '
+            f'grids ({data[1].shape[:3]} vs {data[2].shape[:3]}); they must share '
+            'a grid to be recombined into one series.'
+        )
+    for group_id, series in data.items():
+        n_expected = sum(group == group_id for group, _ in order)
+        if series.shape[3] != n_expected:
+            raise ValueError(
+                f'group {group_id} DIFFPREP outputs disagree on volume count: '
+                f'{images[group_id].get_filename()} has {series.shape[3]} volumes, '
+                f'assignments={n_expected}.'
+            )
+
+    combined = np.stack([data[g][..., k] for g, k in order], axis=-1).astype('float32')
+    out = nb.Nifti1Image(combined, images[1].affine, images[1].header)
+    out.set_data_dtype('float32')
+    out.to_filename(out_file)
+    return out_file
 
 
 def _tortoise_heuristic_deltas(bmtxt_file):

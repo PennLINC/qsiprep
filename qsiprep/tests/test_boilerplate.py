@@ -430,6 +430,28 @@ def test_diffprep_text_follows_tortoise_conditions(run_bvals, kwargs, expected, 
     assert 'The b-matrix was rotated with the estimated motion.' in text
 
 
+def test_diffprep_text_says_what_the_output_was_resampled_from():
+    from qsiprep.interfaces.tortoise import generate_diffprep_boilerplate
+
+    deferred = generate_diffprep_boilerplate('quadratic')
+    assert 'applied as a displacement field in the final resampling' in deferred
+    fallback = generate_diffprep_boilerplate('quadratic', extra_args=['--s2v', '1'])
+    assert "the output was resampled from DIFFPREP's corrected series" in fallback
+    assert 'displacement field' not in fallback
+
+
+def test_diffprep_text_names_the_center_diffprep_computed():
+    from qsiprep.interfaces.tortoise import generate_diffprep_boilerplate
+
+    text = generate_diffprep_boilerplate('quadratic')
+    assert 'The rotations and the eddy-current polynomial were centered on the scanner ' in text
+    text = generate_diffprep_boilerplate('motion', rot_eddy_center='center_voxel')
+    assert 'The rotations were centered on the center voxel of the image.' in text
+    # center_slice is named for what DIFFPREP computes, not for what its help says
+    text = generate_diffprep_boilerplate('quadratic', rot_eddy_center='center_slice')
+    assert 'centered on the center voxel of the image (the "center_slice" setting' in text
+
+
 def test_diffprep_run_bvals_follow_the_polarity_groups(tmp_path):
     from qsiplan.models import CorrectionMethod
 

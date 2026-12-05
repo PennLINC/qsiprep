@@ -744,7 +744,7 @@ Pass the acquired resolution to keep it, or a smaller value to upsample; some
 downstream methods, such as fixel-based analysis, recommend at least 1.3 mm.
 Head motion correction, distortion correction, coregistration and resampling
 are combined so the data are interpolated as few times as possible (once with
-SHORELine, twice with ``eddy`` and DIFFPREP, which write their own corrected
+SHORELine and DIFFPREP, twice with ``eddy``, which writes its own corrected
 volumes). Resampling uses Lanczos windowed sinc interpolation, or linear
 interpolation when upsampling by more than 10%.
 

@@ -356,7 +356,9 @@ class ComposeTransformsInputSpec(BaseInterfaceInputSpec):
     dwi_files = InputMultiObject(File(exists=True), mandatory=True, desc='list of dwi files')
     reference_image = File(exists=True, mandatory=True, desc='output grid')
     # Transforms to apply
-    hmc_affines = InputMultiObject(File(exists=True), desc='head motion correction affines')
+    hmc_affines = InputMultiObject(
+        File(exists=True), desc='head motion correction affines or displacement fields'
+    )
     gradwarp = InputMultiObject(
         File(exists=True),
         mandatory=False,
