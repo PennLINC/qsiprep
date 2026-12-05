@@ -657,7 +657,15 @@ cohort::
 
   --output-spaces acpc:res-2mm MNI152NLin2009cAsym
 
-It defaults to ``acpc:res-nativemin``. At least one DWI space is required.
+It defaults to ``acpc:res-nativemin MNI152NLin2009cAsym``, so that the
+transforms `QSIRecon`_ needs for atlases and template-space maps are written.
+``--infant`` adds ``MNIInfant:cohort-auto`` to the list unless an infant template
+is already in it, so an infant run without ``--output-spaces`` also writes the
+``MNI152NLin2009cAsym`` transforms. A
+list given with ``--output-spaces`` replaces the default entirely: one that names
+no template writes no template transforms and skips the nonlinear normalization
+(unless fieldmap-less distortion correction needs it). At least one DWI space is
+required.
 
 DWI spaces
 ==========

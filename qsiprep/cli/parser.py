@@ -352,7 +352,8 @@ def _build_parser(**kwargs):
         default=None,
         metavar='SPACE',
         help=(
-            'Spaces to write outputs to, space delimited. Defaults to "acpc:res-nativemin". '
+            'Spaces to write outputs to, space delimited. Defaults to '
+            '"acpc:res-nativemin MNI152NLin2009cAsym". '
             'The preprocessed DWI is resampled into the DWI spaces: "acpc" (the AC-PC '
             'aligned anatomical frame, the only one QSIRecon reads), "anat" (the '
             'anatomical frame before AC-PC alignment) and "dwiref" (the DWI reference '

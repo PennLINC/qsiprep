@@ -297,12 +297,35 @@ def test_missing_dwi_space_is_an_error(tmp_path):
         _finalize_output_spaces(opts)
 
 
-def test_nothing_given_defaults_to_acpc_nativemin(tmp_path):
+def test_nothing_given_defaults_to_acpc_nativemin_and_mni(tmp_path):
+    """The default writes the template transforms QSIRecon needs for atlases."""
     from qsiprep.cli.parser import _finalize_output_spaces
 
     opts = _parse(tmp_path)
     _finalize_output_spaces(opts)
-    assert opts.output_spaces == ['acpc:res-nativemin']
+    assert opts.output_spaces == ['acpc:res-nativemin', 'MNI152NLin2009cAsym']
+
+
+def test_infant_default_keeps_the_adult_template(tmp_path):
+    """With --infant and no --output-spaces, MNIInfant is added beside the adult default."""
+    from qsiprep.cli.parser import _finalize_output_spaces
+
+    opts = _parse(tmp_path, '--infant')
+    _finalize_output_spaces(opts)
+    assert opts.output_spaces == [
+        'acpc:res-nativemin',
+        'MNI152NLin2009cAsym',
+        'MNIInfant:cohort-auto',
+    ]
+
+
+def test_explicit_output_spaces_get_no_default_template(tmp_path):
+    """A request that lists no template still writes none."""
+    from qsiprep.cli.parser import _finalize_output_spaces
+
+    opts = _parse(tmp_path, '--output-spaces', 'acpc:res-2mm')
+    _finalize_output_spaces(opts)
+    assert opts.output_spaces == ['acpc:res-2mm']
 
 
 def test_a_bare_acpc_gets_nativemin(tmp_path):
@@ -333,11 +356,14 @@ def test_acpc_does_not_warn(tmp_path, caplog):
     assert 'QSIRecon' not in caplog.text
 
 
-def test_config_defaults_to_acpc_nativemin():
+def test_config_defaults_to_acpc_nativemin_and_mni():
     from qsiprep import config
 
     config.workflow.output_spaces = None
-    assert [str(s) for s in config.workflow.parsed_output_spaces()] == ['acpc:res-nativemin']
+    assert [str(s) for s in config.workflow.parsed_output_spaces()] == [
+        'acpc:res-nativemin',
+        'MNI152NLin2009cAsym',
+    ]
 
 
 def test_config_round_trips_output_spaces(tmp_path):
