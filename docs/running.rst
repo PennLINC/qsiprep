@@ -249,6 +249,24 @@ stops with an error for any other partial Fourier acquisition.
 rescaling that matches b=0 intensities across series. ``--b0-threshold``
 (default 100) is the b-value below which a volume counts as b=0.
 
+.. _patch2self_warning:
+
+.. warning::
+   We do not currently recommend ``--denoise-method patch2self``. In DIPY
+   1.10.0 through 1.12.1, Patch2Self writes the wrong data into the last
+   volumes of any series whose number of volumes is not a multiple of 5: the
+   last ``n % 5`` volumes receive the denoised output of other volumes, so a
+   diffusion-weighted volume can end up in a b=0 slot and the reverse. No
+   error is raised. *QSIPrep* 1.0.2 and later are built on one of those DIPY
+   releases; this version prints a warning when ``patch2self`` is selected.
+   Use ``dwidenoise``, ``dwidenoise2`` or ``svht`` instead.
+
+   The bug is fixed in DIPY's development version but not in a release yet.
+   We will recommend ``patch2self`` again as soon as the next DIPY release
+   includes the fix and *QSIPrep* is built on it. See
+   `PennLINC/qsiprep#1213 <https://github.com/PennLINC/qsiprep/issues/1213>`_
+   for details and a short script that reproduces the bug.
+
 With ``part-phase`` data, ``dwidenoise`` and ``dwidenoise2`` denoise the
 complex signal. Whether the complex data are carried into unringing depends
 on ``--mrtrix-version``: only the ``dev`` branch of MRtrix3 has a
