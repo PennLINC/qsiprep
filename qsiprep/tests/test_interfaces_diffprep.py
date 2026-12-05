@@ -1890,5 +1890,3 @@ def test_diffprep_output_is_resampled_from_its_input(tmp_path, extra_args, rpe):
         if deferred:
             edge = wf._graph.get_edge_data(recombine, source)
             assert ('uncorrected_dwi_file', 'dwi_file') in edge['connect']
-
-
