@@ -1056,7 +1056,7 @@ def generate_diffprep_boilerplate(
     """
     # The transform always has 24 parameters, but only those switched on in the
     # mode's settings/mecc_settings/<mode>.mec optimization_flags are estimated:
-    # 6 rigid (rigid.mec), 14 (quadratic.mec), 21 (cubic.mec). The last three, the
+    # 6 (motion.mec), 14 (quadratic.mec), 21 (cubic.mec). The last three, the
     # isocenter, never are.
     mode_desc = {
         'motion': ('rigid head motion only', 'The transform was rigid-body, with 6 parameters.'),
@@ -1353,11 +1353,6 @@ class DIFFPREP(TORTOISECommandLine):
         # bmtxt_file and json_file are passed via sibling-stem lookup, not argstr
         if name in ('bmtxt_file', 'json_file'):
             return ''
-        # TORTOISEProcess documents "-c motion", but each mode loads
-        # settings/mecc_settings/<mode>.mec and there is no motion.mec, so it falls
-        # back to quadratic without an error. rigid.mec is its rigid-only setting.
-        if name == 'correction_mode' and value == 'motion':
-            return '-c rigid'
         return super()._format_arg(name, spec, value)
 
     def _parse_inputs(self, skip=None):

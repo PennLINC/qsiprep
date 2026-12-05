@@ -50,19 +50,28 @@ def _diffprep_siblings(tmp_path):
     return dwi, tmp_path / 'dwi.bmtxt', tmp_path / 'dwi.json'
 
 
-def test_diffprep_motion_mode_loads_the_rigid_settings(tmp_path):
-    """TORTOISE has no motion.mec; "-c motion" silently runs quadratic correction."""
-    from qsiprep.interfaces.tortoise import DIFFPREP
+@pytest.mark.parametrize(
+    ('mode', 'n_estimated'),
+    [('motion', 6), ('quadratic', 14), ('cubic', 21)],
+)
+def test_diffprep_mode_settings_match_the_boilerplate(mode, n_estimated):
+    """Each correction mode's settings estimate the parameters the methods text names.
 
-    dwi, bmtxt, json_file = _diffprep_siblings(tmp_path)
-    cmd = DIFFPREP(
-        dwi_file=str(dwi),
-        bmtxt_file=str(bmtxt),
-        json_file=str(json_file),
-        correction_mode='motion',
-    ).cmdline
-    assert '-c rigid' in cmd
-    assert '-c motion' not in cmd
+    TORTOISEProcess falls back to quadratic.mec, without an error, when the mode's
+    file is missing.
+    """
+    import re
+    from pathlib import Path
+
+    _require('TORTOISEProcess')
+    mec = (
+        Path(shutil.which('TORTOISEProcess')).resolve().parent.parent
+        / 'settings'
+        / 'mecc_settings'
+        / f'{mode}.mec'
+    )
+    flags = re.search(r'<optimization_flags>([^<]*)<', mec.read_text()).group(1)
+    assert sum(int(flag) for flag in flags.split(',')) == n_estimated
 
 
 def test_diffprep_cmdline_off(tmp_path):
