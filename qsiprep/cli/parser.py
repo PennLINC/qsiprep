@@ -626,6 +626,9 @@ def _build_parser(**kwargs):
         help=(
             'Image-based denoising method: "dwidenoise" (MRtrix3), "dwidenoise2", '
             '"patch2self" (DIPY), "svht" (svht_denoise), or "none". '
+            '"patch2self" is not recommended until DIPY releases a fix for a bug that writes '
+            'the wrong data into the last volumes of a series whose number of volumes is not '
+            'a multiple of 5. '
             'dwidenoise and dwidenoise2 are restricted to non-commercial use; svht is not. '
             'Settings for dwidenoise2 and svht are given with --denoise-config.'
         ),
@@ -1227,6 +1230,27 @@ discourage its usage.""",
     return parser
 
 
+PATCH2SELF_WARNING = (
+    'Patch2Self (--denoise-method patch2self) is not recommended in this version of QSIPrep. '
+    'The DIPY release it is built on writes the wrong data into the last volumes of any '
+    'series whose number of volumes is not a multiple of 5, without raising an error '
+    '(https://github.com/PennLINC/qsiprep/issues/1213). '
+    'Use "dwidenoise", "dwidenoise2" or "svht" instead. '
+    'Patch2Self will be recommended again once a DIPY release includes the fix.'
+)
+
+
+def check_denoise_method(denoise_method):
+    """Warn when the selected denoising method has a known defect.
+
+    Patch2Self version 3 in DIPY 1.10.0 through 1.12.1 puts other volumes' output in the last
+    ``n % 5`` volumes of a series (dipy/dipy#3968, fixed by dipy/dipy#3976 after 1.12.1).
+    Remove this warning when the DIPY pin moves to a release that includes the fix.
+    """
+    if denoise_method == 'patch2self':
+        config.loggers.cli.warning(PATCH2SELF_WARNING)
+
+
 def check_denoise_window(denoise_method, dwidenoise_window):
     """Report a ``--dwidenoise-window`` that the selected denoising method will ignore.
 
@@ -1430,6 +1454,7 @@ def parse_args(args=None, namespace=None):
         )
 
     # Validate the tricky options here
+    check_denoise_method(config.workflow.denoise_method)
     check_denoise_window(config.workflow.denoise_method, config.workflow.dwidenoise_window)
 
     bids_dir = config.execution.bids_dir

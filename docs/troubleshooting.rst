@@ -41,6 +41,14 @@ and the reason. A flagged version prints a ``FLAGGED`` warning with that
 reason. If yours is flagged, upgrade as soon as you can and check whether
 the flaw affects outputs you have already produced.
 
+Versions 1.0.2 through 26.2.0 are flagged because Patch2Self writes the
+wrong data into the last volumes of some series
+(:ref:`details <patch2self_warning>`).
+The flaw is in the DIPY release those versions are built on, so no *QSIPrep*
+release avoids it yet. Runs that use any other ``--denoise-method`` are not
+affected and need no action. We will recommend ``patch2self`` again once the
+next DIPY release includes the fix.
+
 Both checks time out after a second and are skipped silently when the
 network is unavailable.
 
@@ -130,6 +138,12 @@ FAQ
   ``--hmc-method shoreline`` is scheduled for removal. ``--hmc-method
   tortoise`` handles the same non-shelled data and also corrects eddy
   currents.
+
+**QSIPrep warned me not to use patch2self.**
+  The DIPY release *QSIPrep* is built on misplaces the last volumes of any
+  series whose number of volumes is not a multiple of 5. Use ``dwidenoise``,
+  ``dwidenoise2`` or ``svht`` until the next DIPY release fixes it
+  (:ref:`details <patch2self_warning>`).
 
 **How do I use the GPU with Apptainer?**
   Add ``--nv`` to the ``apptainer run`` call and pass ``--gpu`` with the tasks
