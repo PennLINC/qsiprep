@@ -994,8 +994,9 @@ def _diffprep_field_error(work_dir):
     """Return the worst relative RMS of the fields vs DIFFPREP, and their largest displacement.
 
     The output is resampled from DIFFPREP's input through displacement fields
-    (``diffprep_warps``). Applied alone with ANTs, each must reproduce DIFFPREP's own
-    resampling of that volume (``split_outputs``), away from the edges of the grid.
+    (``diffprep_warps``). Applied alone with ANTs, with DIFFPREP's cubic B-spline and its
+    clamp at zero, each must reproduce DIFFPREP's own resampling of that volume
+    (``split_outputs``), away from the edges of the grid.
     """
     import nibabel as nb
     import numpy as np
@@ -1012,10 +1013,12 @@ def _diffprep_field_error(work_dir):
             input_image=str(source),
             reference_image=str(source),
             transforms=[str(warp)],
-            interpolation='Linear',
+            interpolation='BSpline',
+            interpolation_parameters=(3,),
             output_image=str(warp.with_name(f'check_{vol}.nii.gz')),
         ).run()
         ours = nb.load(applied.outputs.output_image).get_fdata()[3:-3, 3:-3, 3:-3]
+        ours = np.clip(ours, 0, None)
         corrected = warp.parent.parent / 'split_outputs' / f'diffprep_vol_{vol}.nii.gz'
         theirs = nb.load(corrected).get_fdata()[3:-3, 3:-3, 3:-3]
         bright = theirs > np.percentile(theirs, 60)

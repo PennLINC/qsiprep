@@ -1709,6 +1709,50 @@ def _okan_series(tmp_path):
     return series, transforms, rows
 
 
+@pytest.mark.parametrize('axis', [0, 1, 2])
+def test_a_one_voxel_translation_samples_the_next_voxel(tmp_path, axis):
+    """Test the fields' axes and signs against a result known without QSIPrep's code.
+
+    DIFFPREP's frame has the grid's own voxel axes, in millimeters, so a transform that only
+    translates by one voxel spacing along an axis samples, at each voxel, the next voxel
+    along that axis. Applied with ANTs on an oblique grid stored LPS, the field must give
+    exactly that shift: whole voxels need no interpolation.
+    """
+    if shutil.which('antsApplyTransforms') is None:
+        pytest.skip('antsApplyTransforms required for this test')
+    import nibabel as nb
+    from nipype.interfaces import ants
+
+    from qsiprep.interfaces.tortoise import DIFFPREPDisplacementFields
+
+    series, _, rows = _okan_series(tmp_path)
+    img = nb.load(series)
+    row = np.array(rows[0])
+    row[axis] = np.linalg.norm(img.affine[:3, axis])
+    transforms = tmp_path / 'shift_moteddy_transformations.txt'
+    np.savetxt(transforms, [row, row])
+    fields = DIFFPREPDisplacementFields(
+        dwi_file=str(series), transformations_file=str(transforms)
+    ).run(cwd=str(tmp_path))
+    out = ants.ApplyTransforms(
+        dimension=3,
+        input_image=fields.outputs.dwi_files[0],
+        reference_image=fields.outputs.dwi_files[0],
+        transforms=[fields.outputs.forward_transforms[0]],
+        interpolation='Linear',
+        output_image=str(tmp_path / 'shifted.nii.gz'),
+    ).run(cwd=str(tmp_path))
+
+    source = img.get_fdata()[..., 0]
+    shifted = nb.load(out.outputs.output_image).get_fdata()
+    n = source.shape[axis]
+    np.testing.assert_allclose(
+        np.take(shifted, range(n - 1), axis=axis),
+        np.take(source, range(1, n), axis=axis),
+        atol=1e-3,
+    )
+
+
 def test_diffprep_displacement_fields(tmp_path):
     """Test that each field points from a voxel to where DIFFPREP samples it, in ITK's LPS."""
     import nibabel as nb
@@ -1741,52 +1785,6 @@ def test_diffprep_displacement_fields(tmp_path):
     iface = DIFFPREPDisplacementFields(dwi_file=str(series), transformations_file=str(transforms))
     with pytest.raises(ValueError, match='1 DIFFPREP transforms for the 2 volumes'):
         iface.run(cwd=str(tmp_path))
-
-
-def test_diffprep_fields_reproduce_its_resampling_in_ants(tmp_path):
-    """Test that antsApplyTransforms with a field reproduces DIFFPREP's resampling.
-
-    ``resample_with_okan_transform`` is the reconstruction checked against TORTOISE's own
-    output; ITK's and scipy's linear interpolation agree wherever the sample is inside the
-    grid, so the two must match there.
-    """
-    if shutil.which('antsApplyTransforms') is None:
-        pytest.skip('antsApplyTransforms required for this test')
-    import nibabel as nb
-    from nipype.interfaces import ants
-
-    from qsiprep.interfaces.tortoise import DIFFPREPDisplacementFields
-    from qsiprep.utils.jacobian import _okan_source_index, resample_with_okan_transform
-
-    series, transforms, rows = _okan_series(tmp_path)
-    fields = DIFFPREPDisplacementFields(
-        dwi_file=str(series), transformations_file=str(transforms)
-    ).run(cwd=str(tmp_path))
-    expected = nb.load(
-        resample_with_okan_transform(str(series), str(transforms), str(tmp_path / 'expected.nii'))
-    ).get_fdata()
-
-    shape = expected.shape[:3]
-    for vol, (dwi_file, field_file) in enumerate(
-        zip(fields.outputs.dwi_files, fields.outputs.forward_transforms, strict=True)
-    ):
-        out = ants.ApplyTransforms(
-            dimension=3,
-            input_image=dwi_file,
-            reference_image=dwi_file,
-            transforms=[field_file],
-            interpolation='Linear',
-            output_image=str(tmp_path / f'ants_{vol}.nii.gz'),
-        ).run(cwd=str(tmp_path))
-        ours = nb.load(out.outputs.output_image).get_fdata()
-
-        source = _okan_source_index(rows[vol], shape, nb.load(series).affine)
-        inside = np.all(
-            [(source[axis] >= 1) & (source[axis] <= shape[axis] - 2) for axis in range(3)],
-            axis=0,
-        )
-        assert inside.mean() > 0.5
-        np.testing.assert_allclose(ours[inside], expected[..., vol][inside], rtol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -1887,52 +1885,3 @@ def test_diffprep_output_is_resampled_from_its_input(tmp_path, extra_args, rpe):
             assert ('uncorrected_dwi_file', 'dwi_file') in edge['connect']
 
 
-@pytest.mark.integration
-@pytest.mark.diffprep
-def test_reconstructed_transform_reproduces_moteddy(tmp_path, working_dir):
-    """Test that the reconstructed transform reproduces TORTOISE's own output.
-
-    The ship gate: our reconstruction must match TORTOISE's own output.
-
-    Reproducing ``_moteddy.nii`` validates the *combined* motion+EC map, which
-    is what pins the parameter convention. Splitting the EC determinant out of
-    it is licensed separately, by DIFFPREP's motion component being rigid
-    (columns 0-5), unlike SHORELine's affine default. Both must hold.
-    """
-    from pathlib import Path
-
-    import nibabel as nb
-    import numpy as np
-
-    from qsiprep.utils.jacobian import resample_with_okan_transform
-
-    work = Path(working_dir)
-
-    def _one(pattern):
-        # next() on an empty rglob raises StopIteration, which pytest reports
-        # without naming the pattern that found nothing.
-        found = sorted(work.rglob(pattern))
-        assert found, f'No {pattern} under {work}; DIFFPREP did not run or its output was pruned.'
-        return found[0]
-
-    transformations = _one('*_moteddy_transformations.txt')
-    tortoise_output = transformations.with_name(
-        transformations.name.replace('_transformations.txt', '.nii')
-    )
-    imported = transformations.with_name(
-        transformations.name.replace('_moteddy_transformations.txt', '.nii')
-    )
-
-    ours = resample_with_okan_transform(
-        str(imported), str(transformations), str(tmp_path / 'ours.nii.gz')
-    )
-    mine = np.asanyarray(nb.load(ours).dataobj)
-    theirs = np.asanyarray(nb.load(str(tortoise_output)).dataobj)
-
-    inside = theirs > np.percentile(theirs, 60)
-    r = np.corrcoef(mine[inside], theirs[inside])[0, 1]
-    assert r > 0.99, (
-        f'Reconstructed motion+eddy resampling vs TORTOISE _moteddy.nii: '
-        f'r={r:.5f}. Below 0.99 means the 24-parameter convention is wrong, '
-        'and the EC Jacobian must NOT ship -- fall back to documenting the gap.'
-    )

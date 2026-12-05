@@ -923,66 +923,6 @@ def okan_displacement_field(parameters, shape, affine, rot_eddy_center='isocente
     return np.moveaxis(ras, 0, -1)
 
 
-def resample_with_okan_transform(
-    image, transformations_file, out_path, rot_eddy_center='isocenter'
-):
-    """Reconstruct DIFFPREP's motion and eddy-current resampling from its parameters.
-
-    Applies the full 24-parameter transform to every volume and resamples it
-    against itself with linear interpolation, replicating
-    ``DIFFPREP::WriteOutputFiles``. Used to check the parameter convention
-    against TORTOISE's ``_moteddy.nii``.
-
-    Parameters
-    ----------
-    image : str
-        DWI series DIFFPREP corrected.
-    transformations_file : str
-        DIFFPREP's ``_moteddy_transformations.txt``, one row per volume.
-    out_path : str
-        Where to write the resampled series.
-    rot_eddy_center : {'isocenter', 'center_voxel', 'center_slice'}, optional
-        DIFFPREP's eddy-current center.
-
-    Returns
-    -------
-    str
-        ``out_path``.
-
-    Raises
-    ------
-    ValueError
-        If the file's row count differs from the volume count, or a row has
-        fewer than 24 columns.
-    """
-    from scipy.ndimage import map_coordinates
-
-    from ..interfaces.tortoise import _read_okan_transformations
-
-    img = nb.load(image)
-    data = np.asanyarray(img.dataobj).astype(np.float64)
-    if data.ndim == 3:
-        data = data[..., np.newaxis]
-    shape3 = data.shape[:3]
-    nvols = data.shape[3]
-
-    rows = _read_okan_transformations(transformations_file)
-    if len(rows) != nvols:
-        raise ValueError(
-            f'{transformations_file} has {len(rows)} transform rows but {image} '
-            f'has {nvols} volumes.'
-        )
-
-    out = np.zeros(data.shape, dtype=np.float32)
-    for vol in range(nvols):
-        source = _okan_source_index(rows[vol], shape3, img.affine, rot_eddy_center)
-        out[..., vol] = map_coordinates(data[..., vol], source, order=1, mode='constant', cval=0.0)
-
-    result_data = out[..., 0] if out.shape[3] == 1 else out
-    nb.Nifti1Image(result_data, img.affine, img.header).to_filename(out_path)
-    return out_path
-
-
 def jacobian_sidecar(weight_index, applied, unmodulated, reason, method, volume_deviation=None):
     """Build the sidecar of the intensity weight derivative.
 

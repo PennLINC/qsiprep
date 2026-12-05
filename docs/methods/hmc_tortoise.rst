@@ -37,8 +37,8 @@ output is resampled from those replaced volumes (``_native_repol.nii``), so it
 keeps the replacements and is still interpolated once. ``extra_args`` that
 make DIFFPREP's corrected series more than that resampling (``--s2v``, which
 regrids each slice from scattered points, and ``--denoising``) switch this
-off: the output is then resampled from the corrected series, which is
-interpolated twice. ``--drift`` has no effect on *QSIPrep*'s output: TORTOISE
+off: the output is then resampled from the corrected series, which DIFFPREP
+resampled with cubic B-splines, so it is interpolated twice. ``--drift`` has no effect on *QSIPrep*'s output: TORTOISE
 fits the signal drift after DIFFPREP but applies it only to its own final
 output, which *QSIPrep* does not use. The eddy-current Jacobian modulation of the DIFFPREP
 transform is applied by *QSIPrep* at the final resampling (see
