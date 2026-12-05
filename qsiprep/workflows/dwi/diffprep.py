@@ -31,12 +31,15 @@ from ...interfaces.nilearn import EnhanceB0
 from ...interfaces.shoreline import CalculateCNR
 from ...interfaces.tortoise import (
     DIFFPREP,
+    DIFFPREP_CENTER_TEXT,
     ConcatenateDIFFPREPGroups,
+    DIFFPREPDisplacementFields,
     DIFFPREPMotionParams,
     DIFFPREPSplitOutputs,
     SplitDWIsByDistortionGroup,
     SynthesizeDWIs,
     TORTOISEConvert,
+    defer_diffprep_resampling,
     generate_diffprep_boilerplate,
 )
 from ...utils.bids import find_bval
@@ -148,7 +151,15 @@ def _diffprep_run_bvals(unit):
 
 
 def _build_rpe_diffprep_stage(
-    workflow, inputnode, diffprep_kwargs, pe_axis, b0_threshold, n_procs, mem_gb, sidecars
+    workflow,
+    inputnode,
+    diffprep_kwargs,
+    pe_axis,
+    b0_threshold,
+    n_procs,
+    mem_gb,
+    sidecars,
+    uncorrected,
 ):
     """Wire the per-phase-encoding-direction DIFFPREP stage for ``rpe_series``.
 
@@ -156,14 +167,14 @@ def _build_rpe_diffprep_stage(
     (denoised + b0-harmonized) series is re-split into its two PE groups, each
     single-PE group is corrected by its own DIFFPREP run, and the two corrected
     outputs are recombined in the original volume order. The returned node
-    exposes the same ``corrected_dwi_file`` / ``corrected_bmtxt_file`` /
-    ``transformations_file`` triple as a single DIFFPREP node, so everything
-    downstream (split, QC, CNR, motion params, DRBUDDI) is identical.
+    exposes the same outputs as a single DIFFPREP node, so everything
+    downstream (split, QC, CNR, motion params, DRBUDDI) is identical;
+    ``uncorrected`` says whether that includes ``uncorrected_dwi_file``.
 
     Returns
     -------
     nipype.pipeline.engine.Node
-        The ``ConcatenateDIFFPREPGroups`` node providing the recombined triple.
+        The ``ConcatenateDIFFPREPGroups`` node providing the recombined outputs.
     """
     split_groups = pe.Node(
         SplitDWIsByDistortionGroup(pe_axis=pe_axis, b0_threshold=b0_threshold, sidecars=sidecars),
@@ -211,6 +222,12 @@ def _build_rpe_diffprep_stage(
                 ('transformations_file', f'group{group_id}_transformations_file'),
             ]),
         ])  # fmt:skip
+        if uncorrected:
+            workflow.connect([
+                (diffprep, recombine, [
+                    ('uncorrected_dwi_file', f'group{group_id}_uncorrected_dwi_file'),
+                ]),
+            ])  # fmt:skip
 
     return recombine
 
@@ -228,10 +245,11 @@ def init_diffprep_hmc_wf(
     machinery.
 
     Drop-in peer of :func:`~qsiprep.workflows.dwi.fsl.init_fsl_hmc_wf` with an
-    identical inputnode/outputnode contract. The TORTOISE binary writes the
-    corrected DWI directly, so this workflow follows the same "bake the
-    correction in, emit identity per-volume affines" pattern that
-    ``init_fsl_hmc_wf`` uses for FSL eddy.
+    identical inputnode/outputnode contract. DIFFPREP's corrected series feeds
+    QC, CNR and SDC estimation; the output is resampled from the series DIFFPREP
+    read, with each volume's transform as a displacement field, unless
+    ``extra_args`` make the corrected series more than that resampling
+    (:func:`~qsiprep.interfaces.tortoise.defer_diffprep_resampling`).
 
     Parameters
     ----------
@@ -336,6 +354,22 @@ def init_diffprep_hmc_wf(
     diffprep_gpu = gpu_enabled('diffprep', config_file_value=_legacy_use_cuda)
     drbuddi_gpu = gpu_enabled('drbuddi', config_file_value=_legacy_use_cuda)
 
+    rot_eddy_center = diffprep_cfg['rot_eddy_center']
+    config.loggers.workflow.info(
+        'DIFFPREP rotation and eddy-current center (rot_eddy_center=%s): %s. QSIPrep applies '
+        "DIFFPREP's transforms about the same center, in the final resampling and the "
+        'eddy-current Jacobian.',
+        rot_eddy_center,
+        DIFFPREP_CENTER_TEXT[rot_eddy_center],
+    )
+    if rot_eddy_center == 'center_slice':
+        config.loggers.workflow.warning(
+            'rot_eddy_center "center_slice": TORTOISE\'s help describes it as the in-plane '
+            'isocenter on the central slice (0, 0, center slice), but DIFFPREP computes it as '
+            'the center voxel of the image, exactly as "center_voxel". QSIPrep follows what '
+            'DIFFPREP computes.'
+        )
+
     synth_shell_bval = diffprep_cfg.get('drbuddi_synth_shell_bval')
 
     pe_dir = _resolve_phase_encoding(unit.pe_dir or None)
@@ -370,6 +404,7 @@ def init_diffprep_hmc_wf(
         is_human_brain=diffprep_cfg['is_human_brain'],
         niter=sloppy_kwargs.get('niter'),
         extra_args=diffprep_cfg['extra_args'],
+        rot_eddy_center=rot_eddy_center,
     )
 
     diffprep_kwargs = dict(
@@ -390,17 +425,18 @@ def init_diffprep_hmc_wf(
         correction_mode=effective_correction_mode,
         b0_id=diffprep_cfg['b0_id'],
         is_human_brain=diffprep_cfg['is_human_brain'],
-        rot_eddy_center=diffprep_cfg['rot_eddy_center'],
+        rot_eddy_center=rot_eddy_center,
         extra_args=diffprep_cfg['extra_args'],
         use_cuda=diffprep_gpu,
         **sloppy_kwargs,
     )
 
+    defer_resampling = defer_diffprep_resampling(diffprep_cfg['extra_args'])
+
     # DIFFPREP stage. A reverse-PE *series* is corrected once per phase-encoding
     # direction (DIFFPREP models a single phase axis / single b=0 reference for
     # a whole file), then recombined; every other case is a single DIFFPREP run.
-    # Both expose the identical ``corrected_dwi_file`` / ``corrected_bmtxt_file``
-    # / ``transformations_file`` triple via ``corrected_node``.
+    # Both expose the same outputs via ``corrected_node``.
     if unit.has_bidirectional_dwi:
         corrected_node = _build_rpe_diffprep_stage(
             workflow,
@@ -411,6 +447,7 @@ def init_diffprep_hmc_wf(
             n_procs=config.nipype.omp_nthreads,
             mem_gb=series_mem_gb,
             sidecars=unit.sidecar_overrides(),
+            uncorrected=defer_resampling,
         )
     else:
         # Convert gzipped niftis + FSL gradients into TORTOISE format (.nii + .bmtxt).
@@ -497,7 +534,7 @@ def init_diffprep_hmc_wf(
     ec_jacobian = pe.Node(
         OkanQuadraticJacobian(
             correction_mode=effective_correction_mode,
-            rot_eddy_center=diffprep_cfg['rot_eddy_center'],
+            rot_eddy_center=rot_eddy_center,
         ),
         name='ec_jacobian',
     )
@@ -509,13 +546,10 @@ def init_diffprep_hmc_wf(
         ]),
         (corrected_node, motion_params, [('transformations_file', 'transformations_file')]),
 
-        # Outputnode plumbing (per-volume corrected data + identity affines)
         (split_outputs, outputnode, [
-            ('dwi_files', 'dwi_files_to_transform'),
             ('bvec_files', 'bvec_files_to_transform'),
             ('bval_files', 'bval_files'),
             ('b0_indices', 'b0_indices'),
-            ('forward_transforms', 'to_dwi_ref_affines'),
         ]),
         (motion_params, outputnode, [
             ('spm_motion_file', 'motion_params'),
@@ -562,6 +596,33 @@ def init_diffprep_hmc_wf(
         ]),
         (calculate_cnr, outputnode, [('cnr_image', 'cnr_map')]),
     ])  # fmt:skip
+
+    # The hmc slot (to_dwi_ref_affines) takes displacement fields as well as affines.
+    # The b-vectors are DIFFPREP's rotated ones either way: ComposeTransforms leaves
+    # fields out of the affine it reorients them with.
+    if defer_resampling:
+        diffprep_warps = pe.Node(
+            DIFFPREPDisplacementFields(rot_eddy_center=rot_eddy_center),
+            name='diffprep_warps',
+            mem_gb=series_mem_gb,
+        )
+        workflow.connect([
+            (corrected_node, diffprep_warps, [
+                ('uncorrected_dwi_file', 'dwi_file'),
+                ('transformations_file', 'transformations_file'),
+            ]),
+            (diffprep_warps, outputnode, [
+                ('dwi_files', 'dwi_files_to_transform'),
+                ('forward_transforms', 'to_dwi_ref_affines'),
+            ]),
+        ])  # fmt:skip
+    else:
+        workflow.connect([
+            (split_outputs, outputnode, [
+                ('dwi_files', 'dwi_files_to_transform'),
+                ('forward_transforms', 'to_dwi_ref_affines'),
+            ]),
+        ])  # fmt:skip
 
     # The b=0 that coregistration sees must have been through every transform
     # that precedes coregistration in the composed chain. On the SynB0 + TOPUP

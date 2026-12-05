@@ -601,6 +601,19 @@ def test_finalize_carries_the_noise_maps_to_acpc(
     assert not isdefined(node.inputs.resolution_label)
 
 
+@pytest.mark.parametrize(('extra_args', 'approximated'), [([], False), (['--s2v', '1'], True)])
+def test_noise_maps_follow_diffprep_transforms_unless_it_kept_its_output(
+    tmp_path, monkeypatch, extra_args, approximated
+):
+    """Test that the DIFFPREP note is added only when its corrected series is the output."""
+    diffprep_config = tmp_path / 'diffprep.json'
+    diffprep_config.write_text(json.dumps({'extra_args': extra_args}))
+    monkeypatch.setattr(config.workflow, 'diffprep_config', str(diffprep_config))
+    wf = _finalize_wf(tmp_path, monkeypatch, 'tortoise', 'drbuddi', 'dwidenoise')
+
+    assert bool(wf.get_node('resample_noise').inputs.approximations) == approximated
+
+
 def test_each_acpc_resolution_gets_its_own_noise_map(tmp_path, monkeypatch):
     """Test that every resolution's map follows its own transforms, weights and bias field."""
     wf = _finalize_wf(

@@ -56,8 +56,9 @@ the largest of columns 6, 7, 8 (identity leaves the phase column at 1).
 
 Coordinates are TORTOISE's "DP frame" (``DIFFPREP::ChangeImageHeaderToDP``):
 the image's own voxel axes with identity direction cosines, origin placed so
-that the eddy centre sits at (0, 0, 0). ``rot_eddy_center`` selects that
-centre: the scanner isocenter (default), the centre voxel, or the centre slice.
+that the eddy center sits at (0, 0, 0). ``rot_eddy_center`` selects that
+center: the scanner isocenter (default) or the center voxel, which
+``center_slice`` also selects in DIFFPREP's code.
 """
 
 import itertools
@@ -650,6 +651,8 @@ def float32_header(img):
 #: quadratic + 7 cubic + 3 eddy centre.
 OKAN_NPARAMS = 24
 
+#: DIFFPREP's ``rot_eddy_center`` values. ``center_slice`` is the center voxel in
+#: DIFFPREP's code, whatever TORTOISE's help says (see :func:`_okan_coordinate_frame`).
 ROT_EDDY_CENTERS = ('isocenter', 'center_voxel', 'center_slice')
 
 
@@ -724,14 +727,9 @@ def _okan_coordinate_frame(affine, shape=None, rot_eddy_center='isocenter'):
 
     if shape is None:
         raise ValueError(f'rot_eddy_center={rot_eddy_center!r} needs the image shape')
-    center_voxel_index = (np.asarray(shape[:3], dtype=float) - 1) / 2.0
-    if rot_eddy_center == 'center_voxel':
-        return spacing, center_voxel_index
-
-    # center_slice: in-plane isocenter, through-plane the centre voxel's slice.
-    center_voxel_point = direction @ (spacing * center_voxel_index) + origin
-    center_point = np.array([0.0, 0.0, center_voxel_point[2]])
-    return spacing, (direction.T @ (center_point - origin)) / spacing
+    # center_slice too: ChangeImageHeaderToDP builds the point (0, 0, center slice)
+    # for it but takes the center from the center voxel, as for center_voxel.
+    return spacing, (np.asarray(shape[:3], dtype=float) - 1) / 2.0
 
 
 def _okan_rigid(parameters):
@@ -880,6 +878,51 @@ def _okan_transform_point(px, py, pz, parameters):
     return out[0], out[1], out[2]
 
 
+def _okan_source_index(parameters, shape, affine, rot_eddy_center='isocenter'):
+    """Return the continuous voxel index DIFFPREP samples at each voxel, as ``(3,) + shape``."""
+    parameters = np.asarray(parameters, dtype=float)
+    if parameters.size != OKAN_NPARAMS:
+        raise ValueError(
+            f'expected {OKAN_NPARAMS} Okan transform parameters, got {parameters.size}'
+        )
+    spacing, indo = _okan_coordinate_frame(affine, shape, rot_eddy_center)
+    index = np.indices(shape[:3], dtype=float)
+    points = [spacing[axis] * (index[axis] - indo[axis]) for axis in range(3)]
+    moved = _okan_transform_point(*points, parameters)
+    return np.stack([moved[axis] / spacing[axis] + indo[axis] for axis in range(3)])
+
+
+def okan_displacement_field(parameters, shape, affine, rot_eddy_center='isocenter'):
+    """Express one DIFFPREP transform as an ITK displacement field on its own grid.
+
+    At each voxel center ``p`` the field holds the vector from ``p`` to the point
+    DIFFPREP samples for it, in world millimeters (ITK's LPS). ``antsApplyTransforms``
+    samples its input at ``p + d(p)``, so the field applied to the series DIFFPREP read
+    reproduces DIFFPREP's motion and eddy-current resampling.
+
+    Parameters
+    ----------
+    parameters : array-like
+        One 24-parameter row of ``_moteddy_transformations.txt``.
+    shape : tuple of int
+        Grid shape.
+    affine : array-like
+        Grid affine (nibabel RAS+).
+    rot_eddy_center : {'isocenter', 'center_voxel', 'center_slice'}, optional
+        DIFFPREP's eddy-current center.
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape ``shape[:3] + (3,)``, LPS millimeters.
+    """
+    shift = _okan_source_index(parameters, shape, affine, rot_eddy_center)
+    shift -= np.indices(shape[:3], dtype=float)
+    ras = np.tensordot(np.asarray(affine, dtype=float)[:3, :3], shift, axes=1)
+    ras[:2] *= -1
+    return np.moveaxis(ras, 0, -1)
+
+
 def resample_with_okan_transform(
     image, transformations_file, out_path, rot_eddy_center='isocenter'
 ):
@@ -930,28 +973,10 @@ def resample_with_okan_transform(
             f'has {nvols} volumes.'
         )
 
-    spacing, indo = _okan_coordinate_frame(img.affine, shape3, rot_eddy_center)
-    ii, jj, kk = np.meshgrid(
-        np.arange(shape3[0]), np.arange(shape3[1]), np.arange(shape3[2]), indexing='ij'
-    )
-    x_out = spacing[0] * (ii - indo[0])
-    y_out = spacing[1] * (jj - indo[1])
-    z_out = spacing[2] * (kk - indo[2])
-
     out = np.zeros(data.shape, dtype=np.float32)
     for vol in range(nvols):
-        params = np.asarray(rows[vol], dtype=float)
-        if params.size < OKAN_NPARAMS:
-            raise ValueError(f'expected {OKAN_NPARAMS} columns per row, got {params.size}')
-        x_in, y_in, z_in = _okan_transform_point(x_out, y_out, z_out, params)
-        idx_in = np.stack(
-            [
-                x_in / spacing[0] + indo[0],
-                y_in / spacing[1] + indo[1],
-                z_in / spacing[2] + indo[2],
-            ]
-        )
-        out[..., vol] = map_coordinates(data[..., vol], idx_in, order=1, mode='constant', cval=0.0)
+        source = _okan_source_index(rows[vol], shape3, img.affine, rot_eddy_center)
+        out[..., vol] = map_coordinates(data[..., vol], source, order=1, mode='constant', cval=0.0)
 
     result_data = out[..., 0] if out.shape[3] == 1 else out
     nb.Nifti1Image(result_data, img.affine, img.header).to_filename(out_path)

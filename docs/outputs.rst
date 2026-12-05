@@ -317,9 +317,10 @@ map's entries add the harmonization scale and channel scaling.
 The noise map describes the noise of the source data, not exactly that of the
 preprocessed series: interpolation lowers the noise of each voxel and
 correlates it with its neighbors. Further simplifications are listed in the
-sidecar's ``Approximations``. ``eddy`` and DIFFPREP resample the data
-themselves and export no per-volume transform, so for them the head motion of
-the reference b=0 volume is not applied to the maps; a susceptibility field
+sidecar's ``Approximations``. ``eddy`` resamples the data itself and exports
+no per-volume transform, and so does DIFFPREP under the ``extra_args`` listed
+in :ref:`hmc_tortoise`, so for them the head motion of the reference b=0
+volume is not applied to the maps; a susceptibility field
 ``eddy`` applied itself (TOPUP, or a GRE fieldmap) is rebuilt from the field,
 as for the ``desc-sdc`` displacement map, and its Jacobian applied to the noise
 map when ``eddy`` modulated the data. ``eddy``'s least-squares restoration
@@ -408,8 +409,9 @@ whatever ``--dwiref-construction-transform`` is), and there is no
 ``desc-templateQC`` table.
 
 Head motion, eddy-current and susceptibility corrections are applied by
-``eddy`` and DIFFPREP inside their own resampling and do not come out as
-reusable transforms, so *QSIPrep* does not write them.
+``eddy`` inside its own resampling and do not come out as reusable
+transforms. DIFFPREP's per-volume transforms are in its own 24-parameter form,
+reported in the confounds. *QSIPrep* writes neither as a transform.
 
 
 .. _dwi_confounds:

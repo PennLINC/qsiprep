@@ -21,6 +21,8 @@ from niworkflows.interfaces.reportlets.registration import SimpleBeforeAfterRPT
 from ... import config
 from ...interfaces import DerivativesDataSink
 from ...interfaces.gradunwarp import CreateNonlinearityDisplacementMap, MaskWarpDimensions
+from ...interfaces.tortoise import defer_diffprep_resampling
+from ...utils.diffprep_config import load_diffprep_config
 from ...utils.jacobian_provenance import describe_jacobian_modulation
 from ...utils.versions import tortoise_version, versioned
 from .resampling import _listify
@@ -216,14 +218,13 @@ def resolve_gradwarp_plan(unit):
     return plan
 
 
-#: HMC backends that write out motion- and eddy-corrected volumes *before*
-#: qsiprep's final resampling. On these the composed chain carries no head
-#: motion or eddy current transform at all -- ``GatherEddyInputs`` emits an
-#: empty ``forward_transforms`` (``interfaces/eddy.py:190``) and
-#: ``DIFFPREPSplitOutputs`` emits per-volume identities
-#: (``interfaces/tortoise.py:1275``) -- so the series has already been resampled
-#: once by the time gradwarp is applied, and boilerplate claiming a single
-#: raw-to-final interpolation would be a methods-section error.
+#: HMC backends that can write out motion- and eddy-corrected volumes *before*
+#: qsiprep's final resampling. ``eddy`` always does, and DIFFPREP does when its
+#: extra arguments rule out applying its transforms in the final resampling
+#: (:func:`~qsiprep.interfaces.tortoise.defer_diffprep_resampling`). The composed
+#: chain then carries no head motion or eddy current transform, so the series has
+#: already been resampled once by the time gradwarp is applied, and boilerplate
+#: claiming a single raw-to-final interpolation would be a methods-section error.
 _PRERESAMPLED_BY = {'eddy': '`eddy`', 'tortoise': 'DIFFPREP'}
 
 
@@ -275,6 +276,10 @@ def _resampling_sentence():
     and its callers.
     """
     backend = _PRERESAMPLED_BY.get(config.workflow.hmc_method)
+    if backend == 'DIFFPREP' and defer_diffprep_resampling(
+        load_diffprep_config(config.workflow.diffprep_config)['extra_args']
+    ):
+        backend = None
     if backend is None:
         return (
             ' The displacement field was combined with the head motion, eddy-current and '

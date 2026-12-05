@@ -1124,19 +1124,19 @@ def test_okan_coordinate_frame_centres():
     from qsiprep.utils.jacobian import _okan_coordinate_frame
 
     affine = np.diag([-2.0, -2.0, 2.0, 1.0])
-    affine[:3, 3] = [10.0, 20.0, -30.0]  # RAS origin
+    affine[:3, 3] = [16.0, 20.0, -40.0]  # RAS origin, isocenter away from the center voxel
     shape = (11, 21, 31)
 
     spacing, indo = _okan_coordinate_frame(affine, shape, 'isocenter')
     np.testing.assert_allclose(spacing, 2.0)
-    # LPS origin is (-10, -20, -30); index of world (0, 0, 0) is -origin/spacing.
-    np.testing.assert_allclose(indo, [5.0, 10.0, 15.0])
+    # LPS origin is (-16, -20, -40); index of world (0, 0, 0) is -origin/spacing.
+    np.testing.assert_allclose(indo, [8.0, 10.0, 20.0])
 
     _, indo = _okan_coordinate_frame(affine, shape, 'center_voxel')
     np.testing.assert_allclose(indo, [5.0, 10.0, 15.0])
 
+    # DIFFPREP.cxx takes center_slice's center from the center voxel, whatever its --help says.
     _, indo = _okan_coordinate_frame(affine, shape, 'center_slice')
-    # In-plane the isocenter, through-plane the centre voxel's slice.
     np.testing.assert_allclose(indo, [5.0, 10.0, 15.0])
 
     with pytest.raises(ValueError, match='rot_eddy_center'):

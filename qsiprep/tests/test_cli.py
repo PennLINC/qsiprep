@@ -980,6 +980,50 @@ def test_trxscan_diffprep(data_dir, output_dir, working_dir):
     )
     _expect(score, ('coreg_error', 'rotation_deg'), hi=1.0)
     _expect(score, ('coreg_error', 'translation_mm'), hi=1.5)
+    field_error, largest = _diffprep_field_error(os.path.join(working_dir, 'trxscan_diffprep'))
+    _expect(
+        {'diffprep_field_rel_rms': field_error},
+        ('diffprep_field_rel_rms',),
+        hi=1e-3,
+        note=f"the worst volume's displacement field vs DIFFPREP's own resampling "
+        f'(largest displacement {largest:.2f} mm)',
+    )
+
+
+def _diffprep_field_error(work_dir):
+    """Return the worst relative RMS of the fields vs DIFFPREP, and their largest displacement.
+
+    The output is resampled from DIFFPREP's input through displacement fields
+    (``diffprep_warps``). Applied alone with ANTs, each must reproduce DIFFPREP's own
+    resampling of that volume (``split_outputs``), away from the edges of the grid.
+    """
+    import nibabel as nb
+    import numpy as np
+    from nipype.interfaces import ants
+
+    warps = sorted(Path(work_dir).rglob('diffprep_warps/diffprep_warp_*.nii'))
+    assert warps, f'No DIFFPREP displacement fields under {work_dir}'
+    worst = largest = 0.0
+    for warp in warps:
+        vol = warp.stem.rsplit('_', 1)[1]
+        source = warp.with_name(f'diffprep_input_{vol}.nii.gz')
+        applied = ants.ApplyTransforms(
+            dimension=3,
+            input_image=str(source),
+            reference_image=str(source),
+            transforms=[str(warp)],
+            interpolation='Linear',
+            output_image=str(warp.with_name(f'check_{vol}.nii.gz')),
+        ).run()
+        ours = nb.load(applied.outputs.output_image).get_fdata()[3:-3, 3:-3, 3:-3]
+        corrected = warp.parent.parent / 'split_outputs' / f'diffprep_vol_{vol}.nii.gz'
+        theirs = nb.load(corrected).get_fdata()[3:-3, 3:-3, 3:-3]
+        bright = theirs > np.percentile(theirs, 60)
+        error = np.sqrt(np.mean((ours - theirs)[bright] ** 2)) / np.mean(theirs[bright])
+        worst = max(worst, error)
+        field = np.asanyarray(nb.load(warp).dataobj)
+        largest = max(largest, float(np.linalg.norm(field, axis=-1).max()))
+    return worst, largest
 
 
 @pytest.mark.integration

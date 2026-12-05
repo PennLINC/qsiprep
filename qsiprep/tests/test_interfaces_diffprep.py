@@ -273,6 +273,38 @@ def test_diffprep_outputs_use_moteddy(tmp_path, monkeypatch):
 
     assert outputs['corrected_dwi_file'].endswith('dwi_temp_proc/dwi_proc_moteddy.nii')
     assert outputs['corrected_bmtxt_file'].endswith('dwi_temp_proc/dwi_proc_moteddy.bmtxt')
+    assert outputs['uncorrected_dwi_file'].endswith('dwi_temp_proc/dwi_proc.nii')
+
+
+@pytest.mark.parametrize(
+    ('written', 'uncorrected'),
+    [
+        # Outliers replaced, no s2v: DIFFPREP resampled the replaced copy
+        (['native_inclusion', 'native_repol'], 'dwi_proc_native_repol.nii'),
+        # s2v grids from scattered points, so the output falls back; nothing to check
+        (['native_inclusion', 's2v_transformations'], 'dwi_proc.nii'),
+        # An older TORTOISE: outliers replaced, but not the series it resampled
+        (['native_inclusion'], None),
+    ],
+)
+def test_diffprep_uncorrected_series_keeps_its_outlier_replacements(
+    tmp_path, monkeypatch, written, uncorrected
+):
+    """Test that the output is never resampled from volumes whose outliers were replaced."""
+    from qsiprep.interfaces.tortoise import DIFFPREP
+
+    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path)
+    for name in written:
+        ext = '.txt' if name == 's2v_transformations' else '.nii'
+        (tmp_path / 'dwi_temp_proc' / f'dwi_proc_{name}{ext}').write_text('')
+    monkeypatch.chdir(tmp_path)
+    diffprep = DIFFPREP(dwi_file=str(dwi), bmtxt_file=str(bmtxt), json_file=str(json_file))
+
+    if uncorrected is None:
+        with pytest.raises(RuntimeError, match='did not write .*_native_repol.nii'):
+            diffprep._list_outputs()
+    else:
+        assert diffprep._list_outputs()['uncorrected_dwi_file'].endswith(uncorrected)
 
 
 def test_diffprep_emits_no_warp(tmp_path, monkeypatch):
@@ -660,6 +692,8 @@ def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
     g2 = tmp_path / 'g2.nii.gz'
     _make_4d(g1, [10, 11, 12])
     _make_4d(g2, [20, 21])
+    _make_4d(tmp_path / 'g1_raw.nii', [-10, -11, -12])
+    _make_4d(tmp_path / 'g2_raw.nii', [-20, -21])
 
     (tmp_path / 'g1.bmtxt').write_text('\n'.join(f'{b} 0 0 0 0 0' for b in (0, 1000, 2000)) + '\n')
     (tmp_path / 'g2.bmtxt').write_text('\n'.join(f'{b} 0 0 0 0 0' for b in (0, 1000)) + '\n')
@@ -683,6 +717,8 @@ def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
         group2_dwi_file=str(g2),
         group2_bmtxt_file=str(tmp_path / 'g2.bmtxt'),
         group2_transformations_file=str(tmp_path / 'g2_xf.txt'),
+        group1_uncorrected_dwi_file=str(tmp_path / 'g1_raw.nii'),
+        group2_uncorrected_dwi_file=str(tmp_path / 'g2_raw.nii'),
         group_assignments=assignments,
     ).run(cwd=str(run_dir))
 
@@ -691,6 +727,8 @@ def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
     np.testing.assert_array_equal(
         [out.dataobj[0, 0, 0, i] for i in range(5)], [10, 11, 20, 12, 21]
     )
+    raw = nb.load(res.outputs.uncorrected_dwi_file)
+    np.testing.assert_array_equal(raw.dataobj[0, 0, 0], [-10, -11, -20, -12, -21])
 
     bmat = np.atleast_2d(np.loadtxt(res.outputs.corrected_bmtxt_file))
     assert bmat.shape == (5, 6)
@@ -1643,6 +1681,212 @@ def test_diffprep_passes_ncores_to_tortoise():
     assert node.n_procs == 8
 
 
+def _okan_series(tmp_path):
+    """Write a smooth two-volume series on an oblique, LPS-stored grid and its transforms.
+
+    Volume 0 is DIFFPREP's reference (identity); volume 1 is moved and has linear and
+    quadratic eddy-current terms along the phase axis (y).
+    """
+    import nibabel as nb
+    from nibabel.affines import from_matvec
+    from nibabel.eulerangles import euler2mat
+
+    shape = (20, 24, 16)
+    affine = from_matvec(euler2mat(0.15, 0.0, 0.1) @ np.diag([-2.0, -2.0, 2.5]), [21, 25, -18])
+    index = np.indices(shape, dtype=float)
+    volume = 100 + 50 * np.sin(index[0] / 3) * np.cos(index[1] / 4) + 2 * index[2]
+    series = tmp_path / 'series.nii'
+    nb.Nifti1Image(np.stack([volume, volume], -1).astype('float32'), affine).to_filename(series)
+
+    identity = np.zeros(24)
+    identity[7] = 1
+    moved = identity.copy()
+    moved[:6] = [1.5, -1.0, 0.8, 0.04, -0.03, 0.05]
+    moved[6:14] = [0.01, 1.06, -0.02, 2e-4, -1e-4, 1.5e-4, 3e-4, -2e-4]
+    rows = [identity, moved]
+    transforms = tmp_path / 'series_moteddy_transformations.txt'
+    np.savetxt(transforms, rows)
+    return series, transforms, rows
+
+
+def test_diffprep_displacement_fields(tmp_path):
+    """Test that each field points from a voxel to where DIFFPREP samples it, in ITK's LPS."""
+    import nibabel as nb
+
+    from qsiprep.interfaces.tortoise import DIFFPREPDisplacementFields
+    from qsiprep.utils.jacobian import _okan_source_index
+
+    series, transforms, rows = _okan_series(tmp_path)
+    res = DIFFPREPDisplacementFields(
+        dwi_file=str(series), transformations_file=str(transforms)
+    ).run(cwd=str(tmp_path))
+
+    img = nb.load(series)
+    assert len(res.outputs.dwi_files) == len(res.outputs.forward_transforms) == 2
+    for vol, (dwi_file, field_file) in enumerate(
+        zip(res.outputs.dwi_files, res.outputs.forward_transforms, strict=True)
+    ):
+        np.testing.assert_array_equal(nb.load(dwi_file).dataobj, img.dataobj[..., vol])
+        field = nb.load(field_file)
+        assert field.shape == img.shape[:3] + (1, 3)
+        assert field.header.get_intent()[0] == 'vector'
+
+        index = np.indices(img.shape[:3], dtype=float).reshape(3, -1)
+        ras = np.asanyarray(field.dataobj).reshape(-1, 3).T * [[-1], [-1], [1]]
+        source = index + np.linalg.solve(img.affine[:3, :3], ras)
+        expected = _okan_source_index(rows[vol], img.shape[:3], img.affine).reshape(3, -1)
+        np.testing.assert_allclose(source, expected, atol=1e-4)
+
+    np.savetxt(transforms, rows[:1])
+    iface = DIFFPREPDisplacementFields(dwi_file=str(series), transformations_file=str(transforms))
+    with pytest.raises(ValueError, match='1 DIFFPREP transforms for the 2 volumes'):
+        iface.run(cwd=str(tmp_path))
+
+
+def test_diffprep_fields_reproduce_its_resampling_in_ants(tmp_path):
+    """Test that antsApplyTransforms with a field reproduces DIFFPREP's resampling.
+
+    ``resample_with_okan_transform`` is the reconstruction checked against TORTOISE's own
+    output; ITK's and scipy's linear interpolation agree wherever the sample is inside the
+    grid, so the two must match there.
+    """
+    if shutil.which('antsApplyTransforms') is None:
+        pytest.skip('antsApplyTransforms required for this test')
+    import nibabel as nb
+    from nipype.interfaces import ants
+
+    from qsiprep.interfaces.tortoise import DIFFPREPDisplacementFields
+    from qsiprep.utils.jacobian import _okan_source_index, resample_with_okan_transform
+
+    series, transforms, rows = _okan_series(tmp_path)
+    fields = DIFFPREPDisplacementFields(
+        dwi_file=str(series), transformations_file=str(transforms)
+    ).run(cwd=str(tmp_path))
+    expected = nb.load(
+        resample_with_okan_transform(str(series), str(transforms), str(tmp_path / 'expected.nii'))
+    ).get_fdata()
+
+    shape = expected.shape[:3]
+    for vol, (dwi_file, field_file) in enumerate(
+        zip(fields.outputs.dwi_files, fields.outputs.forward_transforms, strict=True)
+    ):
+        out = ants.ApplyTransforms(
+            dimension=3,
+            input_image=dwi_file,
+            reference_image=dwi_file,
+            transforms=[field_file],
+            interpolation='Linear',
+            output_image=str(tmp_path / f'ants_{vol}.nii.gz'),
+        ).run(cwd=str(tmp_path))
+        ours = nb.load(out.outputs.output_image).get_fdata()
+
+        source = _okan_source_index(rows[vol], shape, nb.load(series).affine)
+        inside = np.all(
+            [(source[axis] >= 1) & (source[axis] <= shape[axis] - 2) for axis in range(3)],
+            axis=0,
+        )
+        assert inside.mean() > 0.5
+        np.testing.assert_allclose(ours[inside], expected[..., vol][inside], rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ('extra_args', 'deferred'),
+    [
+        ([], True),
+        (['--niter', '3'], True),
+        (['--gibbs 1'], True),
+        (['--repol', '1'], True),
+        (['--s2v 1'], False),
+        # TORTOISE scales only its own final output for drift, not DIFFPREP's
+        (['--big_delta 0.03 --drift linear'], True),
+        (['--denoising', 'for_reg'], False),
+    ],
+)
+def test_defer_diffprep_resampling(extra_args, deferred):
+    from qsiprep.interfaces.tortoise import defer_diffprep_resampling
+
+    assert defer_diffprep_resampling(extra_args) is deferred
+
+
+@pytest.mark.parametrize(
+    ('settings', 'message'),
+    [
+        ({'extra_args': ['--rot_eddy_center', 'center_voxel']}, 'Set the "rot_eddy_center" key'),
+        ({'extra_args': ['--repol 1 --rot_eddy_center isocenter']}, 'Set the "rot_eddy_center"'),
+        ({'rot_eddy_center': 'centre_voxel'}, "it must be one of 'isocenter'"),
+    ],
+)
+def test_diffprep_config_refuses_a_center_qsiprep_cannot_follow(tmp_path, settings, message):
+    """Test that the center is set only by its key, to a value QSIPrep can reproduce."""
+    import json as _json
+
+    from qsiprep.utils.diffprep_config import load_diffprep_config
+
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(_json.dumps(settings))
+    with pytest.raises(ValueError, match=message):
+        load_diffprep_config(str(cfg))
+
+
+@pytest.mark.parametrize('center', ['isocenter', 'center_voxel', 'center_slice'])
+def test_diffprep_center_reaches_every_consumer(tmp_path, center):
+    """Test that DIFFPREP, its displacement fields and its Jacobian share one center."""
+    import json as _json
+
+    from qsiprep.interfaces.tortoise import DIFFPREP_CENTER_TEXT
+
+    config = _base_config()
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(_json.dumps({'rot_eddy_center': center}))
+    config.workflow.diffprep_config = str(cfg)
+    try:
+        wf = _build(_make_unit(), t2w_sdc=False, name='dp_center')
+    finally:
+        config.workflow.diffprep_config = None
+
+    for node in ('diffprep', 'ec_jacobian', 'diffprep_warps'):
+        assert wf.get_node(node).inputs.rot_eddy_center == center, node
+    assert f'centered on {DIFFPREP_CENTER_TEXT[center]}.' in wf.__desc__
+
+
+@pytest.mark.parametrize('rpe', [False, True])
+@pytest.mark.parametrize('extra_args', [[], ['--s2v', '1']])
+def test_diffprep_output_is_resampled_from_its_input(tmp_path, extra_args, rpe):
+    """Test that the outputs are resampled from DIFFPREP's input unless extra_args prevent it."""
+    import json as _json
+
+    config = _base_config()
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(_json.dumps({'extra_args': extra_args}))
+    config.workflow.diffprep_config = str(cfg)
+    unit = _make_unit()
+    if rpe:
+        rpe_file = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
+        _write_dummy_nii(rpe_file, nvols=2)
+        unit = _make_unit('rpe_series', rpe_series=[str(rpe_file)])
+    try:
+        wf = _build(unit, t2w_sdc=False, name='dp_fields')
+    finally:
+        config.workflow.diffprep_config = None
+
+    deferred = not extra_args
+    source = wf.get_node('diffprep_warps' if deferred else 'split_outputs')
+    edge = wf._graph.get_edge_data(source, wf.get_node('outputnode'))
+    assert ('dwi_files', 'dwi_files_to_transform') in edge['connect']
+    assert ('forward_transforms', 'to_dwi_ref_affines') in edge['connect']
+    assert (wf.get_node('diffprep_warps') is not None) == deferred
+    if rpe:
+        # The groups' uncorrected series are recombined only for the fields
+        recombine = wf.get_node('recombine_rpe_groups')
+        for group_id in (1, 2):
+            edge = wf._graph.get_edge_data(wf.get_node(f'diffprep_g{group_id}'), recombine)
+            connection = ('uncorrected_dwi_file', f'group{group_id}_uncorrected_dwi_file')
+            assert (connection in edge['connect']) == deferred
+        if deferred:
+            edge = wf._graph.get_edge_data(recombine, source)
+            assert ('uncorrected_dwi_file', 'dwi_file') in edge['connect']
+
+
 @pytest.mark.integration
 @pytest.mark.diffprep
 def test_reconstructed_transform_reproduces_moteddy(tmp_path, working_dir):
@@ -1672,12 +1916,12 @@ def test_reconstructed_transform_reproduces_moteddy(tmp_path, working_dir):
         return found[0]
 
     transformations = _one('*_moteddy_transformations.txt')
-    tortoise_output = _one('*_moteddy.nii')
-    # DIFFPREP's import step copies its input verbatim (same data, same
-    # header), so the tortoise_convert output stands in for the pruned
-    # ``_proc.nii`` without keeping a second copy of the series on disk.
-    stem = tortoise_output.name[: -len('_proc_moteddy.nii')]
-    imported = _one(f'tortoise_convert/{stem}.nii')
+    tortoise_output = transformations.with_name(
+        transformations.name.replace('_transformations.txt', '.nii')
+    )
+    imported = transformations.with_name(
+        transformations.name.replace('_moteddy_transformations.txt', '.nii')
+    )
 
     ours = resample_with_okan_transform(
         str(imported), str(transformations), str(tmp_path / 'ours.nii.gz')

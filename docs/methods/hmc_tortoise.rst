@@ -28,8 +28,19 @@ What runs
 4. Susceptibility distortion is corrected with TORTOISE's own tools where
    they apply (below), and the groups are recombined.
 
-Like ``eddy``, DIFFPREP writes its own corrected volumes, so the output is
-interpolated twice. The eddy-current Jacobian modulation of the DIFFPREP
+DIFFPREP's corrected volumes are used for quality control, the CNR map and
+distortion correction, but not for the output. Each volume's transform is
+written as a displacement field and applied, with the other transforms, in the
+single final resampling, so the output is interpolated once. With ``--repol``,
+DIFFPREP replaces outliers in the volumes before it resamples them, and the
+output is resampled from those replaced volumes (``_native_repol.nii``), so it
+keeps the replacements and is still interpolated once. ``extra_args`` that
+make DIFFPREP's corrected series more than that resampling (``--s2v``, which
+regrids each slice from scattered points, and ``--denoising``) switch this
+off: the output is then resampled from the corrected series, which is
+interpolated twice. ``--drift`` has no effect on *QSIPrep*'s output: TORTOISE
+fits the signal drift after DIFFPREP but applies it only to its own final
+output, which *QSIPrep* does not use. The eddy-current Jacobian modulation of the DIFFPREP
 transform is applied by *QSIPrep* at the final resampling (see
 :ref:`jacobian_methods`), and the per-volume eddy parameters go to the
 confounds file. The per-slice model fit is shown in the carpet plot.
@@ -98,10 +109,24 @@ Configuring DIFFPREP
      - b-value of a shell to synthesize for DRBUDDI's registration target
        (``null``, the default, is off). ``drbuddi_synth_shell_ndirs`` sets
        its number of directions (default 30).
-   * - ``b0_id``, ``is_human_brain``, ``rot_eddy_center``
+   * - ``b0_id``, ``is_human_brain``
      - Passed through to DIFFPREP.
+   * - ``rot_eddy_center``
+     - The point DIFFPREP's rotations and eddy-current polynomial are centered
+       on: ``"isocenter"`` (the default; the scanner isocenter, world
+       coordinate 0), ``"center_voxel"`` (the center voxel of the image) or
+       ``"center_slice"``. TORTOISE's help describes ``center_slice`` as the
+       in-plane isocenter on the central slice, but DIFFPREP computes it as the
+       center voxel, exactly as ``"center_voxel"``; *QSIPrep* follows what
+       DIFFPREP computes and logs a warning. *QSIPrep* applies DIFFPREP's
+       transforms itself, about this same center, in the final resampling and
+       the eddy-current Jacobian. Set it only with this key: a
+       ``--rot_eddy_center`` in ``extra_args``, or any other value, is an error,
+       because TORTOISE would use it for DIFFPREP alone (and reads an unknown
+       value as ``center_slice``). The methods text names the center.
    * - ``extra_args``
-     - A list of extra command-line arguments for DIFFPREP.
+     - A list of extra command-line arguments for DIFFPREP. Some of them make
+       the output interpolated twice (see above).
    * - ``use_cuda``
      - Run the GPU build. ``--gpu`` overrides it.
 

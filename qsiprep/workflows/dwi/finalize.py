@@ -32,6 +32,8 @@ from ...interfaces.mrtrix import DWIBiasCorrect, MRTrixGradientTable
 from ...interfaces.nilearn import Merge
 from ...interfaces.noise_map import NOISE_QUANTITIES, ResampleNoiseMaps
 from ...interfaces.reports import GradientPlot, SDCWarpPlot, SeriesQC
+from ...interfaces.tortoise import defer_diffprep_resampling
+from ...utils.diffprep_config import load_diffprep_config
 from ...utils.eddy_config import (
     eddy_applies_gre,
     eddy_modulates_distortion,
@@ -1234,8 +1236,12 @@ def _noise_map_node(unit, fieldmap_in_eddy, kind='noise', name='resample_noise')
 
     hmc_tool = unit.run.hmc_stage.tool
     approximations = []
-    if hmc_tool in ('eddy', 'tortoise'):
-        backend = 'eddy' if hmc_tool == 'eddy' else 'DIFFPREP'
+    backend = {'eddy': 'eddy', 'tortoise': 'DIFFPREP'}.get(hmc_tool)
+    if backend == 'DIFFPREP' and defer_diffprep_resampling(
+        load_diffprep_config(config.workflow.diffprep_config)['extra_args']
+    ):
+        backend = None
+    if backend is not None:
         approximations.append(
             f'{backend} resampled the volumes itself and exports no transform for them, so the '
             f"head motion of each series' reference b=0 volume is not applied to its {map_name}."
