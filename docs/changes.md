@@ -577,7 +577,7 @@ There are important software updates in this release, along with a lot of infras
 
 ### Important Changes
 
-* FSL version 6.0.7.8 is now in qsiprep. This contains 2 [serious bugfixes](https://fsl.fmrib.ox.ac.uk/fsl/docs/#/development/history/changelog-6.0.7.8.md). One has to do with susceptibility-by-volume correction and the other resulted in incorrect CNR values being calculated.
+* FSL version 6.0.7.8 is now in qsiprep. This contains 2 [serious bugfixes](https://fsl.fmrib.ox.ac.uk/fsl/docs/development/history/changelog-6.0.7.8.html). One has to do with susceptibility-by-volume correction and the other resulted in incorrect CNR values being calculated.
 * DSI Studio has been updated to fix a bug in [Neighboring DWI Correlation](https://github.com/frankyeh/DSI-Studio/issues/84).
 * You can use `"mporder"` in your eddy config json file and the slice timings will automatically be created and passed to eddy (even if you're concatenating runs)
 * Recon workflows can now include a "bundle mapping" and "scalar mapping", where scalars created in individual workflows can be mapped to a template or summarized inside autotrack bundles. This does not do tract profiles or surface mapping - yet. See `qsiprep/data/pipelines/hbcd_scalar_maps.json` for an example.
@@ -785,7 +785,7 @@ A lot of changes in QSIPrep. The big-picture changes are
     very accurate. The hybrid surface-volume segmentation (HSVS) is
     *amazing* and should be considered the default way to use the
     MRtrix3/3Tissue workflows. The
-    [documentation](https://qsiprep.readthedocs.io/en/latest/reconstruction.html)
+    [documentation](https://github.com/PennLINC/qsiprep/blob/0.15.1/docs/reconstruction.rst)
     describes the new built-in workflow names.
  4. The reconstruction workflows have been totally refactored. This won't
     affect the outputs of the reconstruction workflows, but will affect
