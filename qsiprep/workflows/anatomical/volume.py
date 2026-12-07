@@ -1227,6 +1227,9 @@ def init_t2w_to_acpc_wf(anchors=(), do_biascorr=True, name='t2w_to_acpc_wf'):
 
 
 def _pick(in_list, index):
+    # nipype hands a one-item list over as the item itself
+    if isinstance(in_list, str):
+        in_list = [in_list]
     return in_list[index]
 
 

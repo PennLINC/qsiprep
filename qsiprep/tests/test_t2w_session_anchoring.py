@@ -355,25 +355,32 @@ def test_ants_applies_the_first_initial_transform_first(tmp_path):
     ('num_t2ws', 'anchors'),
     [(1, [(T1W[0],)]), (1, None), (2, [(T1W[0],), ()])],
 )
-def test_t2w_graph_expands_when_fed_by_a_node(num_t2ws, anchors):
-    """Test that nipype can expand the graph when a node, not an input, supplies the T2ws.
+def test_t2ws_from_a_node_reach_their_registrations(num_t2ws, anchors, tmp_path):
+    """Test that each T2w reaches its own registration when a node supplies the T2ws.
 
-    The subject workflow feeds them from ``bidssrc``. nipype then removes the
-    identity nodes between, and refuses two inline connection functions in series.
+    The subject workflow feeds them from ``bidssrc``, which hands a single T2w
+    over as a bare path rather than a one-item list. nipype removes the identity
+    nodes between, refuses two inline connection functions in series, and
+    evaluates the remaining one on what ``bidssrc`` gave.
     """
+    import re
     from copy import deepcopy
 
     from nipype.interfaces import utility as niu
     from nipype.pipeline import engine as pe
-    from nipype.pipeline.engine.utils import generate_expanded_graph
+    from nipype.pipeline.engine.utils import evaluate_connect_function, generate_expanded_graph
 
     from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
 
     _config()
+    paths = []
+    for index in range(num_t2ws):
+        path = tmp_path / f'sub-1_ses-0{index + 1}_T2w.nii.gz'
+        path.touch()
+        paths.append(str(path))
+
     outer = pe.Workflow(name=f'outer_{num_t2ws}_{anchors is None}')
     t2ws = pe.Node(niu.Merge(num_t2ws), name='t2ws')
-    for index in range(num_t2ws):
-        setattr(t2ws.inputs, f'in{index + 1}', f'/data/sub-1_ses-0{index + 1}_T2w.nii.gz')
     consumer = pe.Node(niu.IdentityInterface(fields=['t2_preproc', 't2w_unfatsat']), name='used')
     wf = init_t2w_preproc_wf(num_t2ws=num_t2ws, t2w_anchors=anchors)
     outer.connect([
@@ -383,4 +390,20 @@ def test_t2w_graph_expands_when_fed_by_a_node(num_t2ws, anchors):
             ('outputnode.t2w_unfatsat', 't2w_unfatsat'),
         ]),
     ])  # fmt:skip
-    generate_expanded_graph(deepcopy(outer._create_flat_graph()))
+    graph = generate_expanded_graph(deepcopy(outer._create_flat_graph()))
+
+    fed = paths[0] if num_t2ws == 1 else paths
+    feed = next(node for node in graph.nodes if node.name == 't2ws')
+    reached = {}
+    for _, node, data in graph.out_edges(feed, data=True):
+        for source, field in data['connect']:
+            value = (
+                fed
+                if isinstance(source, str)
+                else evaluate_connect_function(source[1], source[2], fed)
+            )
+            node.set_input(field, value)
+            if node.name == 'template_dimensions':
+                index = int(re.search(r't2w_to_acpc_(\d+)_wf', node.fullname).group(1))
+                reached[index] = list(node.inputs.t1w_list)
+    assert reached == {index: [path] for index, path in enumerate(paths)}
