@@ -349,3 +349,38 @@ def test_ants_applies_the_first_initial_transform_first(tmp_path):
     np.testing.assert_allclose(
         linear_transform_matrix(result.outputs.forward_transforms[0]), second @ first, atol=1e-3
     )
+
+
+@pytest.mark.parametrize(
+    ('num_t2ws', 'anchors'),
+    [(1, [(T1W[0],)]), (1, None), (2, [(T1W[0],), ()])],
+)
+def test_t2w_graph_expands_when_fed_by_a_node(num_t2ws, anchors):
+    """Test that nipype can expand the graph when a node, not an input, supplies the T2ws.
+
+    The subject workflow feeds them from ``bidssrc``. nipype then removes the
+    identity nodes between, and refuses two inline connection functions in series.
+    """
+    from copy import deepcopy
+
+    from nipype.interfaces import utility as niu
+    from nipype.pipeline import engine as pe
+    from nipype.pipeline.engine.utils import generate_expanded_graph
+
+    from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
+
+    _config()
+    outer = pe.Workflow(name=f'outer_{num_t2ws}_{anchors is None}')
+    t2ws = pe.Node(niu.Merge(num_t2ws), name='t2ws')
+    for index in range(num_t2ws):
+        setattr(t2ws.inputs, f'in{index + 1}', f'/data/sub-1_ses-0{index + 1}_T2w.nii.gz')
+    consumer = pe.Node(niu.IdentityInterface(fields=['t2_preproc', 't2w_unfatsat']), name='used')
+    wf = init_t2w_preproc_wf(num_t2ws=num_t2ws, t2w_anchors=anchors)
+    outer.connect([
+        (t2ws, wf, [('out', 'inputnode.t2w_images')]),
+        (wf, consumer, [
+            ('outputnode.t2_preproc', 't2_preproc'),
+            ('outputnode.t2w_unfatsat', 't2w_unfatsat'),
+        ]),
+    ])  # fmt:skip
+    generate_expanded_graph(deepcopy(outer._create_flat_graph()))

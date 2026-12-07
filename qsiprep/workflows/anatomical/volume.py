@@ -1035,8 +1035,9 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
         )
     workflow.__postdesc__ += '\n'
 
-    t2w_heads = pe.Node(niu.Merge(num_t2ws), name='t2w_heads')
-    t2w_unfatsats = pe.Node(niu.Merge(num_t2ws), name='t2w_unfatsats')
+    # nipype refuses two inline connection functions in series once it removes
+    # the identity nodes between them, so _pick is the only one on this path
+    t2w_to_acpc_wfs = []
     for index, anchors in enumerate(t2w_anchors):
         t2w_to_acpc_wf = init_t2w_to_acpc_wf(
             anchors=anchors, do_biascorr=do_biascorr, name=f't2w_to_acpc_{index}_wf'
@@ -1050,16 +1051,25 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
                 ('anat_template_transforms', 'inputnode.anat_template_transforms'),
                 ('acpc_transform', 'inputnode.acpc_transform'),
             ]),
-            (t2w_to_acpc_wf, t2w_heads, [('outputnode.t2w_acpc', f'in{index + 1}')]),
-            (t2w_to_acpc_wf, t2w_unfatsats, [('outputnode.unfatsat_acpc', f'in{index + 1}')]),
         ])  # fmt:skip
+        t2w_to_acpc_wfs.append(t2w_to_acpc_wf)
 
     if num_t2ws == 1:
         workflow.connect([
-            (t2w_heads, outputnode, [(('out', _get_first), 't2_preproc')]),
-            (t2w_unfatsats, outputnode, [(('out', _get_first), 't2w_unfatsat')]),
+            (t2w_to_acpc_wfs[0], outputnode, [
+                ('outputnode.t2w_acpc', 't2_preproc'),
+                ('outputnode.unfatsat_acpc', 't2w_unfatsat'),
+            ]),
         ])  # fmt:skip
         return workflow
+
+    t2w_heads = pe.Node(niu.Merge(num_t2ws), name='t2w_heads')
+    t2w_unfatsats = pe.Node(niu.Merge(num_t2ws), name='t2w_unfatsats')
+    for index, t2w_to_acpc_wf in enumerate(t2w_to_acpc_wfs, start=1):
+        workflow.connect([
+            (t2w_to_acpc_wf, t2w_heads, [('outputnode.t2w_acpc', f'in{index}')]),
+            (t2w_to_acpc_wf, t2w_unfatsats, [('outputnode.unfatsat_acpc', f'in{index}')]),
+        ])  # fmt:skip
 
     average_t2w = pe.Node(ants.AverageImages(dimension=3, normalize=True), name='average_t2w')
     average_unfatsat = pe.Node(
@@ -1184,7 +1194,7 @@ def init_t2w_to_acpc_wf(anchors=(), do_biascorr=True, name='t2w_to_acpc_wf'):
     check_placement = pe.Node(CheckT2wPlacement(), name='check_placement')
 
     workflow.connect([
-        (inputnode, anat_reference_wf, [(('t2w_image', _as_list), 'inputnode.images')]),
+        (inputnode, anat_reference_wf, [('t2w_image', 'inputnode.images')]),
         (anat_reference_wf, synthstrip_anat_wf, [
             ('outputnode.template', 'inputnode.original_image'),
         ]),
@@ -1218,10 +1228,6 @@ def init_t2w_to_acpc_wf(anchors=(), do_biascorr=True, name='t2w_to_acpc_wf'):
 
 def _pick(in_list, index):
     return in_list[index]
-
-
-def _as_list(in_file):
-    return [in_file]
 
 
 def _session_transform(anchors, valid_list, template_transforms):
