@@ -447,6 +447,7 @@ def init_b0_hmc_wf(
         niu.IdentityInterface(
             fields=[
                 'final_template',
+                'final_template_mask',
                 'forward_transforms',
                 'iteration_templates',
                 'motion_params',
@@ -512,6 +513,10 @@ def init_b0_hmc_wf(
 
         # Attach to outputs
         # The last iteration aligned to the output from the second-to-last
+        if use_masks:
+            workflow.connect([
+                (reg_iters[-2], outputnode, [('outputnode.updated_mask', 'final_template_mask')]),
+            ])  # fmt:skip
         workflow.connect([
             (reg_iters[-2], outputnode, [('outputnode.updated_template', 'final_template')]),
             (reg_iters[-1], outputnode, [
@@ -541,6 +546,7 @@ def init_b0_hmc_wf(
                 # only used if use_masks
                 ('template_mask', 'inputnode.template_mask'),
             ]),
+            (inputnode, outputnode, [('template_mask', 'final_template_mask')]),
             (reg_to_first, outputnode, [
                 ('averaged_images.output_average_image', 'final_template'),
                 ('outputnode.affine_transforms', 'forward_transforms'),

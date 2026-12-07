@@ -10,6 +10,7 @@ import nibabel as nb
 import nilearn.image as nim
 import numpy as np
 from dipy.segment.threshold import otsu
+from nibabel.processing import resample_from_to
 from nipype import logging
 from nipype.interfaces.base import (
     BaseInterfaceInputSpec,
@@ -151,6 +152,134 @@ def calculate_nonbrain_saturation(head_img, brain_mask_img):
     non_brain_head_median = np.median(head_data[nbmask > 0])
 
     return in_brain_median, non_brain_head_median
+
+
+class _CheckMergeAlignmentInputSpec(BaseInterfaceInputSpec):
+    in_file = File(exists=True, mandatory=True, desc='Merged template, passed through')
+    aligned_images = traits.List(
+        File(exists=True), mandatory=True, desc='Merged images, resampled onto the template grid'
+    )
+    mask = File(exists=True, mandatory=True, desc='Mask the merge registrations were driven by')
+    source_files = traits.List(traits.Str, desc='Input file names, in aligned_images order')
+    min_correlation = traits.Float(
+        0.5, usedefault=True, desc='Lowest acceptable correlation with the first image'
+    )
+
+
+class _CheckMergeAlignmentOutputSpec(TraitedSpec):
+    out_file = File(exists=True, desc='in_file, once every image passed')
+    correlations = traits.List(traits.Float, desc='Correlation of each image with the first')
+
+
+class CheckMergeAlignment(SimpleInterface):
+    """Stop when an image of an anatomical merge did not land on the others.
+
+    A merge registration that settles in a false optimum leaves a template holding
+    two heads, and every later step aligns to that mixture without complaint. Each
+    aligned image is correlated with the first inside the registration mask:
+    aligned images of one head have scored 0.95-0.98, misaligned ones 0.03-0.10.
+    """
+
+    input_spec = _CheckMergeAlignmentInputSpec
+    output_spec = _CheckMergeAlignmentOutputSpec
+
+    def _run_interface(self, runtime):
+        images = [nb.load(path) for path in self.inputs.aligned_images]
+        mask_img = resample_from_to(nb.load(self.inputs.mask), images[0], order=0)
+        mask = np.asanyarray(mask_img.dataobj) > 0
+        first = np.asanyarray(images[0].dataobj, dtype='float32')[mask]
+        names = (
+            self.inputs.source_files
+            if isdefined(self.inputs.source_files)
+            else self.inputs.aligned_images
+        )
+        correlations = [1.0]
+        for img in images[1:]:
+            data = np.asanyarray(img.dataobj, dtype='float32')[mask]
+            correlations.append(float(np.corrcoef(first, data)[0, 1]))
+        self._results['correlations'] = correlations
+
+        failed = [
+            f'{os.path.basename(name)} (correlation {value:.2f})'
+            for name, value in zip(names, correlations, strict=False)
+            if not value >= self.inputs.min_correlation
+        ]
+        if failed:
+            raise RuntimeError(
+                f'Merging the anatomical images failed: {", ".join(failed)} did not align '
+                f'with {os.path.basename(names[0])} (correlation below '
+                f'{self.inputs.min_correlation} inside the brain). Check the input images, or '
+                'process the sessions separately with --subject-anatomical-reference sessionwise.'
+            )
+        self._results['out_file'] = self.inputs.in_file
+        return runtime
+
+
+class _CheckT2wPlacementInputSpec(BaseInterfaceInputSpec):
+    in_file = File(exists=True, mandatory=True, desc='T2w resampled into ACPC, passed through')
+    in_unfatsat = File(
+        exists=True, mandatory=True, desc='Skull-desaturated T2w in ACPC, passed through'
+    )
+    t2w_mask = File(exists=True, mandatory=True, desc="The T2w's own brain mask, in ACPC")
+    anat_mask = File(exists=True, mandatory=True, desc='Anatomical reference brain mask, in ACPC')
+    source_file = traits.Str(desc='T2w file name, for the error message')
+    min_coverage = traits.Float(
+        0.95, usedefault=True, desc='Lowest share of the reference brain the T2w may cover'
+    )
+    min_dice = traits.Float(
+        0.8, usedefault=True, desc='Lowest Dice between the T2w and reference brain masks'
+    )
+
+
+class _CheckT2wPlacementOutputSpec(TraitedSpec):
+    out_file = File(exists=True, desc='in_file, once it passed')
+    out_unfatsat = File(exists=True, desc='in_unfatsat, once it passed')
+    coverage = traits.Float(desc='Share of the reference brain mask where the T2w is nonzero')
+    dice = traits.Float(desc='Dice overlap of the two brain masks')
+
+
+class CheckT2wPlacement(SimpleInterface):
+    """Stop when a T2w did not land on the anatomical reference in ACPC.
+
+    DRBUDDI and unpile register to this image, and both run without complaint on a
+    T2w that covers part of the brain or sits beside it. Outside its field of view
+    the resampled T2w is exactly zero, so the share of the reference brain it covers
+    measures what was cut off, and the overlap of the two brain masks measures
+    where the rest went.
+    """
+
+    input_spec = _CheckT2wPlacementInputSpec
+    output_spec = _CheckT2wPlacementOutputSpec
+
+    def _run_interface(self, runtime):
+        anat_mask = np.asanyarray(nb.load(self.inputs.anat_mask).dataobj) > 0
+        t2w_mask = np.asanyarray(nb.load(self.inputs.t2w_mask).dataobj) > 0
+        t2w = np.asanyarray(nb.load(self.inputs.in_file).dataobj)
+        if not anat_mask.shape == t2w_mask.shape == t2w.shape[:3]:
+            raise ValueError('The T2w and both brain masks must share one grid')
+
+        coverage = float(np.count_nonzero(t2w[anat_mask]) / max(anat_mask.sum(), 1))
+        overlap = np.count_nonzero(anat_mask & t2w_mask)
+        dice = float(2 * overlap / max(anat_mask.sum() + t2w_mask.sum(), 1))
+        self._results['coverage'] = coverage
+        self._results['dice'] = dice
+        LOGGER.info('T2w in ACPC: brain coverage %.3f, brain mask Dice %.3f', coverage, dice)
+
+        name = (
+            os.path.basename(self.inputs.source_file)
+            if isdefined(self.inputs.source_file)
+            else os.path.basename(self.inputs.in_file)
+        )
+        if coverage < self.inputs.min_coverage or dice < self.inputs.min_dice:
+            raise RuntimeError(
+                f'{name} did not land on the anatomical reference: it covers {coverage:.1%} '
+                f'of the brain (at least {self.inputs.min_coverage:.0%} expected) and its brain '
+                f'mask overlaps the reference brain mask with Dice {dice:.2f} (at least '
+                f'{self.inputs.min_dice} expected). DRBUDDI and unpile would register to it.'
+            )
+        self._results['out_file'] = self.inputs.in_file
+        self._results['out_unfatsat'] = self.inputs.in_unfatsat
+        return runtime
 
 
 class _GetTemplateInputSpec(BaseInterfaceInputSpec):

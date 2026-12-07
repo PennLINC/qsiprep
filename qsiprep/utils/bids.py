@@ -169,6 +169,33 @@ def _parse_bids_name(path):
     return entities, suffix, extension
 
 
+def same_session_images(images, references):
+    """List, for each image, the reference images acquired in the same session.
+
+    Parameters
+    ----------
+    images : list of str
+        BIDS image paths, e.g. a subject's T2w images.
+    references : list of str
+        BIDS image paths to pair them with, e.g. the same subject's T1w images.
+
+    Returns
+    -------
+    list of tuple of str
+        One tuple per image, in order, holding the references whose ``ses`` entity
+        matches the image's, in their original order. Files without a ``ses``
+        entity all belong to one session.
+    """
+
+    def _session(path):
+        return _parse_bids_name(path)[0].get('ses')
+
+    return [
+        tuple(str(ref) for ref in references if _session(ref) == _session(image))
+        for image in images
+    ]
+
+
 def _inheritance_levels(path):
     """List the directories that may hold files applicable to ``path``.
 

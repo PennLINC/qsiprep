@@ -47,7 +47,12 @@ from niworkflows.interfaces.reportlets.masks import ROIsPlot
 from ... import config
 from ...data import load as load_data
 from ...interfaces import Conform, DerivativesDataSink
-from ...interfaces.anatomical import DesaturateSkull, GetTemplate
+from ...interfaces.anatomical import (
+    CheckMergeAlignment,
+    CheckT2wPlacement,
+    DesaturateSkull,
+    GetTemplate,
+)
 from ...interfaces.ants import ImageMath
 from ...interfaces.freesurfer import (
     FixHeaderSynthStrip,
@@ -122,6 +127,7 @@ def init_anat_preproc_wf(
     acpc_anchor,
     do_biascorr=True,
     t2w_do_biascorr=True,
+    t2w_anchors=None,
     name='anat_preproc_wf',
 ):
     r"""Build a workflow that runs the anatomical preprocessing stages of qsiprep.
@@ -162,6 +168,9 @@ def init_anat_preproc_wf(
         Whether to apply N4 bias correction to the T1w(?) or not. Default is True.
     t2w_do_biascorr : bool, optional
         Whether to apply N4 bias correction to the T2w or not. Default is True.
+    t2w_anchors : list of tuple of str, optional
+        For each additional T2w, the T1w images from its session, which
+        initialize its registration (see :func:`init_t2w_preproc_wf`).
     name : str, optional
         Name of workflow (default: ``anat_preproc_wf``)
 
@@ -625,13 +634,22 @@ was used to restrict the nonlinear registration to the template. """
         ])  # fmt:skip
     elif num_additional_t2ws > 0:
         t2w_preproc_wf = init_t2w_preproc_wf(
-            do_biascorr=t2w_do_biascorr,
             num_t2ws=num_additional_t2ws,
+            t2w_anchors=t2w_anchors,
+            do_biascorr=t2w_do_biascorr,
             name='t2w_preproc_wf',
         )
         workflow.connect([
             (rigid_acpc_resample_brain, t2w_preproc_wf, [
                 ('output_image', 'inputnode.t1_brain'),
+            ]),
+            (rigid_acpc_resample_mask, t2w_preproc_wf, [('output_image', 'inputnode.t1_mask')]),
+            (anat_reference_wf, t2w_preproc_wf, [
+                ('outputnode.valid_list', 'inputnode.anat_valid_list'),
+                ('outputnode.template_transforms', 'inputnode.anat_template_transforms'),
+            ]),
+            (anat_normalization_wf, t2w_preproc_wf, [
+                ('outputnode.to_template_rigid_transform', 'inputnode.acpc_transform'),
             ]),
             (inputnode, t2w_preproc_wf, [('t2w', 'inputnode.t2w_images')]),
             (t2w_preproc_wf, outputnode, [
@@ -867,7 +885,7 @@ was used to restrict the nonlinear registration to the template. """
         ])  # fmt:skip
 
     if num_additional_t2ws > 0:
-        # t2_preproc is the merged (unbiased) T2w template in ACPC; t2w_unfatsat
+        # t2_preproc is the T2w (averaged when there are several) in ACPC; t2w_unfatsat
         # is the image DRBUDDI and unpile actually register to. They
         # are different images, so both are written. They exist only in ACPC, so
         # the written copies are moved onto the anatomical-resolution grid as is.
@@ -909,15 +927,79 @@ was used to restrict the nonlinear registration to the template. """
     return workflow
 
 
-def init_t2w_preproc_wf(num_t2ws, do_biascorr=True, name='t2w_preproc_wf'):
-    """Build a workflow that preprocesses additional T2w images.
+def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_preproc_wf'):
+    """Build a workflow that brings the T2w images into ACPC alongside a T1w reference.
 
-    If T1w is the anatomical contrast, you may also want to process the T2ws for
-    worlflows that can use them (ie DRBUDDI).
+    DRBUDDI and unpile use the result as their structural target. Each T2w is
+    registered to the ACPC T1w brain on its own, resampled into ACPC once, and the
+    results are averaged there.
+
+    A T1w and a T2w acquired in the same session share the head position, and
+    the T1w merge has already found where that session's head is. A T2w with a
+    T1w from its own session (an anchor) therefore starts from that T1w's
+    transforms into ACPC, so the registration only has to remove the motion
+    between the two scans. A T2w without one starts from an ``antsAI`` search
+    over rotations.
+
+    .. workflow::
+        :graph2use: orig
+        :simple_form: yes
+
+        from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
+
+        wf = init_t2w_preproc_wf(
+            num_t2ws=2,
+            t2w_anchors=[('sub-01_ses-01_T1w.nii.gz',), ()],
+        )
+
+    Parameters
+    ----------
+    num_t2ws : int
+        Number of T2w images.
+    t2w_anchors : list of tuple of str, optional
+        For each T2w, in input order, the T1w images of its session (see
+        :func:`qsiprep.utils.bids.same_session_images`). The first of them that
+        the T1w template kept anchors it. ``None`` leaves every T2w unanchored.
+    do_biascorr : bool, optional
+        Whether to apply N4 bias correction to the T2ws. Default is True.
+
+    Inputs
+    ------
+    t2w_images
+        List of T2w images
+    t1_brain, t1_mask
+        The skull-stripped ACPC T1w and its brain mask
+    anat_valid_list, anat_template_transforms
+        The T1w images the T1w template kept, and each one's transform from the
+        template, in the same order
+    acpc_transform
+        The transform from ACPC to the T1w template
+
+    Outputs
+    -------
+    t2_preproc
+        The T2w, bias corrected, in ACPC (the average when there are several)
+    t2w_unfatsat
+        The T2w before bias correction, with the non-brain signal desaturated,
+        in ACPC (the average when there are several)
     """
+    if t2w_anchors is None:
+        t2w_anchors = [()] * num_t2ws
+    if len(t2w_anchors) != num_t2ws:
+        raise ValueError(f'Got {len(t2w_anchors)} sets of T2w anchors for {num_t2ws} T2w images')
+
     workflow = Workflow(name=name)
     inputnode = pe.Node(
-        niu.IdentityInterface(fields=['t2w_images', 't1_brain']),
+        niu.IdentityInterface(
+            fields=[
+                't2w_images',
+                't1_brain',
+                't1_mask',
+                'anat_valid_list',
+                'anat_template_transforms',
+                'acpc_transform',
+            ]
+        ),
         name='inputnode',
     )
     outputnode = pe.Node(
@@ -925,33 +1007,164 @@ def init_t2w_preproc_wf(num_t2ws, do_biascorr=True, name='t2w_preproc_wf'):
         name='outputnode',
     )
 
-    # Ensure there is 1 and only 1 T2w reference
-    anat_reference_wf = init_anat_template_wf(num_images=num_t2ws, do_biascorr=do_biascorr)
-    # ^ this also provides some boilerplate.
-    workflow.__postdesc__ = """\
-The T2w image was registered to the AC-PC-aligned T1w reference with an affine
-transform estimated by `antsRegistration`, initialized by a global search over
-rotations with `antsAI`.
-"""
-    # Skull strip the anatomical reference
+    num_anchored = sum(bool(anchors) for anchors in t2w_anchors)
+    if num_t2ws == 1:
+        subject = 'The T2w image was'
+    else:
+        subject = f'Each of the {num_t2ws} T2w images was'
+    workflow.__postdesc__ = (
+        f'{subject} registered to the AC-PC-aligned T1w reference with an affine '
+        'transform estimated by `antsRegistration`'
+    )
+    if num_anchored == num_t2ws:
+        workflow.__postdesc__ += (
+            ', initialized by the transform of the T1w image from the same session'
+        )
+    elif num_anchored:
+        workflow.__postdesc__ += (
+            ', initialized by the transform of the T1w image from the same session or, '
+            'for a T2w from a session without a T1w, by a global search over rotations '
+            'with `antsAI`'
+        )
+    else:
+        workflow.__postdesc__ += ', initialized by a global search over rotations with `antsAI`'
+    workflow.__postdesc__ += '.'
+    if num_t2ws > 1:
+        workflow.__postdesc__ += (
+            ' The T2w images were resampled into AC-PC space and averaged there.'
+        )
+    workflow.__postdesc__ += '\n'
+
+    t2w_heads = pe.Node(niu.Merge(num_t2ws), name='t2w_heads')
+    t2w_unfatsats = pe.Node(niu.Merge(num_t2ws), name='t2w_unfatsats')
+    for index, anchors in enumerate(t2w_anchors):
+        t2w_to_acpc_wf = init_t2w_to_acpc_wf(
+            anchors=anchors, do_biascorr=do_biascorr, name=f't2w_to_acpc_{index}_wf'
+        )
+        workflow.connect([
+            (inputnode, t2w_to_acpc_wf, [
+                (('t2w_images', _pick, index), 'inputnode.t2w_image'),
+                ('t1_brain', 'inputnode.t1_brain'),
+                ('t1_mask', 'inputnode.t1_mask'),
+                ('anat_valid_list', 'inputnode.anat_valid_list'),
+                ('anat_template_transforms', 'inputnode.anat_template_transforms'),
+                ('acpc_transform', 'inputnode.acpc_transform'),
+            ]),
+            (t2w_to_acpc_wf, t2w_heads, [('outputnode.t2w_acpc', f'in{index + 1}')]),
+            (t2w_to_acpc_wf, t2w_unfatsats, [('outputnode.unfatsat_acpc', f'in{index + 1}')]),
+        ])  # fmt:skip
+
+    if num_t2ws == 1:
+        workflow.connect([
+            (t2w_heads, outputnode, [(('out', _get_first), 't2_preproc')]),
+            (t2w_unfatsats, outputnode, [(('out', _get_first), 't2w_unfatsat')]),
+        ])  # fmt:skip
+        return workflow
+
+    average_t2w = pe.Node(ants.AverageImages(dimension=3, normalize=True), name='average_t2w')
+    average_unfatsat = pe.Node(
+        ants.AverageImages(dimension=3, normalize=True), name='average_unfatsat'
+    )
+    workflow.connect([
+        (t2w_heads, average_t2w, [('out', 'images')]),
+        (t2w_unfatsats, average_unfatsat, [('out', 'images')]),
+        (average_t2w, outputnode, [('output_average_image', 't2_preproc')]),
+        (average_unfatsat, outputnode, [('output_average_image', 't2w_unfatsat')]),
+    ])  # fmt:skip
+
+    return workflow
+
+
+def init_t2w_to_acpc_wf(anchors=(), do_biascorr=True, name='t2w_to_acpc_wf'):
+    """Register one T2w to the ACPC T1w brain and resample it into ACPC.
+
+    The run stops if the result does not cover the T1w brain (see
+    :class:`~qsiprep.interfaces.anatomical.CheckT2wPlacement`).
+
+    .. workflow::
+        :graph2use: orig
+        :simple_form: yes
+
+        from qsiprep.workflows.anatomical.volume import init_t2w_to_acpc_wf
+
+        wf = init_t2w_to_acpc_wf(anchors=('sub-01_ses-01_T1w.nii.gz',))
+
+    Parameters
+    ----------
+    anchors : tuple of str
+        The T1w images from the T2w's session. Empty for a T2w without one, which
+        is then initialized by an ``antsAI`` rotation search.
+    do_biascorr : bool, optional
+        Whether to apply N4 bias correction to the T2w. Default is True.
+    """
+    workflow = Workflow(name=name)
+    inputnode = pe.Node(
+        niu.IdentityInterface(
+            fields=[
+                't2w_image',
+                't1_brain',
+                't1_mask',
+                'anat_valid_list',
+                'anat_template_transforms',
+                'acpc_transform',
+            ]
+        ),
+        name='inputnode',
+    )
+    outputnode = pe.Node(
+        niu.IdentityInterface(fields=['t2w_acpc', 'unfatsat_acpc']),
+        name='outputnode',
+    )
+
+    anat_reference_wf = init_anat_template_wf(num_images=1, do_biascorr=do_biascorr)
     synthstrip_anat_wf = init_synthstrip_wf(
         do_padding=True, unfatsat=True, name='synthstrip_anat_wf'
     )
 
-    # Perform registrations
     settings = str(load_data('affine.json'))
     t2_brain_to_t1_brain = pe.Node(
         ants.Registration(from_file=settings),
         name='t2_brain_to_t1_brain',
         n_procs=config.nipype.omp_nthreads,
     )
-    # The search initialization replaces the center-of-mass one from
-    # affine.json, which the SyN fieldmap workflow still relies on
+    # The initialization below replaces the center-of-mass one from affine.json,
+    # which the SyN fieldmap workflow still relies on
     t2_brain_to_t1_brain.inputs.initial_moving_transform_com = traits.Undefined
 
-    rotation_search_wf = init_rotation_search_wf(transform='Rigid')
+    if anchors:
+        session_transform = pe.Node(
+            niu.Function(
+                function=_session_transform,
+                input_names=['anchors', 'valid_list', 'template_transforms'],
+                output_names=['transform'],
+            ),
+            name='session_transform',
+        )
+        session_transform.inputs.anchors = list(anchors)
+        # antsRegistration applies the first-listed initial transform to an ACPC
+        # point first: ACPC -> T1w template, then T1w template -> session T1w
+        initial_transforms = pe.Node(niu.Merge(2, ravel_inputs=True), name='initial_transforms')
+        workflow.connect([
+            (inputnode, session_transform, [
+                ('anat_valid_list', 'valid_list'),
+                ('anat_template_transforms', 'template_transforms'),
+            ]),
+            (inputnode, initial_transforms, [('acpc_transform', 'in1')]),
+            (session_transform, initial_transforms, [('transform', 'in2')]),
+            (initial_transforms, t2_brain_to_t1_brain, [('out', 'initial_moving_transform')]),
+        ])  # fmt:skip
+    else:
+        rotation_search_wf = init_rotation_search_wf(transform='Rigid')
+        workflow.connect([
+            (synthstrip_anat_wf, rotation_search_wf, [
+                ('outputnode.brain_image', 'inputnode.moving_image'),
+            ]),
+            (inputnode, rotation_search_wf, [('t1_brain', 'inputnode.fixed_image')]),
+            (rotation_search_wf, t2_brain_to_t1_brain, [
+                ('outputnode.initial_transform', 'initial_moving_transform'),
+            ]),
+        ])  # fmt:skip
 
-    # Resampling
     rigid_resample_t2w = pe.Node(
         ants.ApplyTransforms(
             input_image_type=0, float=True, interpolation=_resample_interpolation()
@@ -964,41 +1177,69 @@ rotations with `antsAI`.
         ),
         name='rigid_resample_unfatsat',
     )
+    rigid_resample_mask = pe.Node(
+        ants.ApplyTransforms(input_image_type=0, float=True, interpolation=_label_interpolation()),
+        name='rigid_resample_mask',
+    )
+    check_placement = pe.Node(CheckT2wPlacement(), name='check_placement')
 
     workflow.connect([
-        (inputnode, anat_reference_wf, [('t2w_images', 'inputnode.images')]),
-
-        # Make a single anatomical reference. Pad it.
+        (inputnode, anat_reference_wf, [(('t2w_image', _as_list), 'inputnode.images')]),
         (anat_reference_wf, synthstrip_anat_wf, [
             ('outputnode.template', 'inputnode.original_image'),
         ]),
-        # (anat_reference_wf, outputnode, [
-        #    ('outputnode.template_transforms', 'anat_template_transforms'),
-        # ]),
-
-        # Register the skull-stripped T2w to the skull-stripped T1w
-        (synthstrip_anat_wf, rotation_search_wf, [
-            ('outputnode.brain_image', 'inputnode.moving_image'),
-        ]),
-        (inputnode, rotation_search_wf, [('t1_brain', 'inputnode.fixed_image')]),
-        (rotation_search_wf, t2_brain_to_t1_brain, [
-            ('outputnode.initial_transform', 'initial_moving_transform'),
-        ]),
         (synthstrip_anat_wf, t2_brain_to_t1_brain, [('outputnode.brain_image', 'moving_image')]),
         (inputnode, t2_brain_to_t1_brain, [('t1_brain', 'fixed_image')]),
-
-        # Resampling
-        (synthstrip_anat_wf, rigid_resample_unfatsat, [('outputnode.unfatsat', 'input_image')]),
         (anat_reference_wf, rigid_resample_t2w, [('outputnode.bias_corrected', 'input_image')]),
-        (inputnode, rigid_resample_unfatsat, [('t1_brain', 'reference_image')]),
-        (inputnode, rigid_resample_t2w, [('t1_brain', 'reference_image')]),
-        (t2_brain_to_t1_brain, rigid_resample_unfatsat, [('forward_transforms', 'transforms')]),
-        (t2_brain_to_t1_brain, rigid_resample_t2w, [('forward_transforms', 'transforms')]),
-        (rigid_resample_unfatsat, outputnode, [('output_image', 't2w_unfatsat')]),
-        (rigid_resample_t2w, outputnode, [('output_image', 't2_preproc')]),
+        (synthstrip_anat_wf, rigid_resample_unfatsat, [('outputnode.unfatsat', 'input_image')]),
+        (synthstrip_anat_wf, rigid_resample_mask, [('outputnode.brain_mask', 'input_image')]),
+    ])  # fmt:skip
+    for node in (rigid_resample_t2w, rigid_resample_unfatsat, rigid_resample_mask):
+        workflow.connect([
+            (inputnode, node, [('t1_brain', 'reference_image')]),
+            (t2_brain_to_t1_brain, node, [('forward_transforms', 'transforms')]),
+        ])  # fmt:skip
+    workflow.connect([
+        (inputnode, check_placement, [
+            ('t2w_image', 'source_file'),
+            ('t1_mask', 'anat_mask'),
+        ]),
+        (rigid_resample_t2w, check_placement, [('output_image', 'in_file')]),
+        (rigid_resample_unfatsat, check_placement, [('output_image', 'in_unfatsat')]),
+        (rigid_resample_mask, check_placement, [('output_image', 't2w_mask')]),
+        (check_placement, outputnode, [
+            ('out_file', 't2w_acpc'),
+            ('out_unfatsat', 'unfatsat_acpc'),
+        ]),
     ])  # fmt:skip
 
     return workflow
+
+
+def _pick(in_list, index):
+    return in_list[index]
+
+
+def _as_list(in_file):
+    return [in_file]
+
+
+def _session_transform(anchors, valid_list, template_transforms):
+    """Return the transform from the T1w template to the first anchor the template kept."""
+    import os
+
+    # nipype hands a one-item list over as the item itself
+    if isinstance(valid_list, str):
+        valid_list, template_transforms = [valid_list], [template_transforms]
+    kept = [os.path.abspath(path) for path in valid_list]
+    for anchor in anchors:
+        if os.path.abspath(anchor) in kept:
+            transform = template_transforms[kept.index(os.path.abspath(anchor))]
+            return transform[0] if isinstance(transform, list | tuple) else transform
+    raise RuntimeError(
+        'None of the T1w images from this T2w session were kept for the T1w template: '
+        + ', '.join(os.path.basename(anchor) for anchor in anchors)
+    )
 
 
 def _dilate_mask(in_file, iterations=8):
@@ -1087,7 +1328,7 @@ def anat_biascorrect_enabled(image_files=None):
     return True
 
 
-def init_anat_template_wf(num_images, do_biascorr=True) -> Workflow:
+def init_anat_template_wf(num_images, do_biascorr=True, name='anat_template_wf') -> Workflow:
     r"""Build a workflow that generates a canonically oriented structural template.
 
     This workflow generates a canonically oriented structural template from
@@ -1123,14 +1364,14 @@ def init_anat_template_wf(num_images, do_biascorr=True) -> Workflow:
     """
     from ..dwi.hmc import init_b0_hmc_wf
 
-    workflow = Workflow(name='anat_template_wf')
+    workflow = Workflow(name=name)
     contrast = config.workflow.anat_modality
 
     if num_images > 1:
         workflow.__desc__ = f"""\
 A {contrast} reference was computed from the {num_images} {contrast} images, after
 intensity nonuniformity correction, by registering them with `antsRegistration`
-(*ANTs* {ANTS_VERSION}) [@ants].
+(*ANTs* {ANTS_VERSION}) [@ants], starting from an alignment of their centers of mass.
 """.format(
             contrast=config.workflow.anat_modality,
             num_images=num_images,
@@ -1258,6 +1499,8 @@ intensity nonuniformity correction, by registering them with `antsRegistration`
     # the brain between sessions -- can pull the brains out of alignment. The
     # mask is built from the first conformed image, which the first round
     # registers to, and dilated for slack; it moves with the template after that.
+    # Sessions can place the head centimeters apart in scanner coordinates, which
+    # a Rigid registration from the headers alone does not reliably recover.
     align_to = config.workflow.subject_anatomical_reference
     anat_merge_wf = init_b0_hmc_wf(
         align_to='first' if (align_to == 'first-lex') else 'iterative',
@@ -1266,6 +1509,7 @@ intensity nonuniformity correction, by registering them with `antsRegistration`
         boilerplate=False,
         prioritize_omp=True,
         use_masks=True,
+        initialize_com=True,
         settings='unbiased_template',
     )
 
@@ -1306,12 +1550,20 @@ intensity nonuniformity correction, by registering them with `antsRegistration`
             (anat_conform, anat_merge_wf, [('out_file', 'inputnode.b0_images')]),
         ])  # fmt:skip
 
+    # Nothing downstream sees the template until every image landed on the first
+    check_merge = pe.Node(CheckMergeAlignment(), name='check_merge')
     workflow.connect([
-        (anat_merge_wf, outputnode, [
-            ('outputnode.final_template', 'template'),
-            ('outputnode.final_template', 'bias_corrected'),
-            ('outputnode.forward_transforms', 'template_transforms'),
+        (anat_merge_wf, check_merge, [
+            ('outputnode.final_template', 'in_file'),
+            ('outputnode.aligned_images', 'aligned_images'),
+            ('outputnode.final_template_mask', 'mask'),
         ]),
+        (template_dimensions, check_merge, [('t1w_valid_list', 'source_files')]),
+        (check_merge, outputnode, [
+            ('out_file', 'template'),
+            ('out_file', 'bias_corrected'),
+        ]),
+        (anat_merge_wf, outputnode, [('outputnode.forward_transforms', 'template_transforms')]),
     ])  # fmt:skip
 
     return workflow
@@ -2006,7 +2258,7 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
                 't1_std_template_lps',
                 't1_std_reverse_transforms',
                 't1_aseg',
-                # t2_preproc is the merged T2w template in ACPC; t2w_unfatsat
+                # t2_preproc is the (averaged) T2w in ACPC; t2w_unfatsat
                 # is the fat-suppressed variant that drives DRBUDDI and unpile.
                 # Separate images -- see init_t2w_preproc_wf.
                 't2w_source_files',
