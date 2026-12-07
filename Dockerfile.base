@@ -9,7 +9,7 @@ ARG TAG_TORTOISE=26.12.0
 ARG TAG_TORTOISECUDA=26.12.0
 ARG TAG_SYNB0=26.1.2
 ARG TAG_TRXSCAN=26.8.3
-ARG TAG_NIIMATH=26.10.2
+ARG TAG_NIIMATH=26.12.1
 
 FROM pennlinc/qsiprep-freesurfer:${TAG_FREESURFER} AS build_freesurfer
 FROM pennlinc/qsiprep-mrtrix3:${TAG_MRTRIX3} AS build_mrtrix3

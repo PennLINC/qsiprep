@@ -112,7 +112,7 @@ def niimath_version():
 
 @functools.cache
 def svht_denoise_version():
-    """Return svht_denoise's version (e.g. ``0.1.20261001``)."""
+    """Return svht_denoise's version (e.g. ``0.1.20261202``)."""
     return _search(r'svht_denoise (\S+)', _command_output('svht_denoise', '--version'))
 
 
