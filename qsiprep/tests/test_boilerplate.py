@@ -56,7 +56,7 @@ def fake_tools(tmp_path, monkeypatch):
     """Put the container's tools on PATH, with the version output captured from the image."""
     bin_dir = tmp_path / 'bin'
     _fake_tool(bin_dir, 'niimath', 'v1.0.20260924 OpenMP GCC11.4.0 BSD (64-bit Linux)')
-    _fake_tool(bin_dir, 'svht_denoise', 'svht_denoise 0.1.20261001')
+    _fake_tool(bin_dir, 'svht_denoise', 'svht_denoise 0.1.20261202')
     tortoise = tmp_path / 'TORTOISEV4'
     _fake_tool(tortoise / 'bin', 'TORTOISEProcess', '')
     (tortoise / 'settings').mkdir()
@@ -297,7 +297,7 @@ def test_diffprep_without_a_fieldmap_says_no_sdc(tmp_path):
 
 def test_tool_versions_are_read_from_the_tools(fake_tools):
     assert versions.niimath_version() == 'v1.0.20260924'
-    assert versions.svht_denoise_version() == '0.1.20261001'
+    assert versions.svht_denoise_version() == '0.1.20261202'
     assert versions.tortoise_version() == 'V4.2.0'
     assert versions.mrtrix3_version() == '3.0.4'
     assert versions.mrtrix3_version(dev=True) == '3.0.8-2071-gb98b54e9'
@@ -346,8 +346,8 @@ def test_gradwarp_text_falls_back_to_v4(tmp_path, monkeypatch):
         ('dwidenoise', 'none', 'implemented in `dwidenoise` from *MRtrix3* 3.0.4 [@mrtrix3]'),
         ('none', 'mrdegibbs', '`mrdegibbs` from *MRtrix3* 3.0.4 [@mrtrix3; @mrdegibbs]'),
         ('none', 'rpg', 'RPG method [@pfgibbs] as implemented in *TORTOISE* V4.2.0'),
-        ('none', 'svht', 'as implemented in `svht_denoise` 0.1.20261001 [@svht_denoise]'),
-        ('svht', 'none', 'as implemented in `svht_denoise` 0.1.20261001 [@svht_denoise]'),
+        ('none', 'svht', 'as implemented in `svht_denoise` 0.1.20261202 [@svht_denoise]'),
+        ('svht', 'none', 'as implemented in `svht_denoise` 0.1.20261202 [@svht_denoise]'),
     ],
 )
 def test_denoising_text_names_the_versions(fake_tools, denoise_method, unringing_method, expected):
