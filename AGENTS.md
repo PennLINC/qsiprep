@@ -152,8 +152,8 @@ QSIPrep is a BIDS App for preprocessing diffusion MRI (dMRI/DWI) data. It handle
 | Entry point | `qsiprep.cli.run:main` |
 | Python requirement | `>=3.11` |
 | Build backend | hatchling + hatch-vcs + cython + numpy |
-| Linter | ruff ~= 0.4.3 |
-| Pre-commit | Yes (ruff v0.6.2) |
+| Linter | ruff == 0.15.21 |
+| Pre-commit | Yes (ruff v0.15.21) |
 | Tox | Yes |
 | Docker base | `pennlinc/qsiprep-base:<YYYYMMDD>` |
 | Dockerfile | Pixi-based multi-stage (`build`, `test`, `qsiprep`) |
@@ -184,7 +184,9 @@ Two workflows keep `pixi.lock` in sync with `pyproject.toml` on pull requests, s
 
 ### Linting Notes
 
-QSIPrep currently uses ruff ~= 0.4.3 (older than xcp_d/aslprep). There are 13 suppressed lint rules marked with `# TODO: Fix these` in `pyproject.toml`:
+QSIPrep pins ruff 0.15.21 in three places that must change together: the `ruff` dev dependency in `pyproject.toml`, the `style` job in `.github/workflows/lint.yml`, and the ruff hook's `rev` in `.pre-commit-config.yaml`. The `style` job runs `ruff check .` and `ruff format --diff .` with that version, and older versions format some code differently, so check a branch with the pinned version before pushing.
+
+There are 12 suppressed lint rules marked with `# TODO: Fix these` in `pyproject.toml`:
 - `S605`, `DTZ005`, `B904`, `A001`, `B006`, `S607`, `S108`, `S602`, `E402`, `UP028`, `UP031`, `BLE001`
 
 These should be addressed incrementally. When fixing code that triggers these rules, remove the corresponding ignore entry.
@@ -256,7 +258,7 @@ This roadmap covers harmonization work across all four PennLINC BIDS Apps (qsipr
 
 7. **Rename aslprep test extras** from `test` to `tests` for consistency with the other three repos.
 8. **Converge on version management** -- recommend the simpler `_version.py` direct-import pattern (used by qsiprep/qsirecon). Migrate xcp_d and aslprep away from `__about__.py`.
-9. **Pin the same ruff version** in all four repos' dev dependencies and `.pre-commit-config.yaml`.
+9. **Pin the same ruff version** in all four repos' dev dependencies, `.github/workflows/lint.yml` and `.pre-commit-config.yaml`. As of 2026-12-05, qsiprep pins 0.15.21, aslprep 0.15.0, and qsirecon and xcp_d run 0.14.11 in CI (qsirecon's `pyproject.toml` asks for `~= 0.15.0`).
 10. **Harmonize ruff ignore lists** -- adopt xcp_d's minimal set (`S105`, `S311`, `S603`) as the target; fix suppressed rules in qsiprep and aslprep incrementally.
 
 ### Phase 3: Shared infrastructure

@@ -12,7 +12,7 @@ globs: "*.py"
 ## Linting & Formatting
 
 - Config: [pyproject.toml](mdc:pyproject.toml) under `[tool.ruff]`
-- Pre-commit: [.pre-commit-config.yaml](mdc:.pre-commit-config.yaml) with ruff v0.6.2
+- Pre-commit: [.pre-commit-config.yaml](mdc:.pre-commit-config.yaml) with ruff v0.15.21, the same version as the `ruff` dev dependency and the CI `style` job ([lint.yml](mdc:.github/workflows/lint.yml))
 - Black is disabled (`[tool.black] exclude = ".*"`)
 
 ### Suppressed Lint Rules (TODO)
