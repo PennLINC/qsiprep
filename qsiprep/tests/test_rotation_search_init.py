@@ -95,8 +95,7 @@ def test_t2w_coreg_is_initialized_by_rotation_search():
     search = _node(wf, 'rotation_search')
     assert search.inputs.transform[0] == 'Rigid'
     # A T2w without a T1w from its session (see test_t2w_session_anchoring.py)
-    per_t2w = wf.get_node('t2w_to_acpc_0_wf')
-    assert 'initial_moving_transform' in _incoming_fields(per_t2w, 't2_brain_to_t1_brain')
+    assert 'initial_moving_transform' in _incoming_fields(wf, 't2_brain_to_t1_brain')
 
     coreg = _node(wf, 't2_brain_to_t1_brain')
     assert not isdefined(coreg.inputs.initial_moving_transform_com)

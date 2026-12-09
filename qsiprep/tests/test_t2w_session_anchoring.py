@@ -8,9 +8,12 @@ same merge and then through a rotation search against the T1w, and the half-head
 T2w that came out was DRBUDDI's structural target in every session.
 
 The merge now starts from the centers of mass, which converged for all 10 seeds.
-A T2w no longer has a merge of its own: each one starts from the transform of the
-T1w from its session, which the T1w merge has already estimated. A merge whose
-images disagree, and a T2w that does not cover the brain, stop the run.
+The T2w images are still merged with each other first, the way the T1w images are:
+registered to the T1w one by one and averaged afterwards, two T2ws ended up to
+0.8 mm apart in places. The registration of the T2w reference to the T1w starts
+from the transform of the T1w from a T2w's session, which the T1w merge has
+already estimated. A merge whose images disagree, and a T2w that does not cover
+the brain, stop the run.
 """
 
 import shutil
@@ -90,50 +93,112 @@ def test_session_transform_stops_when_no_anchor_was_kept():
         _session_transform([T1W[0]], [T1W[2]], [['/x/reg_0.mat']])
 
 
-def test_anchored_t2w_skips_the_rotation_search():
+T2W = [
+    '/data/sub-1/ses-01/anat/sub-1_ses-01_T2w.nii.gz',
+    '/data/sub-1/ses-02/anat/sub-1_ses-02_T2w.nii.gz',
+    '/data/sub-1/ses-03/anat/sub-1_ses-03_T2w.nii.gz',
+]
+
+
+def test_anchor_transforms_take_the_first_t2w_with_a_kept_t1w():
+    from qsiprep.workflows.anatomical.volume import _anchor_transforms
+
+    anchors = [[T1W[0]], [], [T1W[2]]]
+    t2w_transforms = [['/t2/reg_0.mat'], ['/t2/reg_1.mat'], ['/t2/reg_2.mat']]
+    t1w_transforms = [['/t1/reg_0.mat'], ['/t1/reg_1.mat'], ['/t1/reg_2.mat']]
+    assert _anchor_transforms(T2W, anchors, T2W, t2w_transforms, T1W, t1w_transforms) == (
+        '/t1/reg_0.mat',
+        '/t2/reg_0.mat',
+    )
+    # The first session's T1w was dropped from the T1w template, and its T2w has
+    # no other: the third session's pair anchors the registration
+    assert _anchor_transforms(T2W, anchors, T2W, t2w_transforms, T1W[1:], t1w_transforms[1:]) == (
+        '/t1/reg_2.mat',
+        '/t2/reg_2.mat',
+    )
+    # The T2w reference dropped the first T2w: transforms follow the kept images
+    assert _anchor_transforms(T2W, anchors, T2W[1:], t2w_transforms[:2], T1W, t1w_transforms) == (
+        '/t1/reg_2.mat',
+        '/t2/reg_1.mat',
+    )
+
+
+def test_anchor_transforms_take_a_single_t2w_as_a_bare_path():
+    from qsiprep.workflows.anatomical.volume import _anchor_transforms
+
+    # nipype hands one-item lists over as the item itself
+    assert _anchor_transforms(
+        T2W[0], [[T1W[0]]], T2W[0], '/t2/identity.txt', T1W[0], ['/t1/identity.txt']
+    ) == ('/t1/identity.txt', '/t2/identity.txt')
+
+
+def test_anchor_transforms_stop_when_no_session_has_both():
+    from qsiprep.workflows.anatomical.volume import _anchor_transforms
+
+    with pytest.raises(RuntimeError, match='sub-1_ses-03_T2w.nii.gz'):
+        _anchor_transforms(
+            T2W,
+            [[T1W[0]], [], []],
+            T2W[1:],
+            [['/t2/a.mat'], ['/t2/b.mat']],
+            T1W,
+            [['/t1/a.mat']] * 3,
+        )
+
+
+def test_anchored_t2ws_skip_the_rotation_search():
     from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
 
     _config()
     wf = init_t2w_preproc_wf(num_t2ws=2, t2w_anchors=[(T1W[0],), ()], name='mixed_t2w')
-    anchored = wf.get_node('t2w_to_acpc_0_wf')
-    searched = wf.get_node('t2w_to_acpc_1_wf')
 
-    assert _has(anchored, 'session_transform')
-    assert not _has(anchored, 'rotation_search')
-    assert _node(anchored, 'session_transform').inputs.anchors == [T1W[0]]
-    assert _has(searched, 'rotation_search')
-    assert not _has(searched, 'session_transform')
+    # One anchored T2w is enough: its merge transform leads to the T2w reference
+    assert _has(wf, 'anchor_transforms')
+    assert not _has(wf, 'rotation_search')
+    assert _node(wf, 'anchor_transforms').inputs.t2w_anchors == [[T1W[0]], []]
 
-    # Neither falls back to affine.json's center-of-mass initialization
-    for sub_wf in (anchored, searched):
-        coreg = _node(sub_wf, 't2_brain_to_t1_brain')
-        assert not isdefined(coreg.inputs.initial_moving_transform_com)
+    # It does not fall back to affine.json's center-of-mass initialization
+    coreg = _node(wf, 't2_brain_to_t1_brain')
+    assert not isdefined(coreg.inputs.initial_moving_transform_com)
 
-    # There is no T2w merge any more: each T2w is resampled into ACPC once
-    assert not _has(wf, 'anat_merge_wf')
-    assert _has(wf, 'average_t2w')
-    assert _has(wf, 'average_unfatsat')
-    assert 'from the same session or' in wf.__postdesc__
+    # The T2ws are merged like the T1ws, and the merge is checked
+    assert any('anat_merge_wf' in node.fullname for node in wf._get_all_nodes())
+    assert _has(wf, 'check_merge')
+    assert not _has(wf, 'average_t2w')
+    assert 'A T2w reference was computed from the 2 T2w images' in wf.visit_desc()
+    assert 'The T2w reference was registered' in wf.__postdesc__
+    assert 'same session.' in wf.__postdesc__
 
 
-def test_initial_transforms_list_the_acpc_transform_first():
-    """Test that ACPC -> T1w template is applied before template -> session T1w.
+@pytest.mark.parametrize('num_t2ws', [1, 2])
+def test_initial_transforms_list_the_acpc_transform_first(num_t2ws):
+    """Test that the initial transforms lead from ACPC to the moving T2w, in order.
 
     antsRegistration applies the first-listed initial moving transform to a
-    fixed-image point first (see the last test).
+    fixed-image point first (see the last test): ACPC -> T1w template, then
+    T1w template -> session T1w. A merge of several T2ws adds its own transform
+    to that session's T2w, inverted.
     """
-    from qsiprep.workflows.anatomical.volume import init_t2w_to_acpc_wf
+    from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
 
     _config()
-    wf = init_t2w_to_acpc_wf(anchors=(T1W[0],), name='anchored')
+    anchors = [(T1W[0],)] + [()] * (num_t2ws - 1)
+    wf = init_t2w_preproc_wf(num_t2ws=num_t2ws, t2w_anchors=anchors, name=f'anchored_{num_t2ws}')
     edges = {
         (src.name, dest.name): meta['connect'] for src, dest, meta in wf._graph.edges(data=True)
     }
     assert ('acpc_transform', 'in1') in edges[('inputnode', 'initial_transforms')]
-    assert ('transform', 'in2') in edges[('session_transform', 'initial_transforms')]
+    assert ('session_transform', 'in2') in edges[('anchor_transforms', 'initial_transforms')]
     assert edges[('initial_transforms', 't2_brain_to_t1_brain')] == [
         ('out', 'initial_moving_transform')
     ]
+    coreg = _node(wf, 't2_brain_to_t1_brain')
+    if num_t2ws == 1:
+        assert ('t2w_transform', 'in3') not in edges[('anchor_transforms', 'initial_transforms')]
+        assert not isdefined(coreg.inputs.invert_initial_moving_transform)
+    else:
+        assert ('t2w_transform', 'in3') in edges[('anchor_transforms', 'initial_transforms')]
+        assert coreg.inputs.invert_initial_moving_transform == [False, False, True]
 
 
 def _rigid(angle_deg, translation, center=(0.0, 0.0, 0.0)):
@@ -158,14 +223,14 @@ def _write_transform(path, matrix):
     return str(path)
 
 
-def test_one_t2w_is_not_averaged():
+def test_one_t2w_has_no_merge():
     from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
 
     _config()
     wf = init_t2w_preproc_wf(num_t2ws=1, t2w_anchors=[(T1W[2],)], name='one_t2w')
-    assert not _has(wf, 'average_t2w')
+    assert not _has(wf, 'check_merge')
+    assert 'The T2w image was registered' in wf.__postdesc__
     assert 'same session.' in wf.__postdesc__
-    assert 'averaged' not in wf.__postdesc__
 
 
 def test_unanchored_t2ws_keep_the_rotation_search():
@@ -173,8 +238,8 @@ def test_unanchored_t2ws_keep_the_rotation_search():
 
     _config()
     wf = init_t2w_preproc_wf(num_t2ws=2, name='no_anchors')
-    assert _has(wf.get_node('t2w_to_acpc_0_wf'), 'rotation_search')
-    assert _has(wf.get_node('t2w_to_acpc_1_wf'), 'rotation_search')
+    assert _has(wf, 'rotation_search')
+    assert not _has(wf, 'anchor_transforms')
     assert 'same session' not in wf.__postdesc__
 
 
@@ -355,15 +420,14 @@ def test_ants_applies_the_first_initial_transform_first(tmp_path):
     ('num_t2ws', 'anchors'),
     [(1, [(T1W[0],)]), (1, None), (2, [(T1W[0],), ()])],
 )
-def test_t2ws_from_a_node_reach_their_registrations(num_t2ws, anchors, tmp_path):
-    """Test that each T2w reaches its own registration when a node supplies the T2ws.
+def test_t2ws_from_a_node_reach_their_merge(num_t2ws, anchors, tmp_path):
+    """Test that the T2ws reach the T2w reference when a node supplies them.
 
     The subject workflow feeds them from ``bidssrc``, which hands a single T2w
     over as a bare path rather than a one-item list. nipype removes the identity
     nodes between, refuses two inline connection functions in series, and
     evaluates the remaining one on what ``bidssrc`` gave.
     """
-    import re
     from copy import deepcopy
 
     from nipype.interfaces import utility as niu
@@ -403,7 +467,12 @@ def test_t2ws_from_a_node_reach_their_registrations(num_t2ws, anchors, tmp_path)
                 else evaluate_connect_function(source[1], source[2], fed)
             )
             node.set_input(field, value)
-            if node.name == 'template_dimensions':
-                index = int(re.search(r't2w_to_acpc_(\d+)_wf', node.fullname).group(1))
-                reached[index] = list(node.inputs.t1w_list)
-    assert reached == {index: [path] for index, path in enumerate(paths)}
+            reached[node.name] = getattr(node.inputs, field)
+    assert list(reached['template_dimensions']) == paths
+    if anchors is not None:
+        assert reached['anchor_transforms'] == fed
+    if num_t2ws == 1:
+        # The placement check names the T2w in its error message
+        assert reached['check_placement'] == paths[0]
+    else:
+        assert 'check_placement' not in reached

@@ -46,22 +46,25 @@ chosen, the steps are:
 
    If T2w images are present alongside a T1w reference and the selected
    distortion correction uses them (DRBUDDI, or unpile with
-   ``--sdc-anat-reference t2w``), each T2w is registered to the AC-PC-aligned
-   T1w brain with an affine ``antsRegistration`` and resampled into
-   ``ACPC`` once. Several T2ws are not merged with each other first; they
-   are averaged in ``ACPC``, and the average is written as
-   ``desc-preproc_T2w``, with a skull-desaturated copy (``desc-unfatsat_T2w``)
-   that DRBUDDI and unpile register to.
+   ``--sdc-anat-reference t2w``), several T2ws are first merged into one T2w
+   reference the way the reference contrast is in step 2, following
+   ``--subject-anatomical-reference`` and with the same check: images of one
+   contrast align with each other more closely than each of them does with
+   the T1w. The T2w reference is registered to the AC-PC-aligned T1w brain
+   with an affine ``antsRegistration``, resampled into ``ACPC`` and written
+   as ``desc-preproc_T2w``, with a skull-desaturated copy
+   (``desc-unfatsat_T2w``) that DRBUDDI and unpile register to.
 
    A T2w and a T1w from the same session (matched by the ``ses`` entity)
    share the head position, and the merge has already found where the T1w
-   of that session lies. Such a T2w starts from the T1w's transforms, so its
-   registration only has to remove the motion between the two scans. A T2w
-   from a session without a T1w starts from an ``antsAI`` rotation search
-   instead. Every session's dMRI uses the same subject-level T2w, sessions
-   without anatomical images included.
+   of that session lies. The registration starts from that T1w's transforms,
+   carried to the T2w reference by the T2w's own merge transform, so it only
+   has to remove the motion between the two scans. When no T2w shares a
+   session with a T1w it starts from an ``antsAI`` rotation search instead.
+   Every session's dMRI uses the same subject-level T2w, sessions without
+   anatomical images included.
 
-   The run stops with an error if a T2w covers less than 95% of the T1w
+   The run stops with an error if the T2w covers less than 95% of the T1w
    brain mask, or if its own brain mask overlaps the T1w's with a Dice
    coefficient below 0.8.
 

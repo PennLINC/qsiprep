@@ -4,8 +4,8 @@ Both images were computed on every run with a T2w and then discarded -- nothing
 consumed ``t2_preproc``, and ``t2w_unfatsat`` only ever went to the DWI
 workflows. They are different images and both are worth writing:
 
-* ``t2_preproc``    -- each T2w's ``bias_corrected`` image resampled into
-                       ACPC, averaged there when there are several.
+* ``t2_preproc``    -- the merged (unbiased) T2w template resampled into ACPC,
+                       built from ``t2w_template_wf``'s ``bias_corrected``.
 * ``t2w_unfatsat``  -- the fat-suppressed image that DRBUDDI and unpile
                        actually register to. It descends from
                        ``outputnode.template``, so it is NOT bias corrected and

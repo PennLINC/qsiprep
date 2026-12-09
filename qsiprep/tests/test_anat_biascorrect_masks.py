@@ -8,10 +8,8 @@ Covers three defects found together:
 2. The anatomical merge registered whole heads. A rigid fit is then driven partly
    by face, jaw and neck, which move relative to the brain when head placement
    changes, so non-brain tissue could pull the brains out of alignment.
-3. Add-on modalities (T2w) inherited both, because ``init_t2w_preproc_wf`` shared
-   ``init_anat_template_wf`` with T1w. T2ws are no longer merged (each is brought
-   into ACPC on its own; see test_t2w_session_anchoring.py), but each still goes
-   through ``init_anat_template_wf`` and its bias-correction control.
+3. Add-on modalities (T2w) inherited both, because ``init_t2w_preproc_wf`` shares
+   ``init_anat_template_wf`` with T1w.
 """
 
 import pytest
@@ -150,15 +148,14 @@ def test_auto_falls_back_to_n4_without_a_layout(monkeypatch):
 def test_t2w_shares_the_anatomical_template_path():
     """Test that T2w shares the anatomical template path.
 
-    T2w must inherit the bias-correction control, since DRBUDDI and unpile register
-    to this image. It has no merge of its own.
+    T2w must inherit both fixes, since DRBUDDI and unpile register to this image.
     """
     from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
 
     _config()
     wf_off = init_t2w_preproc_wf(num_t2ws=3, do_biascorr=False, name='t2w_off')
     assert not _has(wf_off, 'n4_correct')
-    assert not _has(wf_off, 'merge_mask_wf')
+    assert _has(wf_off, 'merge_mask_wf')
 
     wf_on = init_t2w_preproc_wf(num_t2ws=3, do_biascorr=True, name='t2w_on')
     assert _has(wf_on, 'n4_correct')
