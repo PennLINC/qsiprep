@@ -65,7 +65,7 @@ from ...interfaces.itk import AffineToRigid, DisassembleTransform
 from ...interfaces.niimath import Allineate, SkullStrip
 from ...interfaces.niworkflows import RobustMNINormalizationRPT
 from ...utils.gpu import gpu_enabled
-from ...utils.misc import fix_multi_source_name
+from ...utils.misc import fix_multi_source_name, image_type_tags
 from ...utils.spaces import NATIVE_FRAMES, templateflow_kwargs
 from ..dwi.registration import init_rotation_search_wf
 
@@ -1304,11 +1304,11 @@ def anat_biascorrect_enabled(image_files=None):
     ``--anat-biascorrect`` governs anatomicals only; ``--dwi-biascorrect``
     governs the DWIs and never reaches this path.
 
-    ``auto`` inspects the BIDS ``ImageType`` metadata for ``NORM``, which is how
-    Siemens (among others) flags that intensity normalization was already applied
-    on the console. Console normalization does not necessarily remove the need
-    for N4, which is why ``n4`` stays the default; ``auto`` and ``none`` are for
-    deliberately skipping it.
+    ``auto`` inspects the ``ImageType`` and ``ImageTypeText`` metadata for ``NORM``,
+    which is how Siemens (among others) flags that intensity normalization was
+    already applied on the console. Console normalization does not necessarily
+    remove the need for N4, which is why ``n4`` stays the default; ``auto`` and
+    ``none`` are for deliberately skipping it.
 
     N4 is skipped only when EVERY input image is marked normalized. A mixed set
     still needs correction to be merged sensibly, and an image whose metadata is
@@ -1336,10 +1336,10 @@ def anat_biascorrect_enabled(image_files=None):
     normalized = []
     for img in image_files:
         try:
-            image_type = layout.get_metadata(img).get('ImageType') or []
+            tags = image_type_tags(layout.get_metadata(img))
         except (OSError, ValueError, KeyError):
-            image_type = []
-        normalized.append(any(str(t).upper() == 'NORM' for t in image_type))
+            tags = set()
+        normalized.append('NORM' in tags)
 
     if all(normalized):
         config.loggers.workflow.info(

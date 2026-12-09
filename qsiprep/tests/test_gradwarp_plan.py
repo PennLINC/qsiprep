@@ -65,6 +65,33 @@ def test_warp_dim_from_image_type(image_type, expected):
     assert plan.basis == 'metadata'
 
 
+@pytest.mark.parametrize(
+    ('image_type_text', 'expected'),
+    [
+        (['ORIGINAL', 'PRIMARY', 'M', 'ND', 'NORM'], '3D'),
+        (['ORIGINAL', 'PRIMARY', 'M', 'DIS2D'], '1D'),
+        (['ORIGINAL', 'PRIMARY', 'M', 'NORM', 'DIS3D', 'DIS2D'], None),
+        ('ORIGINAL\\PRIMARY\\M\\DIS3D\\DIS2D', None),
+    ],
+)
+def test_warp_dim_from_image_type_text(image_type_text, expected):
+    """Test that the distortion flags are also read from ImageTypeText.
+
+    Siemens XA sidecars carry four values in ImageType and keep DIS2D/DIS3D in
+    ImageTypeText.
+    """
+    config.workflow.gradient_file = COEFF
+    unit = make_preproc_unit(
+        [DWI],
+        metadata={
+            'Manufacturer': 'SIEMENS',
+            'ImageType': ['ORIGINAL', 'PRIMARY', 'M', 'NONE'],
+            'ImageTypeText': image_type_text,
+        },
+    )
+    assert resolve_gradwarp_plan(unit).warp_dim == expected
+
+
 def test_image_type_may_be_a_bare_string():
     """Test that ImageType may be a bare string.
 
