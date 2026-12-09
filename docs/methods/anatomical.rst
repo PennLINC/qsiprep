@@ -20,7 +20,9 @@ chosen, the steps are:
 1. **Conform.** Every image of the reference contrast is reoriented to LPS+
    and resampled to a common voxel size.
 2. **Merge.** If there are several images, they are N4-corrected and aligned
-   to one another. With ``--subject-anatomical-reference first-lex`` (the
+   to one another, starting from an alignment of their centers of mass, since
+   sessions can place the head centimeters apart in scanner coordinates. With
+   ``--subject-anatomical-reference first-lex`` (the
    default) they are registered to the first image in lexical order; with
    ``unbiased`` an unbiased mid-point template is built instead. Its first
    round registers every image to the first one and averages them after
@@ -28,6 +30,21 @@ chosen, the steps are:
    image to that template. The registration mask, made from the first image,
    moves with the template. The extra cost of the unbiased template is small
    for two images and about an order of magnitude for three or more.
+
+   The merged reference is an average made the way ANTs builds templates,
+   with ``AverageImages``: each aligned image is divided by its mean
+   intensity, the images are averaged, and the average is sharpened with a
+   Laplacian filter, which ANTs applies to counter the blur of averaging
+   resampled images. With ``first-lex`` the images are averaged where the
+   first one lies; with ``unbiased`` the reference is the first round's
+   average, at their mean position. A reference merged from several images
+   therefore has stronger edges than a single image, which is not averaged
+   and not sharpened.
+
+   The run stops with an error if an image did not land on the first: inside
+   the registration mask, every aligned image must correlate with the first
+   at 0.5 or more (aligned images of one head have scored 0.95-0.98,
+   misregistered ones 0.03-0.10).
 3. **Brain extraction** with SynthStrip :footcite:p:`synthstrip`.
 4. **Tissue segmentation** with SynthSeg :footcite:p:`synthseg1`, giving the
    tissue-class ``dseg`` and the regional ``desc-aseg_dseg`` derivatives.
@@ -37,10 +54,33 @@ chosen, the steps are:
        The SynthSeg tissue classes drawn over the anatomical reference, as
        shown in the report.
 
-   If the other contrast is present too (a T2w alongside a T1w reference),
-   it is registered to the reference with an affine ``antsRegistration``,
-   initialized by an ``antsAI`` rotation search, and written as an
-   additional derivative.
+   If T2w images are present alongside a T1w reference and the selected
+   distortion correction uses them (DRBUDDI, or unpile with
+   ``--sdc-anat-reference t2w``), several T2ws are first merged into one T2w
+   reference the way the reference contrast is in step 2, following
+   ``--subject-anatomical-reference`` and with the same check: images of one
+   contrast align with each other more closely than each of them does with
+   the T1w. The T2w reference is registered to the AC-PC-aligned T1w brain
+   with an affine ``antsRegistration``. Each T2w is then resampled into
+   ``ACPC`` in a single interpolation, through its merge transform and that
+   registration together. The resampled images are each divided by their
+   mean and averaged, without the sharpening that the merge applies to its
+   own averages. The result is written as ``desc-preproc_T2w``, with a
+   skull-desaturated copy (``desc-unfatsat_T2w``) that DRBUDDI and unpile
+   register to.
+
+   A T2w and a T1w from the same session (matched by the ``ses`` entity)
+   share the head position, and the merge has already found where the T1w
+   of that session lies. The registration starts from that T1w's transforms,
+   carried to the T2w reference by the T2w's own merge transform, so it only
+   has to remove the motion between the two scans. When no T2w shares a
+   session with a T1w it starts from an ``antsAI`` rotation search instead.
+   Every session's dMRI uses the same subject-level T2w, sessions without
+   anatomical images included.
+
+   The run stops with an error if the T2w covers less than 95% of the T1w
+   brain mask, or if its own brain mask overlaps the T1w's with a Dice
+   coefficient below 0.8.
 
 5. **AC-PC alignment.** The reference is rigidly registered to the template,
    starting from an ``antsAI`` rotation search so that a strongly tilted head

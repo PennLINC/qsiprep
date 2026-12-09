@@ -119,6 +119,34 @@ def test_auto_reads_image_type(monkeypatch, mode, image_type, expected):
     assert anat_biascorrect_enabled(['/data/sub-01_T1w.nii.gz']) is expected
 
 
+@pytest.mark.parametrize(
+    ('image_type_text', 'expected'),
+    [
+        (['ORIGINAL', 'PRIMARY', 'M', 'ND', 'NORM'], False),  # normalized -> skip
+        (['ORIGINAL', 'PRIMARY', 'M', 'DIS3D', 'DIS2D'], True),  # not normalized -> run
+    ],
+)
+def test_auto_reads_image_type_text(monkeypatch, image_type_text, expected):
+    """Test that ``auto`` finds NORM in ImageTypeText.
+
+    Siemens XA sidecars carry four values in ImageType and keep NORM in
+    ImageTypeText.
+    """
+    from qsiprep.workflows.anatomical.volume import anat_biascorrect_enabled
+
+    config = _config(anat_biascorrect='auto')
+
+    class _Layout:
+        def get_metadata(self, _):
+            return {
+                'ImageType': ['ORIGINAL', 'PRIMARY', 'M', 'NONE'],
+                'ImageTypeText': image_type_text,
+            }
+
+    monkeypatch.setattr(config.execution, 'layout', _Layout(), raising=False)
+    assert anat_biascorrect_enabled(['/data/sub-01_T1w.nii.gz']) is expected
+
+
 def test_auto_runs_n4_when_only_some_images_are_normalized(monkeypatch):
     """Test that ``auto`` runs N4 when only some images are normalized.
 

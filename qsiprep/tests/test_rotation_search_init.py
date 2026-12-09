@@ -8,7 +8,8 @@ where the head can be rotated toward sideways between scans) converges to a
 rotated local optimum. Each of these registrations now starts from the best
 candidate of an ``antsAI`` grid search over rotations (+-81 degrees per axis,
 so that a 20-degree grid point lands next to identity) run on 4 mm resamples
-of the inputs.
+of the inputs. A T2w with a T1w from its own session starts from that T1w's
+transforms instead (test_t2w_session_anchoring.py).
 
 The b=0 dwiref registrations and the SyN fieldmap registration are
 deliberately untouched: their inputs share an orientation by construction, and
@@ -93,6 +94,7 @@ def test_t2w_coreg_is_initialized_by_rotation_search():
 
     search = _node(wf, 'rotation_search')
     assert search.inputs.transform[0] == 'Rigid'
+    # A T2w without a T1w from its session (see test_t2w_session_anchoring.py)
     assert 'initial_moving_transform' in _incoming_fields(wf, 't2_brain_to_t1_brain')
 
     coreg = _node(wf, 't2_brain_to_t1_brain')

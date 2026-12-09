@@ -73,6 +73,7 @@ from ..utils.bids import (
     check_output_names_are_bids_unique,
     collect_data,
     get_source_file,
+    same_session_images,
 )
 from ..utils.eddy_config import eddy_applies_gre
 from ..utils.misc import dwi_biascorrect_enabled, fix_multi_source_name
@@ -344,8 +345,11 @@ def init_single_subject_wf(subject_id: str, session_ids: list):
     # sync with utils.sdc.t2w_available_for_sdc, which decides whether the consumers of
     # that output get switched on.
     additional_t2ws = 0
+    t2w_anchors = None
     if t2w_sdc_enabled(selection, policy) and subject_data['t2w']:
         additional_t2ws = len(subject_data['t2w'])
+        if config.workflow.anat_modality == 'T1w':
+            t2w_anchors = same_session_images(subject_data['t2w'], subject_data['t1w'])
 
     # Inspect the dwi data and provide advice on pipeline choices
     # provide_processing_advice(subject_data, layout, unringing_method)
@@ -454,6 +458,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         acpc_anchor=acpc_anchor,
         do_biascorr=anat_biascorrect_enabled(subject_data.get(info_modality)),
         t2w_do_biascorr=anat_biascorrect_enabled(subject_data.get('t2w')),
+        t2w_anchors=t2w_anchors,
     )
 
     workflow.connect([

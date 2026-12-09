@@ -101,6 +101,24 @@ def test_auto_runs_on_a_mixed_set_and_warns(caplog):
     assert '1 of 2' in caplog.text
 
 
+def test_auto_reads_norm_from_image_type_text():
+    """Test that ``auto`` finds NORM in ImageTypeText.
+
+    Siemens XA sidecars carry four values in ImageType and keep NORM in
+    ImageTypeText.
+    """
+
+    class _XALayout:
+        def get_metadata(self, path):
+            return {
+                'ImageType': ['ORIGINAL', 'PRIMARY', 'DIFFUSION', 'NONE'],
+                'ImageTypeText': ['ORIGINAL', 'PRIMARY', 'DIFFUSION', 'NONE', 'MB', 'ND', 'NORM'],
+            }
+
+    _config('auto', _XALayout())
+    assert dwi_biascorrect_enabled(['/a_dwi.nii.gz']) is False
+
+
 def test_auto_treats_absent_image_type_as_unnormalized():
     """Test that ``auto`` treats an absent ImageType as unnormalized.
 
