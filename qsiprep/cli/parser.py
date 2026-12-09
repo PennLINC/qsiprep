@@ -595,8 +595,8 @@ def _build_parser(**kwargs):
             '"n4" (default) always runs it; scanner-side intensity normalization '
             '(e.g. Siemens NORM) does not necessarily remove the need for it. '
             '"none" never runs it. '
-            '"auto" skips it when the BIDS ImageType metadata contains "NORM", which is '
-            'how Siemens and others flag console-applied normalization.'
+            '"auto" skips it when the ImageType or ImageTypeText metadata contains '
+            '"NORM", which is how Siemens and others flag console-applied normalization.'
         ),
     )
 
@@ -715,7 +715,7 @@ def _build_parser(**kwargs):
             '"n4" (default) always runs it. '
             '"none" never runs it; for prescan-normalized data we recommend this, '
             'as bias correction may introduce artifacts on normalized data. '
-            '"auto" skips it when the BIDS ImageType metadata of every DWI '
+            '"auto" skips it when the ImageType or ImageTypeText metadata of every DWI '
             'contains "NORM", which is how Siemens and others flag '
             'console-applied normalization.'
         ),

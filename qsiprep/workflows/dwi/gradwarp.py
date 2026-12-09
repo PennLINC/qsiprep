@@ -24,6 +24,7 @@ from ...interfaces.gradunwarp import CreateNonlinearityDisplacementMap, MaskWarp
 from ...interfaces.tortoise import defer_diffprep_resampling
 from ...utils.diffprep_config import load_diffprep_config
 from ...utils.jacobian_provenance import describe_jacobian_modulation
+from ...utils.misc import image_type_tags
 from ...utils.versions import tortoise_version, versioned
 from .resampling import _listify
 
@@ -55,11 +56,8 @@ class GradwarpPlan:
 
 
 def _image_type_tags(metadata):
-    """Normalise ImageType, which may be a list or a backslash-joined string."""
-    image_type = metadata.get('ImageType') or ()
-    if isinstance(image_type, str):
-        image_type = image_type.split('\\')
-    return {str(tag).strip().upper() for tag in image_type}
+    """Collect the ImageType and ImageTypeText flags of one run."""
+    return image_type_tags(metadata)
 
 
 def _warp_dim_for(metadata):

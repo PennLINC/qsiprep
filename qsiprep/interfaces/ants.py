@@ -5,6 +5,8 @@ from glob import glob
 
 import nibabel as nb
 from nipype.interfaces.ants.base import ANTSCommand, ANTSCommandInputSpec
+from nipype.interfaces.ants.utils import AverageImages as _AverageImages
+from nipype.interfaces.ants.utils import AverageImagesInputSpec as _AverageImagesInputSpec
 from nipype.interfaces.base import (
     BaseInterfaceInputSpec,
     CommandLine,
@@ -226,6 +228,30 @@ class ImageMath(CommandLine):
         outputs = self.output_spec().get()
         outputs['out_file'] = op.abspath(self._gen_filename('out_file'))
         return outputs
+
+
+class _AverageNormalizedImagesInputSpec(_AverageImagesInputSpec):
+    normalize = traits.Enum(
+        2,
+        1,
+        0,
+        argstr='%d',
+        usedefault=True,
+        position=2,
+        desc='0: no normalization; 1: divide each image by its mean and apply Laplacian '
+        'sharpening to the average; 2: divide each image by its mean, no sharpening',
+    )
+
+
+class AverageNormalizedImages(_AverageImages):
+    """Average images with every normalization mode of ``AverageImages``.
+
+    nipype passes ``normalize`` as a boolean, which reaches only mode 1. That mode applies
+    Laplacian sharpening to the average, which leaves negative values next to bright
+    structures. Mode 2, the default here, divides each image by its mean and does not sharpen.
+    """
+
+    input_spec = _AverageNormalizedImagesInputSpec
 
 
 class _ConvertTransformFileInputSpec(CommandLineInputSpec):

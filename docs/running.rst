@@ -418,7 +418,10 @@ file formats are on the :ref:`data preparation <gradient_files>` page. Two
 things are corrected: the spatial displacement of voxels, and the diffusion
 encoding, which is written as a voxelwise gradient deviation map
 (``*_graddev.nii.gz``). How much spatial correction a run gets is read from
-its ``ImageType`` field:
+its ``ImageType`` field. Wherever QSIPrep reads ``ImageType``, here and for
+the two ``auto`` bias correction settings, it reads ``ImageTypeText`` as well:
+Siemens XA software limits ``ImageType`` to four values and writes the
+``NORM``, ``DIS2D`` and ``DIS3D`` flags to ``ImageTypeText`` instead.
 
 ===================  =======================================================
 ``ImageType`` tag    Behavior

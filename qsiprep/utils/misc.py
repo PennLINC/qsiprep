@@ -1295,17 +1295,36 @@ def load_shoreline_config(path=None, model=None):
     return cfg
 
 
+def image_type_tags(metadata):
+    """Return the image-type flags of one sidecar as a set of upper-case strings.
+
+    ``ImageType`` and ``ImageTypeText`` are read together. Enhanced DICOMs limit
+    Image Type (0008,0008) to four values, so Siemens XA software keeps the flags
+    that earlier software wrote there (``NORM``, ``ND``, ``DIS2D``, ``DIS3D``) in
+    a private tag, which dcm2niix exports as ``ImageTypeText``. Looking at
+    ``ImageType`` alone would miss them. Either field may be a list or a
+    backslash-joined string.
+    """
+    tags = set()
+    for field in ('ImageType', 'ImageTypeText'):
+        value = (metadata or {}).get(field) or ()
+        if isinstance(value, str):
+            value = value.split('\\')
+        tags.update(str(tag).strip().upper() for tag in value)
+    return tags
+
+
 def dwi_biascorrect_enabled(dwi_files=None):
     """Decide whether N4 bias correction should run on these DWI images.
 
     ``--dwi-biascorrect`` governs DWIs only; ``--anat-biascorrect`` governs the
     anatomicals and never reaches this path.
 
-    ``auto`` inspects the BIDS ``ImageType`` metadata for ``NORM``, which is how
-    Siemens (among others) flags that intensity normalization was already applied
-    on the console. Console normalization does not necessarily remove the need
-    for N4, which is why ``n4`` stays the default; ``auto`` and ``none`` are for
-    deliberately skipping it.
+    ``auto`` inspects the ``ImageType`` and ``ImageTypeText`` metadata for ``NORM``,
+    which is how Siemens (among others) flags that intensity normalization was
+    already applied on the console. Console normalization does not necessarily
+    remove the need for N4, which is why ``n4`` stays the default; ``auto`` and
+    ``none`` are for deliberately skipping it.
 
     N4 is skipped only when EVERY input image is marked normalized. A mixed set is
     concatenated into one output and so must be corrected consistently, and an
@@ -1344,10 +1363,10 @@ def dwi_biascorrect_enabled(dwi_files=None):
     normalized = []
     for img in dwi_files:
         try:
-            image_type = layout.get_metadata(img).get('ImageType') or []
+            tags = image_type_tags(layout.get_metadata(img))
         except (OSError, ValueError, KeyError):
-            image_type = []
-        normalized.append(any(str(t).upper() == 'NORM' for t in image_type))
+            tags = set()
+        normalized.append('NORM' in tags)
 
     if all(normalized):
         config.loggers.workflow.info(
