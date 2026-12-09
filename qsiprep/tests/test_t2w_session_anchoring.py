@@ -252,6 +252,10 @@ def test_each_of_several_t2ws_is_resampled_into_acpc_once():
     assert _node(wf, 't2w_to_acpc_transforms').iterfield == ['in2']
     assert edges[('t2w_to_acpc_transforms', 'rigid_resample_t2w')] == [('out', 'transforms')]
     assert edges[('rigid_resample_t2w', 'average_t2w')] == [('output_image', 'images')]
+    # AverageImages mode 2: each image divided by its mean, no Laplacian sharpening
+    average = _node(wf, 'average_t2w').interface
+    average.inputs.images = [__file__, __file__]
+    assert average.cmdline.split()[:4] == ['AverageImages', '3', 'average.nii', '2']
     # The merged reference is only registered; nothing resamples it into ACPC
     assert not _has(wf, 'rigid_resample_unfatsat')
     assert edges[('average_t2w', 'desaturate_acpc_t2w')] == [

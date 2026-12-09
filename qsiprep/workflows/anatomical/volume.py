@@ -53,7 +53,7 @@ from ...interfaces.anatomical import (
     DesaturateSkull,
     GetTemplate,
 )
-from ...interfaces.ants import ImageMath
+from ...interfaces.ants import AverageNormalizedImages, ImageMath
 from ...interfaces.freesurfer import (
     FixHeaderSynthStrip,
     MockSynthSeg,
@@ -1167,7 +1167,8 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
     check_placement.inputs.source_file = f'The reference of the {num_t2ws} T2w images'
     workflow.__postdesc__ += (
         'Each T2w image was resampled into AC-PC space in a single interpolation, through the '
-        'transforms of both registrations, and the resampled images were averaged.\n'
+        'transforms of both registrations, and the resampled images were averaged after '
+        'each was divided by its mean.\n'
     )
     # antsApplyTransforms applies the last-listed transform to the image first:
     # the T2w's merge transform, then the reference's registration to ACPC
@@ -1181,8 +1182,9 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
         iterfield=['input_image', 'transforms'],
         name='rigid_resample_t2w',
     )
-    # Normalized like the merge's own average
-    average_t2w = pe.Node(ants.AverageImages(dimension=3, normalize=True), name='average_t2w')
+    # Each image is divided by its mean, as in the merge's own average, but the average is
+    # not sharpened: this is the T2w that is written out and handed to distortion correction
+    average_t2w = pe.Node(AverageNormalizedImages(dimension=3, normalize=2), name='average_t2w')
     desaturate_acpc_t2w = pe.Node(DesaturateSkull(), name='desaturate_acpc_t2w')
     workflow.connect([
         (t2_brain_to_t1_brain, t2w_to_acpc_transforms, [('forward_transforms', 'in1')]),

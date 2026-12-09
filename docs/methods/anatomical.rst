@@ -53,8 +53,9 @@ chosen, the steps are:
    the T1w. The T2w reference is registered to the AC-PC-aligned T1w brain
    with an affine ``antsRegistration``. Each T2w is then resampled into
    ``ACPC`` in a single interpolation, through its merge transform and that
-   registration together, and the resampled images are averaged. The result
-   is written as ``desc-preproc_T2w``, with a skull-desaturated copy
+   registration together. The resampled images are each divided by their
+   mean and averaged, without the sharpening that the merge applies to its
+   own averages. The result is written as ``desc-preproc_T2w``, with a skull-desaturated copy
    (``desc-unfatsat_T2w``) that DRBUDDI and unpile register to.
 
    A T2w and a T1w from the same session (matched by the ``ses`` entity)
