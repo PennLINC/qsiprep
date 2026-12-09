@@ -31,6 +31,16 @@ chosen, the steps are:
    moves with the template. The extra cost of the unbiased template is small
    for two images and about an order of magnitude for three or more.
 
+   The merged reference is an average made the way ANTs builds templates,
+   with ``AverageImages``: each aligned image is divided by its mean
+   intensity, the images are averaged, and the average is sharpened with a
+   Laplacian filter, which ANTs applies to counter the blur of averaging
+   resampled images. With ``first-lex`` the images are averaged where the
+   first one lies; with ``unbiased`` the reference is the first round's
+   average, at their mean position. A reference merged from several images
+   therefore has stronger edges than a single image, which is not averaged
+   and not sharpened.
+
    The run stops with an error if an image did not land on the first: inside
    the registration mask, every aligned image must correlate with the first
    at 0.5 or more (aligned images of one head have scored 0.95-0.98,
@@ -55,8 +65,9 @@ chosen, the steps are:
    ``ACPC`` in a single interpolation, through its merge transform and that
    registration together. The resampled images are each divided by their
    mean and averaged, without the sharpening that the merge applies to its
-   own averages. The result is written as ``desc-preproc_T2w``, with a skull-desaturated copy
-   (``desc-unfatsat_T2w``) that DRBUDDI and unpile register to.
+   own averages. The result is written as ``desc-preproc_T2w``, with a
+   skull-desaturated copy (``desc-unfatsat_T2w``) that DRBUDDI and unpile
+   register to.
 
    A T2w and a T1w from the same session (matched by the ``ses`` entity)
    share the head position, and the merge has already found where the T1w
