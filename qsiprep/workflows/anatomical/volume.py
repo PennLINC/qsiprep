@@ -936,7 +936,10 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
     :func:`init_anat_template_wf`, which follows
     ``--subject-anatomical-reference``): images of one contrast align with each
     other more closely than each of them does with the T1w. The T2w reference is
-    then registered to the ACPC T1w brain and resampled into ACPC.
+    then registered to the ACPC T1w brain. Each T2w is resampled into ACPC once,
+    through its merge transform and that registration together, and the results
+    are averaged there: resampling the merged reference instead would
+    interpolate the T2ws a second time.
 
     A T1w and a T2w acquired in the same session share the head position, and
     the T1w merge has already found where that session's head is. When a T2w
@@ -987,10 +990,11 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
     Outputs
     -------
     t2_preproc
-        The T2w reference, bias corrected, in ACPC
+        The T2w, bias corrected, in ACPC (the average when there are several)
     t2w_unfatsat
-        The T2w reference before bias correction, with the non-brain signal
-        desaturated, in ACPC
+        The T2w with the non-brain signal desaturated, in ACPC. A single T2w
+        is desaturated before bias correction; the average of several is made
+        of bias-corrected images.
 
     """
     if t2w_anchors is None:
@@ -1103,31 +1107,11 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
             ]),
         ])  # fmt:skip
 
-    rigid_resample_t2w = pe.Node(
-        ants.ApplyTransforms(
-            input_image_type=0, float=True, interpolation=_resample_interpolation()
-        ),
-        name='rigid_resample_t2w',
-    )
-    rigid_resample_unfatsat = pe.Node(
-        ants.ApplyTransforms(
-            input_image_type=0, float=True, interpolation=_resample_interpolation()
-        ),
-        name='rigid_resample_unfatsat',
-    )
     rigid_resample_mask = pe.Node(
         ants.ApplyTransforms(input_image_type=0, float=True, interpolation=_label_interpolation()),
         name='rigid_resample_mask',
     )
     check_placement = pe.Node(CheckT2wPlacement(), name='check_placement')
-    if num_t2ws == 1:
-        # nipype refuses two inline connection functions in series once it removes
-        # the identity nodes between them, so _pick is the only one on this path
-        workflow.connect([
-            (inputnode, check_placement, [(('t2w_images', _pick, 0), 'source_file')]),
-        ])  # fmt:skip
-    else:
-        check_placement.inputs.source_file = f'The reference of the {num_t2ws} T2w images'
 
     workflow.connect([
         (inputnode, t2w_template_wf, [('t2w_images', 'inputnode.images')]),
@@ -1136,24 +1120,81 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
         ]),
         (synthstrip_anat_wf, t2_brain_to_t1_brain, [('outputnode.brain_image', 'moving_image')]),
         (inputnode, t2_brain_to_t1_brain, [('t1_brain', 'fixed_image')]),
-        (t2w_template_wf, rigid_resample_t2w, [('outputnode.bias_corrected', 'input_image')]),
-        (synthstrip_anat_wf, rigid_resample_unfatsat, [('outputnode.unfatsat', 'input_image')]),
         (synthstrip_anat_wf, rigid_resample_mask, [('outputnode.brain_mask', 'input_image')]),
-    ])  # fmt:skip
-    for node in (rigid_resample_t2w, rigid_resample_unfatsat, rigid_resample_mask):
-        workflow.connect([
-            (inputnode, node, [('t1_brain', 'reference_image')]),
-            (t2_brain_to_t1_brain, node, [('forward_transforms', 'transforms')]),
-        ])  # fmt:skip
-    workflow.connect([
+        (inputnode, rigid_resample_mask, [('t1_brain', 'reference_image')]),
+        (t2_brain_to_t1_brain, rigid_resample_mask, [('forward_transforms', 'transforms')]),
         (inputnode, check_placement, [('t1_mask', 'anat_mask')]),
-        (rigid_resample_t2w, check_placement, [('output_image', 'in_file')]),
-        (rigid_resample_unfatsat, check_placement, [('output_image', 'in_unfatsat')]),
         (rigid_resample_mask, check_placement, [('output_image', 't2w_mask')]),
         (check_placement, outputnode, [
             ('out_file', 't2_preproc'),
             ('out_unfatsat', 't2w_unfatsat'),
         ]),
+    ])  # fmt:skip
+
+    if num_t2ws == 1:
+        rigid_resample_t2w = pe.Node(
+            ants.ApplyTransforms(
+                input_image_type=0, float=True, interpolation=_resample_interpolation()
+            ),
+            name='rigid_resample_t2w',
+        )
+        rigid_resample_unfatsat = pe.Node(
+            ants.ApplyTransforms(
+                input_image_type=0, float=True, interpolation=_resample_interpolation()
+            ),
+            name='rigid_resample_unfatsat',
+        )
+        # nipype refuses two inline connection functions in series once it removes
+        # the identity nodes between them, so _pick is the only one on this path
+        workflow.connect([
+            (inputnode, check_placement, [(('t2w_images', _pick, 0), 'source_file')]),
+            (t2w_template_wf, rigid_resample_t2w, [
+                ('outputnode.bias_corrected', 'input_image'),
+            ]),
+            (synthstrip_anat_wf, rigid_resample_unfatsat, [
+                ('outputnode.unfatsat', 'input_image'),
+            ]),
+            (rigid_resample_t2w, check_placement, [('output_image', 'in_file')]),
+            (rigid_resample_unfatsat, check_placement, [('output_image', 'in_unfatsat')]),
+        ])  # fmt:skip
+        for node in (rigid_resample_t2w, rigid_resample_unfatsat):
+            workflow.connect([
+                (inputnode, node, [('t1_brain', 'reference_image')]),
+                (t2_brain_to_t1_brain, node, [('forward_transforms', 'transforms')]),
+            ])  # fmt:skip
+        return workflow
+
+    check_placement.inputs.source_file = f'The reference of the {num_t2ws} T2w images'
+    workflow.__postdesc__ += (
+        'Each T2w image was resampled into AC-PC space in a single interpolation, through the '
+        'transforms of both registrations, and the resampled images were averaged.\n'
+    )
+    # antsApplyTransforms applies the last-listed transform to the image first:
+    # the T2w's merge transform, then the reference's registration to ACPC
+    t2w_to_acpc_transforms = pe.MapNode(
+        niu.Merge(2, ravel_inputs=True), iterfield=['in2'], name='t2w_to_acpc_transforms'
+    )
+    rigid_resample_t2w = pe.MapNode(
+        ants.ApplyTransforms(
+            input_image_type=0, float=True, interpolation=_resample_interpolation()
+        ),
+        iterfield=['input_image', 'transforms'],
+        name='rigid_resample_t2w',
+    )
+    # Normalized like the merge's own average
+    average_t2w = pe.Node(ants.AverageImages(dimension=3, normalize=True), name='average_t2w')
+    desaturate_acpc_t2w = pe.Node(DesaturateSkull(), name='desaturate_acpc_t2w')
+    workflow.connect([
+        (t2_brain_to_t1_brain, t2w_to_acpc_transforms, [('forward_transforms', 'in1')]),
+        (t2w_template_wf, t2w_to_acpc_transforms, [('outputnode.template_transforms', 'in2')]),
+        (t2w_template_wf, rigid_resample_t2w, [('outputnode.merged_images', 'input_image')]),
+        (t2w_to_acpc_transforms, rigid_resample_t2w, [('out', 'transforms')]),
+        (inputnode, rigid_resample_t2w, [('t1_brain', 'reference_image')]),
+        (rigid_resample_t2w, average_t2w, [('output_image', 'images')]),
+        (average_t2w, desaturate_acpc_t2w, [('output_average_image', 'skulled_t2w_image')]),
+        (rigid_resample_mask, desaturate_acpc_t2w, [('output_image', 'brain_mask_image')]),
+        (average_t2w, check_placement, [('output_average_image', 'in_file')]),
+        (desaturate_acpc_t2w, check_placement, [('desaturated_t2w', 'in_unfatsat')]),
     ])  # fmt:skip
 
     return workflow
@@ -1352,6 +1393,10 @@ def init_anat_template_wf(
         Structural template, defining T1w space
     template_transforms
         List of affine transforms from ``template`` to original images
+    merged_images
+        The images that entered the merge (conformed, and bias corrected if
+        requested), in the order of ``template_transforms``. Only with several
+        images.
     out_report
         Conformation report
     """
@@ -1379,6 +1424,7 @@ intensity nonuniformity correction, by registering them with `antsRegistration`
                 'bias_corrected',
                 'valid_list',
                 'template_transforms',
+                'merged_images',
                 'out_report',
             ]
         ),
@@ -1537,10 +1583,12 @@ intensity nonuniformity correction, by registering them with `antsRegistration`
             (anat_conform, apply_bias, [('out_file', 'in_file')]),
             (n4_correct, apply_bias, [('bias_image', 'secondary_file')]),
             (apply_bias, anat_merge_wf, [('out_file', 'inputnode.b0_images')]),
+            (apply_bias, outputnode, [('out_file', 'merged_images')]),
         ])  # fmt:skip
     else:
         workflow.connect([
             (anat_conform, anat_merge_wf, [('out_file', 'inputnode.b0_images')]),
+            (anat_conform, outputnode, [('out_file', 'merged_images')]),
         ])  # fmt:skip
 
     # Nothing downstream sees the template until every image landed on the first

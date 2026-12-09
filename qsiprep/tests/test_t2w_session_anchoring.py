@@ -12,8 +12,9 @@ The T2w images are still merged with each other first, the way the T1w images ar
 registered to the T1w one by one and averaged afterwards, two T2ws ended up to
 0.8 mm apart in places. The registration of the T2w reference to the T1w starts
 from the transform of the T1w from a T2w's session, which the T1w merge has
-already estimated. A merge whose images disagree, and a T2w that does not cover
-the brain, stop the run.
+already estimated. Each T2w is then resampled into ACPC once, through both
+transforms, and the results are averaged. A merge whose images disagree, and a
+T2w that does not cover the brain, stop the run.
 """
 
 import shutil
@@ -164,7 +165,6 @@ def test_anchored_t2ws_skip_the_rotation_search():
     # The T2ws are merged like the T1ws, and the merge is checked
     assert any('anat_merge_wf' in node.fullname for node in wf._get_all_nodes())
     assert _has(wf, 'check_merge')
-    assert not _has(wf, 'average_t2w')
     assert 'A T2w reference was computed from the 2 T2w images' in wf.visit_desc()
     assert 'The T2w reference was registered' in wf.__postdesc__
     assert 'same session.' in wf.__postdesc__
@@ -223,12 +223,52 @@ def _write_transform(path, matrix):
     return str(path)
 
 
+def test_each_of_several_t2ws_is_resampled_into_acpc_once():
+    """Test that the T2ws reach ACPC through their merge and registration transforms together.
+
+    antsApplyTransforms applies the last-listed transform to the image first: the
+    T2w's merge transform, then the registration of the T2w reference to the T1w.
+    Resampling the merged reference would interpolate the T2ws twice.
+    """
+    from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
+
+    _config()
+    wf = init_t2w_preproc_wf(num_t2ws=2, t2w_anchors=[(T1W[0],), ()], name='two_t2ws')
+    edges = {
+        (src.name, dest.name): meta['connect'] for src, dest, meta in wf._graph.edges(data=True)
+    }
+    assert edges[('t2_brain_to_t1_brain', 't2w_to_acpc_transforms')] == [
+        ('forward_transforms', 'in1')
+    ]
+    assert edges[('t2w_template_wf', 't2w_to_acpc_transforms')] == [
+        ('outputnode.template_transforms', 'in2')
+    ]
+    # The images that entered the merge, in the order of its transforms
+    assert edges[('t2w_template_wf', 'rigid_resample_t2w')] == [
+        ('outputnode.merged_images', 'input_image')
+    ]
+    resample = _node(wf, 'rigid_resample_t2w')
+    assert resample.iterfield == ['input_image', 'transforms']
+    assert _node(wf, 't2w_to_acpc_transforms').iterfield == ['in2']
+    assert edges[('t2w_to_acpc_transforms', 'rigid_resample_t2w')] == [('out', 'transforms')]
+    assert edges[('rigid_resample_t2w', 'average_t2w')] == [('output_image', 'images')]
+    # The merged reference is only registered; nothing resamples it into ACPC
+    assert not _has(wf, 'rigid_resample_unfatsat')
+    assert edges[('average_t2w', 'desaturate_acpc_t2w')] == [
+        ('output_average_image', 'skulled_t2w_image')
+    ]
+    assert ('output_average_image', 'in_file') in edges[('average_t2w', 'check_placement')]
+    assert 'single interpolation' in wf.__postdesc__
+
+
 def test_one_t2w_has_no_merge():
     from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
 
     _config()
     wf = init_t2w_preproc_wf(num_t2ws=1, t2w_anchors=[(T1W[2],)], name='one_t2w')
     assert not _has(wf, 'check_merge')
+    assert not _has(wf, 'average_t2w')
+    assert 'single interpolation' not in wf.__postdesc__
     assert 'The T2w image was registered' in wf.__postdesc__
     assert 'same session.' in wf.__postdesc__
 
@@ -249,6 +289,22 @@ def test_anchor_count_must_match_the_t2ws():
     _config()
     with pytest.raises(ValueError, match='2 sets of T2w anchors for 3'):
         init_t2w_preproc_wf(num_t2ws=3, t2w_anchors=[(), ()])
+
+
+@pytest.mark.parametrize(
+    ('do_biascorr', 'source'), [(True, 'apply_bias'), (False, 'anat_conform')]
+)
+def test_merge_hands_out_the_images_it_merged(do_biascorr, source):
+    from qsiprep.workflows.anatomical.volume import init_anat_template_wf
+
+    _config()
+    wf = init_anat_template_wf(num_images=2, do_biascorr=do_biascorr, contrast='T2w')
+    edges = {
+        (src.name, dest.name): meta['connect'] for src, dest, meta in wf._graph.edges(data=True)
+    }
+    assert ('out_file', 'merged_images') in edges[(source, 'outputnode')]
+    assert ('out_file', 'inputnode.b0_images') in edges[(source, 'anat_merge_wf')]
+    assert 'A T2w reference was computed from the 2 T2w images' in wf.__desc__
 
 
 @pytest.mark.parametrize('reference', ['first-lex', 'unbiased'])
