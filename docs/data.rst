@@ -19,9 +19,8 @@ BIDS requirements
 
 The input dataset must be valid BIDS and contain at least one diffusion MRI
 series. The T1w image and the DWI may be in different ``ses-<label>``
-directories of the same subject. We recommend checking the dataset with the
-`BIDS Validator <https://bids-standard.github.io/bids-validator/>`_ before
-running.
+directories of the same subject. *QSIPrep* validates the dataset before it
+starts (:ref:`input_validation`).
 
 *QSIPrep* reads:
 
@@ -44,6 +43,22 @@ running.
 ``participants.tsv`` / ``*_sessions.tsv``
   An ``age`` (or ``age_months``) column, read only with ``--infant`` to pick
   the MNIInfant cohort. Add a JSON sidecar that states the unit is months.
+
+.. _input_validation:
+
+Validation
+==========
+
+Before it starts, *QSIPrep* checks the dataset with the schema-based
+`BIDS Validator <https://bids-standard.github.io/bids-validator/>`_
+(``bids-validator-deno``, version 3.1 or later) and stops if the validator
+reports an error. With ``--participant-label``, only the requested
+participants are checked, and the files of the other participants are not
+read. ``--skip-bids-validation`` skips the check.
+
+Missing recommended metadata is not reported. Neither are a set of issues that
+do not stop *QSIPrep*, such as most problems in tabular files and in task
+events; ``BIDS_VALIDATOR_IGNORE`` in ``qsiprep/utils/bids.py`` lists them.
 
 
 *********

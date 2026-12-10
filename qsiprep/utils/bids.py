@@ -675,51 +675,137 @@ def write_bidsignore(deriv_dir):
     ignore_file.write_text('\n'.join(bids_ignore) + '\n')
 
 
+# Issues reported by the BIDS validator that do not stop QSIPrep. These are the
+# issues QSIPrep ignored in the legacy validator (bids-validator 1.x), under the codes
+# the schema-based validator gives them, and the warnings about recommended metadata.
+# Each entry is a partial issue, as the validator's configuration file expects: an
+# issue is ignored when it matches every field given. ``location`` is the path from
+# the dataset root with a leading slash; without one it is a gitignore-style pattern.
+BIDS_VALIDATOR_IGNORE = (
+    # Missing recommended metadata. These are warnings, and there are hundreds of
+    # them in a typical dataset.
+    {'code': 'JSON_KEY_RECOMMENDED'},
+    {'code': 'SIDECAR_KEY_RECOMMENDED'},
+    # Dataset-level files
+    {'code': 'MISSING_DATASET_DESCRIPTION'},
+    {'location': '/README'},
+    {'location': '/dataset_description.json'},
+    {'location': '/participants.tsv'},
+    {'code': 'PARTICIPANT_ID_MISMATCH'},
+    {'code': 'PHENOTYPE_SUBJECTS_MISSING'},
+    {'code': 'AGE_89'},
+    # Tabular files. An empty or 'NA' cell is reported as a value of the wrong type.
+    {'code': 'TSV_EQUAL_ROWS'},
+    {'code': 'TSV_VALUE_INCORRECT_TYPE'},
+    {'code': 'TSV_ADDITIONAL_COLUMNS_UNDEFINED'},
+    {'code': 'TSV_COLUMN_MISSING', 'subCode': 'filename'},
+    {'code': 'TSV_COLUMN_MISSING', 'location': '*_channels.tsv'},
+    {'code': 'TSV_COLUMN_MISSING', 'location': '*_electrodes.tsv'},
+    # Tasks, events and stimuli
+    {'code': 'SIDECAR_KEY_REQUIRED', 'subCode': 'TaskName'},
+    {'code': 'TSV_COLUMN_MISSING', 'location': '*_events.tsv'},
+    {'code': 'EVENTS_TSV_MISSING'},
+    {'code': 'STIMULUS_FILE_MISSING'},
+    {'code': 'UNUSED_STIMULUS'},
+    {'code': 'SUSPICIOUSLY_LONG_EVENT_DESIGN'},
+    {'code': 'SUSPICIOUSLY_SHORT_EVENT_DESIGN'},
+    # Number of volumes differing from the number of b-values or b-vectors
+    {'code': 'VOLUME_COUNT_MISMATCH'},
+)
+
+# Exit status of the BIDS validator when the dataset has errors
+BIDS_VALIDATOR_ERROR_STATUS = 16
+
+
+def _find_bids_validator():
+    """Find the ``bids-validator-deno`` command.
+
+    The directory of the running interpreter is searched before ``PATH``, so that the
+    validator installed with QSIPrep is found when its environment is not activated.
+
+    Returns
+    -------
+    str or None
+        Path to the command, or None if it is not installed.
+    """
+    import shutil
+
+    search_path = os.pathsep.join(
+        [str(Path(sys.executable).parent), os.environ.get('PATH', os.defpath)]
+    )
+    return shutil.which('bids-validator-deno', path=search_path)
+
+
+def _link_participants(bids_dir, view_dir, participants):
+    """Fill ``view_dir`` with links to ``bids_dir``, leaving out other participants.
+
+    Every entry at the top of the dataset is linked, except the directories of
+    participants that are not in ``participants``. The validator then reads no file
+    of the other participants. Hidden entries are linked too: files tracked by
+    git-annex are links into ``.git``, and the validator looks for it at the top of
+    the dataset it is given.
+
+    Parameters
+    ----------
+    bids_dir : :obj:`pathlib.Path`
+        The BIDS dataset.
+    view_dir : :obj:`pathlib.Path`
+        An empty directory.
+    participants : :obj:`set` of :obj:`str`
+        Participant labels to keep, without the ``sub-`` prefix.
+
+    Returns
+    -------
+    :obj:`list` of :obj:`pathlib.Path`
+        The links that were created.
+    """
+    links = []
+    for entry in sorted(bids_dir.absolute().iterdir()):
+        if entry.name.startswith('sub-') and entry.is_dir():
+            if entry.name[4:] not in participants:
+                continue
+        link = view_dir / entry.name
+        link.symlink_to(entry)
+        links.append(link)
+    return links
+
+
 def validate_input_dir(exec_env, bids_dir, participant_label):
-    # Ignore issues and warnings that should not influence qsiprep
+    """Run the BIDS validator on the input dataset.
+
+    The dataset is checked with the schema-based BIDS validator
+    (``bids-validator-deno``). Issues listed in :data:`BIDS_VALIDATOR_IGNORE` are
+    not reported. If participants are requested, the other participants are neither
+    validated nor read.
+
+    Parameters
+    ----------
+    exec_env : :obj:`str`
+        Where QSIPrep is running, such as ``'docker'`` or ``'apptainer'``. It is
+        used to explain why a participant's data may be missing.
+    bids_dir : :obj:`str` or :obj:`pathlib.Path`
+        The BIDS dataset.
+    participant_label : :obj:`list` of :obj:`str` or None
+        Labels of the requested participants, with or without the ``sub-`` prefix.
+        All participants are validated if this is empty.
+
+    Raises
+    ------
+    RuntimeError
+        If a requested participant has no directory in ``bids_dir``, if the
+        validator finds errors, or if the validator stops before finishing.
+
+    Notes
+    -----
+    A message is printed, and nothing is validated, if the validator is not
+    installed.
+    """
     import subprocess
     import tempfile
 
-    validator_config_dict = {
-        'ignore': [
-            'EVENTS_COLUMN_ONSET',
-            'EVENTS_COLUMN_DURATION',
-            'TSV_EQUAL_ROWS',
-            'TSV_EMPTY_CELL',
-            'TSV_IMPROPER_NA',
-            'VOLUME_COUNT_MISMATCH',
-            'INCONSISTENT_SUBJECTS',
-            'INCONSISTENT_PARAMETERS',
-            'PARTICIPANT_ID_COLUMN',
-            'PARTICIPANT_ID_MISMATCH',
-            'TASK_NAME_MUST_DEFINE',
-            'PHENOTYPE_SUBJECTS_MISSING',
-            'STIMULUS_FILE_MISSING',
-            'EVENTS_TSV_MISSING',
-            'TSV_IMPROPER_NA',
-            'ACQTIME_FMT',
-            'Participants age 89 or higher',
-            'DATASET_DESCRIPTION_JSON_MISSING',
-            'FILENAME_COLUMN',
-            'WRONG_NEW_LINE',
-            'MISSING_TSV_COLUMN_CHANNELS',
-            'MISSING_TSV_COLUMN_IEEG_CHANNELS',
-            'MISSING_TSV_COLUMN_IEEG_ELECTRODES',
-            'UNUSED_STIMULUS',
-            'CHANNELS_COLUMN_SFREQ',
-            'CHANNELS_COLUMN_LOWCUT',
-            'CHANNELS_COLUMN_HIGHCUT',
-            'CHANNELS_COLUMN_NOTCH',
-            'CUSTOM_COLUMN_WITHOUT_DESCRIPTION',
-            'ACQTIME_FMT',
-            'SUSPICIOUSLY_LONG_EVENT_DESIGN',
-            'SUSPICIOUSLY_SHORT_EVENT_DESIGN',
-            'MISSING_TSV_COLUMN_EEG_ELECTRODES',
-            'MISSING_SESSION',
-            'NO_T1W',
-        ],
-        'ignoredFiles': ['/README', '/dataset_description.json', '/participants.tsv'],
-    }
+    bids_dir = Path(bids_dir)
+    selected_subs = set()
+    ignored_subs = set()
     # Limit validation only to data from requested participants
     if participant_label:
         all_subs = {s.name[4:] for s in bids_dir.glob('sub-*')}
@@ -749,23 +835,57 @@ def validate_input_dir(exec_env, bids_dir, participant_label):
                 error_msg += (
                     ' This error can be caused by the input data not being '
                     'accessible inside the Apptainer container. Please make sure '
-                    'all paths are mapped properly (see https://apptainer.org/',
-                    'docs/user/main/bind_paths_and_mounts.html)',
+                    'all paths are mapped properly (see https://apptainer.org/'
+                    'docs/user/main/bind_paths_and_mounts.html)'
                 )
 
-            raise RuntimeError(error_msg % ','.join(bad_labels))
+            raise RuntimeError(error_msg % ','.join(sorted(bad_labels)))
 
         ignored_subs = all_subs.difference(selected_subs)
+
+    validator = _find_bids_validator()
+    if validator is None:
+        print('bids-validator-deno does not appear to be installed', file=sys.stderr)
+        return
+
+    # Keep Deno from looking for a newer release of itself, and from waiting for an
+    # answer on the terminal if it wants a permission it was not given.
+    env = dict(os.environ, DENO_NO_UPDATE_CHECK='1', DENO_NO_PROMPT='1')
+
+    with tempfile.TemporaryDirectory(prefix='qsiprep-bids-validator-') as tmp_dir:
+        config_file = Path(tmp_dir) / 'config.json'
+        config_file.write_text(json.dumps({'ignore': list(BIDS_VALIDATOR_IGNORE)}))
+
+        dataset = bids_dir
+        links = []
         if ignored_subs:
-            for sub in ignored_subs:
-                validator_config_dict['ignoredFiles'].append(f'/sub-{sub}/**')
-    with tempfile.NamedTemporaryFile('w+') as temp:
-        temp.write(json.dumps(validator_config_dict))
-        temp.flush()
+            dataset = Path(tmp_dir) / 'dataset'
+            dataset.mkdir()
+            links = _link_participants(bids_dir, dataset, selected_subs)
+
         try:
-            subprocess.check_call(['bids-validator', bids_dir, '-c', temp.name])
-        except FileNotFoundError:
-            print('bids-validator does not appear to be installed', file=sys.stderr)
+            status = subprocess.call(
+                [validator, str(dataset), '--config', str(config_file)],
+                env=env,
+            )
+        finally:
+            # Remove the links here, so that deleting the temporary directory
+            # cannot follow one of them into the dataset.
+            for link in links:
+                link.unlink()
+
+    if status == BIDS_VALIDATOR_ERROR_STATUS:
+        raise RuntimeError(
+            f'The BIDS validator found errors in {bids_dir}; they are listed above. '
+            'Fix them and run QSIPrep again. --skip-bids-validation runs QSIPrep '
+            'without validating the dataset.'
+        )
+    if status != 0:
+        raise RuntimeError(
+            f'The BIDS validator stopped with exit status {status} before it finished '
+            f'checking {bids_dir}. --skip-bids-validation runs QSIPrep without '
+            'validating the dataset.'
+        )
 
 
 def _get_shub_version(singularity_url):
