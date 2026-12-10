@@ -66,6 +66,53 @@ def test_collects_reference_mask_and_template_transforms(tmp_path):
     # One input image is the reference itself
     assert len(found['template_transforms']) == 1
     assert found['template_transforms'][0].endswith('itkIdentityTransform.txt')
+    # The tissue classes, and no FreeSurfer segmentation
+    assert found['anat_dseg'] == str(anat / 'sub-01_dseg.nii.gz')
+    assert found['anat_aseg'] is None
+
+
+def test_collects_freesurfer_aseg_not_aparcaseg(tmp_path):
+    from qsiprep.utils.bids import collect_anatomical_derivatives
+
+    anat = _smriprep(tmp_path / 'fmriprep')
+    _touch(anat / 'sub-01_desc-aseg_dseg.nii.gz')
+    _touch(anat / 'sub-01_desc-aparcaseg_dseg.nii.gz')
+    # Not on the reference's grid
+    _touch(anat / 'sub-01_space-MNI152NLin2009cAsym_dseg.nii.gz')
+    _touch(anat / 'sub-01_space-MNI152NLin2009cAsym_desc-aseg_dseg.nii.gz')
+
+    found = collect_anatomical_derivatives(
+        {'fmriprep': tmp_path / 'fmriprep'},
+        '01',
+        anat_images=['/bids/sub-01/anat/sub-01_T1w.nii.gz'],
+    )
+    assert found['anat_aseg'] == str(anat / 'sub-01_desc-aseg_dseg.nii.gz')
+    assert found['anat_dseg'] == str(anat / 'sub-01_dseg.nii.gz')
+
+
+def test_relabel_tissue_dseg(tmp_path, monkeypatch):
+    import nibabel as nb
+    import numpy as np
+
+    from qsiprep.workflows.anatomical.volume import _relabel_tissue_dseg
+
+    # fMRIPrep: 1 GM, 2 WM, 3 CSF
+    labels = np.array([0, 1, 2, 3], dtype=np.int16).reshape(4, 1, 1)
+    derivatives = tmp_path / 'derivatives'
+    derivatives.mkdir()
+    in_file = derivatives / 'dseg.nii.gz'
+    nb.Nifti1Image(labels, np.eye(4)).to_filename(in_file)
+
+    # Written to the working directory, not into the derivatives
+    work = tmp_path / 'work'
+    work.mkdir()
+    monkeypatch.chdir(work)
+    out_file = Path(_relabel_tissue_dseg(str(in_file)))
+    assert out_file.parent == work
+    assert sorted(path.name for path in derivatives.iterdir()) == ['dseg.nii.gz']
+
+    # QSIPrep: 1 CSF, 2 GM, 3 WM
+    assert np.asanyarray(nb.load(out_file).dataobj).ravel().tolist() == [0, 2, 3, 1]
 
 
 def test_no_reference_for_the_subject_returns_none(tmp_path):
@@ -312,12 +359,14 @@ def _config(output_spaces):
     return config
 
 
-def _precomputed(templates):
+def _precomputed(templates, anat_aseg=None, anat_dseg=None):
     return {
         'dataset': 'smriprep',
         'generated_by': 'sMRIPrep 0.21.0',
         'anat_preproc': '/d/sub-01_desc-preproc_T1w.nii.gz',
         'anat_mask': '/d/sub-01_desc-brain_mask.nii.gz',
+        'anat_aseg': anat_aseg,
+        'anat_dseg': anat_dseg,
         'template_transforms': ['/d/identity.txt'],
         'transforms': {
             t: {'forward': f'/d/to-{t}.h5', 'reverse': f'/d/from-{t}.h5'} for t in templates
@@ -325,7 +374,7 @@ def _precomputed(templates):
     }
 
 
-def _build(output_spaces, templates, name):
+def _build(output_spaces, templates, name, anat_aseg=None, anat_dseg=None):
     from qsiprep.utils.spaces import parse_output_spaces, select_acpc_anchor
     from qsiprep.workflows.anatomical.volume import init_anat_preproc_wf
 
@@ -337,7 +386,7 @@ def _build(output_spaces, templates, name):
         has_rois=False,
         output_spaces=specs,
         acpc_anchor=select_acpc_anchor(specs),
-        precomputed=_precomputed(templates),
+        precomputed=_precomputed(templates, anat_aseg=anat_aseg, anat_dseg=anat_dseg),
         name=name,
     )
 
@@ -364,6 +413,46 @@ def test_precomputed_anchor_skips_merge_skullstrip_and_registration():
     assert files.inputs.reverse == '/d/from-MNI152NLin2009cAsym.h5'
     assert 'sMRIPrep 0.21.0' in wf.__desc__
     assert 'SynthStrip' not in wf.__postdesc__
+
+
+def test_precomputed_segmentation_replaces_synthseg():
+    wf = _build(
+        ['acpc:res-2mm', 'MNI152NLin2009cAsym'],
+        ['MNI152NLin2009cAsym'],
+        'precomputed_aseg',
+        anat_aseg='/d/sub-01_desc-aseg_dseg.nii.gz',
+        anat_dseg='/d/sub-01_dseg.nii.gz',
+    )
+    assert wf.get_node('synthseg_wf') is None
+    precomputed = wf.get_node('precomputed_anat_wf')
+    files = precomputed.get_node('precomputed_files')
+    assert files.inputs.anat_aseg == '/d/sub-01_desc-aseg_dseg.nii.gz'
+    assert files.inputs.anat_dseg == '/d/sub-01_dseg.nii.gz'
+    # The aseg and the tissue classes are resampled; the dseg is not rebuilt from the aseg
+    targets = {dst.name for dst in wf._graph.successors(precomputed)}
+    assert {
+        'rigid_acpc_resample_aseg',
+        'written_acpc_aseg',
+        'rigid_acpc_resample_dseg',
+        'written_acpc_dseg',
+    } <= targets
+    assert wf.get_node('acpc_aseg_to_dseg') is None
+    # Nothing needs the padded reference
+    assert wf.get_node('dl_prep_wf') is None
+    assert 'SynthSeg' not in wf.__postdesc__
+
+
+def test_precomputed_dseg_with_synthseg_aseg():
+    wf = _build(
+        ['acpc:res-2mm', 'MNI152NLin2009cAsym'],
+        ['MNI152NLin2009cAsym'],
+        'precomputed_dseg_only',
+        anat_dseg='/d/sub-01_dseg.nii.gz',
+    )
+    # SynthSeg still makes the aseg, but the dseg comes from the derivatives
+    assert wf.get_node('synthseg_wf') is not None
+    assert wf.get_node('acpc_aseg_to_dseg') is None
+    assert wf.get_node('rigid_acpc_resample_dseg') is not None
 
 
 def test_template_without_precomputed_transform_is_registered():

@@ -424,12 +424,49 @@ preprocessing.
             ]),
         ])  # fmt:skip
 
-    # Segment the anatomical reference
-    synthseg_anat_wf = init_synthseg_wf()
+    # The padded reference feeds SynthStrip and SynthSeg only
+    if not (precomputed or {}).get('anat_aseg') or config.workflow.force_nocsf_synthstrip:
+        workflow.connect([
+            (anat_reference_wf, pad_anat_reference_wf, [
+                ('outputnode.template', 'inputnode.image'),
+            ]),
+        ])  # fmt:skip
+
+    # Segment the anatomical reference, unless the derivatives have a FreeSurfer
+    # aseg of it, which has the labels SynthSeg writes. A tissue-class dseg in the
+    # derivatives is used as the dseg; otherwise the dseg is made from the aseg.
+    precomputed_aseg = (precomputed or {}).get('anat_aseg')
+    precomputed_dseg = (precomputed or {}).get('anat_dseg')
+    if precomputed_aseg:
+        synthseg_anat_wf = anat_reference_wf
+    else:
+        synthseg_anat_wf = init_synthseg_wf()
+        workflow.connect([
+            (pad_anat_reference_wf, synthseg_anat_wf, [
+                ('outputnode.padded_image', 'inputnode.padded_image'),
+            ]),
+            (anat_reference_wf, synthseg_anat_wf, [
+                ('outputnode.template', 'inputnode.original_image'),
+            ]),
+            (synthseg_anat_wf, outputnode, [('outputnode.qc_file', 'segmentation_qc')]),
+        ])  # fmt:skip
 
     # Synthstrip is used a lot elsewhere, so make boilerplate for the anatomy-specific
     # version here. TODO: get version number automatically
-    if precomputed:
+    if precomputed_aseg and precomputed_dseg:
+        workflow.__postdesc__ = """\
+The tissue-class segmentation and the *FreeSurfer* segmentation were taken from the
+same derivatives. """
+    elif precomputed_aseg:
+        workflow.__postdesc__ = """\
+The tissue-class segmentation was derived from the *FreeSurfer* segmentation in the
+same derivatives. """
+    elif precomputed_dseg:
+        workflow.__postdesc__ = f"""\
+The tissue-class segmentation was taken from the same derivatives, and the image was
+segmented into regions with SynthSeg [@synthseg1; @synthseg2] from *FreeSurfer*
+{FS_VERSION}. """
+    elif precomputed:
         workflow.__postdesc__ = f"""\
 The image was segmented with SynthSeg [@synthseg1; @synthseg2] from *FreeSurfer*
 {FS_VERSION}. """
@@ -720,6 +757,31 @@ was used to restrict the nonlinear registration to the template. """
         name='acpc_aseg_to_dseg',
     )
 
+    if precomputed_dseg:
+        rigid_acpc_resample_dseg = pe.Node(
+            ants.ApplyTransforms(
+                input_image_type=0,
+                float=True,
+                interpolation=_label_interpolation(),
+            ),
+            name='rigid_acpc_resample_dseg',
+        )
+        workflow.connect([
+            (anat_reference_wf, rigid_acpc_resample_dseg, [('outputnode.dseg', 'input_image')]),
+            (anchor_lps_wf, rigid_acpc_resample_dseg, [
+                ('outputnode.template_lps', 'reference_image'),
+            ]),
+            (anat_normalization_wf, rigid_acpc_resample_dseg, [
+                ('outputnode.to_template_rigid_transform', 'transforms'),
+            ]),
+            (rigid_acpc_resample_dseg, outputnode, [('output_image', 't1_seg')]),
+        ])  # fmt:skip
+    else:
+        workflow.connect([
+            (rigid_acpc_resample_aseg, acpc_aseg_to_dseg, [('output_image', 'in_file')]),
+            (acpc_aseg_to_dseg, outputnode, [('out_file', 't1_seg')]),
+        ])  # fmt:skip
+
     # What to do about T2ws?
     if anat_modality == 'T2w':
         workflow.connect([
@@ -770,22 +832,9 @@ was used to restrict the nonlinear registration to the template. """
             (anat_modality.lower(), 'inputnode.images'),
         ]),
 
-        # Make a single anatomical reference. Pad it.
-        (anat_reference_wf, pad_anat_reference_wf, [
-            ('outputnode.template', 'inputnode.image'),
-        ]),
         (anat_reference_wf, outputnode, [
             ('outputnode.template_transforms', 'anat_template_transforms'),
         ]),
-
-        # SynthSeg
-        (pad_anat_reference_wf, synthseg_anat_wf, [
-            ('outputnode.padded_image', 'inputnode.padded_image'),
-        ]),
-        (anat_reference_wf, synthseg_anat_wf, [
-            ('outputnode.template', 'inputnode.original_image'),
-        ]),
-        (synthseg_anat_wf, outputnode, [('outputnode.qc_file', 'segmentation_qc')]),
 
         # Make AC-PC transform, do nonlinear registration if requested
         (inputnode, anat_normalization_wf, [('roi', 'inputnode.roi')]),
@@ -847,8 +896,6 @@ was used to restrict the nonlinear registration to the template. """
         (rigid_acpc_resample_mask, outputnode, [('output_image', 't1_mask')]),
         (rigid_acpc_resample_head, outputnode, [('output_image', 't1_preproc')]),
         (rigid_acpc_resample_aseg, outputnode, [('output_image', 't1_aseg')]),
-        (rigid_acpc_resample_aseg, acpc_aseg_to_dseg, [('output_image', 'in_file')]),
-        (acpc_aseg_to_dseg, outputnode, [('out_file', 't1_seg')]),
 
         # Reports
         (outputnode, seg2msks, [('t1_seg', 'in_file')]),
@@ -887,7 +934,9 @@ was used to restrict the nonlinear registration to the template. """
         ]),
     ])  # fmt:skip
     write_native_anat = any(spec.space in NATIVE_FRAMES for spec in output_spaces)
-    if write_native_anat:
+    if write_native_anat and precomputed_dseg:
+        workflow.connect([(anat_reference_wf, outputnode, [('outputnode.dseg', 'anat_dseg')])])
+    elif write_native_anat:
         anat_aseg_to_dseg = pe.Node(
             mrtrix3.LabelConvert(
                 in_lut=in_lut,
@@ -921,14 +970,33 @@ was used to restrict the nonlinear registration to the template. """
         ants.ApplyTransforms(input_image_type=0, float=True, interpolation=_label_interpolation()),
         name='written_acpc_aseg',
     )
-    written_acpc_dseg = pe.Node(
-        mrtrix3.LabelConvert(
-            in_lut=in_lut,
-            in_config=in_config,
-            out_file='acpc_dseg.nii.gz',
-        ),
-        name='written_acpc_dseg',
-    )
+    if precomputed_dseg:
+        written_acpc_dseg = pe.Node(
+            ants.ApplyTransforms(
+                input_image_type=0,
+                float=True,
+                interpolation=_label_interpolation(),
+            ),
+            name='written_acpc_dseg',
+        )
+        written_dseg_port = 'output_image'
+        workflow.connect([
+            (anat_reference_wf, written_acpc_dseg, [('outputnode.dseg', 'input_image')]),
+        ])  # fmt:skip
+    else:
+        written_acpc_dseg = pe.Node(
+            mrtrix3.LabelConvert(
+                in_lut=in_lut,
+                in_config=in_config,
+                out_file='acpc_dseg.nii.gz',
+            ),
+            name='written_acpc_dseg',
+        )
+        written_dseg_port = 'out_file'
+        workflow.connect([
+            (written_acpc_aseg, written_acpc_dseg, [('output_image', 'in_file')]),
+        ])  # fmt:skip
+
     workflow.connect([
         (anchor_lps_wf, acpc_anat_grid, [('outputnode.template_lps', 'fixed_image')]),
         (anat_reference_wf, acpc_anat_grid, [('outputnode.bias_corrected', 'zooms_image')]),
@@ -936,9 +1004,12 @@ was used to restrict the nonlinear registration to the template. """
         (anat_reference_wf, written_acpc_preproc, [('outputnode.bias_corrected', 'input_image')]),
         (synthstrip_anat_wf, written_acpc_mask, [('outputnode.brain_mask', 'input_image')]),
         (synthseg_anat_wf, written_acpc_aseg, [('outputnode.aparc_image', 'input_image')]),
-        (written_acpc_aseg, written_acpc_dseg, [('output_image', 'in_file')]),
     ])  # fmt:skip
-    for node in (written_acpc_preproc, written_acpc_mask, written_acpc_aseg):
+    resampled_written = [written_acpc_preproc, written_acpc_mask, written_acpc_aseg]
+    if precomputed_dseg:
+        resampled_written.append(written_acpc_dseg)
+
+    for node in resampled_written:
         workflow.connect([
             (acpc_anat_grid, node, [('out_file', 'reference_image')]),
             (anat_normalization_wf, node, [
@@ -966,7 +1037,7 @@ was used to restrict the nonlinear registration to the template. """
         ]),
         (written_acpc_preproc, anat_derivatives_wf, [('output_image', 'inputnode.t1_preproc')]),
         (written_acpc_mask, anat_derivatives_wf, [('output_image', 'inputnode.t1_mask')]),
-        (written_acpc_dseg, anat_derivatives_wf, [('out_file', 'inputnode.t1_seg')]),
+        (written_acpc_dseg, anat_derivatives_wf, [(written_dseg_port, 'inputnode.t1_seg')]),
         (written_acpc_aseg, anat_derivatives_wf, [('output_image', 'inputnode.t1_aseg')]),
     ])  # fmt:skip
 
@@ -2001,10 +2072,11 @@ def init_precomputed_anat_wf(precomputed, name='precomputed_anat_wf') -> Workflo
     """Provide a precomputed anatomical reference in place of QSIPrep's own.
 
     Stands in for both :func:`init_anat_template_wf` and the anatomical
-    :func:`init_synthstrip_wf`: its outputnode has the ports of both, so it can
-    be connected wherever either one is. The reference is used as it is, in the
-    frame the derivatives define, so the derivatives' transforms to templates
-    stay valid for it.
+    :func:`init_synthstrip_wf`, and for :func:`init_synthseg_wf` when the
+    derivatives have a FreeSurfer segmentation: its outputnode has the ports of
+    all three, so it can be connected wherever any of them is. The reference is
+    used as it is, in the frame the derivatives define, so the derivatives'
+    transforms to templates stay valid for it.
 
     .. workflow::
         :graph2use: orig
@@ -2043,6 +2115,11 @@ def init_precomputed_anat_wf(precomputed, name='precomputed_anat_wf') -> Workflo
         The precomputed brain mask
     brain_image
         The reference, masked
+    aparc_image
+        The precomputed FreeSurfer ``aseg`` on the reference's grid, if there is one
+    dseg
+        The precomputed tissue classes, relabeled to *QSIPrep*'s (1 CSF, 2 gray
+        matter, 3 white matter), if there are any
     """
     workflow = Workflow(name=name)
     inputnode = pe.Node(niu.IdentityInterface(fields=['images']), name='inputnode')
@@ -2055,17 +2132,41 @@ def init_precomputed_anat_wf(precomputed, name='precomputed_anat_wf') -> Workflo
                 'template_transforms',
                 'brain_image',
                 'brain_mask',
+                'aparc_image',
+                'dseg',
             ]
         ),
         name='outputnode',
     )
     precomputed_files = pe.Node(
-        niu.IdentityInterface(fields=['anat_preproc', 'anat_mask', 'template_transforms']),
+        niu.IdentityInterface(
+            fields=[
+                'anat_preproc',
+                'anat_mask',
+                'anat_aseg',
+                'anat_dseg',
+                'template_transforms',
+            ],
+        ),
         name='precomputed_files',
     )
     precomputed_files.inputs.anat_preproc = precomputed['anat_preproc']
     precomputed_files.inputs.anat_mask = precomputed['anat_mask']
     precomputed_files.inputs.template_transforms = precomputed['template_transforms']
+    if precomputed.get('anat_aseg'):
+        precomputed_files.inputs.anat_aseg = precomputed['anat_aseg']
+        workflow.connect([(precomputed_files, outputnode, [('anat_aseg', 'aparc_image')])])
+
+    if precomputed.get('anat_dseg'):
+        precomputed_files.inputs.anat_dseg = precomputed['anat_dseg']
+        relabel_dseg = pe.Node(
+            niu.Function(function=_relabel_tissue_dseg),
+            name='relabel_dseg',
+        )
+        workflow.connect([
+            (precomputed_files, relabel_dseg, [('anat_dseg', 'in_file')]),
+            (relabel_dseg, outputnode, [('out', 'dseg')]),
+        ])  # fmt:skip
 
     apply_mask = pe.Node(ApplyMask(), name='apply_mask')
     workflow.connect([
@@ -3071,6 +3172,34 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
             ])  # fmt:skip
 
     return workflow
+
+
+def _relabel_tissue_dseg(in_file, newpath=None):
+    """Relabel an fMRIPrep/sMRIPrep tissue dseg to QSIPrep's classes.
+
+    fMRIPrep and sMRIPrep write 1 for gray matter, 2 for white matter and 3 for
+    CSF; QSIPrep's dseg has 1 for CSF, 2 for gray matter and 3 for white matter.
+    The output goes to ``newpath``, by default the working directory, never next
+    to the input, which is in a derivatives dataset that may be read-only.
+    """
+    import os
+
+    import nibabel as nb
+    import numpy as np
+    from nipype.utils.filemanip import fname_presuffix
+
+    if newpath is None:
+        newpath = os.getcwd()
+
+    img = nb.load(in_file)
+    labels = np.asanyarray(img.dataobj).astype(np.uint8)
+    lut = np.zeros(256, dtype=np.uint8)
+    lut[[1, 2, 3]] = [2, 3, 1]
+    out_file = fname_presuffix(in_file, suffix='_qsiprep', newpath=newpath)
+    out = nb.Nifti1Image(lut[labels], img.affine, img.header)
+    out.set_data_dtype(np.uint8)
+    out.to_filename(out_file)
+    return out_file
 
 
 def _seg2msks(in_file, newpath=None):

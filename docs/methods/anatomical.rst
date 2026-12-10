@@ -147,8 +147,13 @@ participant, *QSIPrep* uses it in place of steps 1-3: its
 ``desc-brain_mask`` replaces SynthStrip, and its ``from-orig_to-T1w``
 transforms become the ``from-orig_to-anat`` transforms. The reference keeps
 the derivatives' frame and orientation, so their transforms stay valid for
-it. SynthSeg still segments the reference (step 4), because the ``dseg`` and
-``desc-aseg_dseg`` derivatives use SynthSeg's labels.
+it. The derivatives' tissue classes (``dseg``) become the ``dseg``
+derivative, relabeled to *QSIPrep*'s classes (1 CSF, 2 gray matter, 3 white
+matter). If the derivatives include FreeSurfer's ``aseg`` of the reference
+(``desc-aseg_dseg``, which fMRIPrep and sMRIPrep write when they ran
+FreeSurfer), it replaces SynthSeg (step 4), whose labels are the same, as the
+``desc-aseg_dseg`` derivative. Otherwise SynthSeg segments the reference, and
+a ``dseg`` missing from the derivatives is made from its labels.
 
 sMRIPrep writes its registration to each template as an ITK composite of an
 affine followed by a SyN warp

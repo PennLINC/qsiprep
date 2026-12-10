@@ -469,10 +469,12 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         else:
             config.loggers.workflow.info(
                 'Using the precomputed T1w reference from derivatives dataset "%s" (%s), '
-                'with transforms to: %s.',
+                'with transforms to: %s; tissue classes: %s; aseg: %s.',
                 precomputed_anat['dataset'],
                 precomputed_anat['anat_preproc'],
                 ', '.join(precomputed_anat['transforms']) or 'no templates',
+                precomputed_anat['anat_dseg'] or 'none, made from the aseg',
+                precomputed_anat['anat_aseg'] or 'none, SynthSeg will run',
             )
     elif config.execution.derivatives:
         config.loggers.workflow.warning(

@@ -623,7 +623,9 @@ def collect_anatomical_derivatives(
     reference (``desc-preproc``), its brain mask (``desc-brain_mask``), the
     transforms from each input image to the reference (``from-orig_to-<contrast>``)
     and composite transforms to and from each template
-    (``from-<contrast>_to-<template>_mode-image_xfm.h5`` and its inverse).
+    (``from-<contrast>_to-<template>_mode-image_xfm.h5`` and its inverse), plus
+    the tissue classes on the reference's grid (``dseg``) and, when they ran
+    FreeSurfer, its ``aseg`` (``desc-aseg_dseg``).
 
     Parameters
     ----------
@@ -647,7 +649,9 @@ def collect_anatomical_derivatives(
         ``None`` when no dataset has a reference for the subject. Otherwise a
         dictionary with the keys ``dataset`` (the derivatives name),
         ``generated_by`` (e.g. ``sMRIPrep 0.21.0``, or ``None``), ``anat_preproc``,
-        ``anat_mask``, ``template_transforms`` (one per entry of ``anat_images``),
+        ``anat_mask``, ``anat_dseg`` (the tissue classes, or ``None``),
+        ``anat_aseg`` (FreeSurfer's ``aseg``, or ``None``), ``template_transforms``
+        (one per entry of ``anat_images``),
         and ``transforms``, mapping each template name (with any cohort folded in
         as ``Template+cohort``) to its ``forward`` and ``reverse`` transform files.
 
@@ -718,6 +722,7 @@ def collect_anatomical_derivatives(
         return {key: value for key, value in entities.items() if key not in keys}
 
     anat_mask = None
+    anat_dseg = anat_aseg = None
     forward, reverse, orig = {}, {}, {}
     for path, entities, suffix, extension in files:
         if (
@@ -728,6 +733,17 @@ def collect_anatomical_derivatives(
             and _strip(entities, 'desc') == base
         ):
             anat_mask = path
+        elif (
+            suffix == 'dseg'
+            and extension in ('.nii.gz', '.nii')
+            and entities.get('desc') in (None, 'aseg')
+            and _strip(entities, 'desc') == base
+        ):
+            # The aseg has SynthSeg's labels; aparc+aseg adds cortical parcels
+            if entities.get('desc') == 'aseg':
+                anat_aseg = path
+            else:
+                anat_dseg = path
         elif suffix == 'xfm' and entities.get('mode') == 'image':
             source, target = entities.get('from'), entities.get('to')
             stripped = _strip(entities, 'from', 'to', 'mode')
@@ -767,6 +783,7 @@ def collect_anatomical_derivatives(
     }
 
     needed = [anat_preproc, anat_mask, *template_transforms]
+    needed += [path for path in (anat_aseg, anat_dseg) if path is not None]
     needed += [path for pair in transforms.values() for path in pair.values()]
     missing = [str(path) for path in needed if not Path(path).exists()]
     if missing:
@@ -780,6 +797,8 @@ def collect_anatomical_derivatives(
         'generated_by': _generated_by(root),
         'anat_preproc': str(anat_preproc),
         'anat_mask': str(anat_mask),
+        'anat_aseg': None if anat_aseg is None else str(anat_aseg),
+        'anat_dseg': None if anat_dseg is None else str(anat_dseg),
         'template_transforms': [str(path) for path in template_transforms],
         'transforms': {
             template: {key: str(path) for key, path in pair.items()}
