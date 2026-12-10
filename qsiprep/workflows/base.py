@@ -71,6 +71,7 @@ from ..interfaces.images import SamplingGrid
 from ..interfaces.itk import InvertITKAffine
 from ..utils.bids import (
     check_output_names_are_bids_unique,
+    collect_anatomical_derivatives,
     collect_data,
     get_source_file,
     same_session_images,
@@ -450,6 +451,34 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
     # this is the only scope where they are available -- the anatomical workflows
     # receive counts, not paths. Resolved separately per contrast so a normalized
     # T1w does not silently decide the T2w's fate (or vice versa).
+    precomputed_anat = None
+    if config.execution.derivatives and config.workflow.anat_modality == 'T1w':
+        sessionwise = config.workflow.subject_anatomical_reference == 'sessionwise'
+        precomputed_anat = collect_anatomical_derivatives(
+            config.execution.derivatives,
+            subject_id,
+            anat_images=subject_data['t1w'],
+            session_id=session_ids[0] if (sessionwise and session_ids) else None,
+            contrast='T1w',
+        )
+        if precomputed_anat is None:
+            config.loggers.workflow.warning(
+                'None of the --derivatives datasets has a preprocessed T1w for '
+                f'sub-{subject_id}: running the anatomical preprocessing.'
+            )
+        else:
+            config.loggers.workflow.info(
+                'Using the precomputed T1w reference from derivatives dataset "%s" (%s), '
+                'with transforms to: %s.',
+                precomputed_anat['dataset'],
+                precomputed_anat['anat_preproc'],
+                ', '.join(precomputed_anat['transforms']) or 'no templates',
+            )
+    elif config.execution.derivatives:
+        config.loggers.workflow.warning(
+            'Precomputed anatomical derivatives are only used with --anat-modality T1w.'
+        )
+
     anat_preproc_wf = init_anat_preproc_wf(
         num_anat_images=num_anat_images,
         num_additional_t2ws=additional_t2ws,
@@ -459,6 +488,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         do_biascorr=anat_biascorrect_enabled(subject_data.get(info_modality)),
         t2w_do_biascorr=anat_biascorrect_enabled(subject_data.get('t2w')),
         t2w_anchors=t2w_anchors,
+        precomputed=precomputed_anat,
     )
 
     workflow.connect([
