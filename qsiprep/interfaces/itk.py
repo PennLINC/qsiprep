@@ -467,6 +467,110 @@ def disassemble_transform(transform_file, cwd):
     return transforms
 
 
+def disassemble_transform_queue(transform_file, cwd, prefix):
+    """Split an ITK composite transform into its parts, in the composite's queue order.
+
+    Unlike :func:`disassemble_transform`, which always lists the affine first, this keeps
+    the order the transforms are stored in. ANTs stores a forward composite as
+    ``[affine, warp]`` and its inverse as ``[inverse warp, inverse affine]``, so the order
+    is needed to reassemble either one with other transforms.
+
+    Parameters
+    ----------
+    transform_file : str
+        An ITK composite transform (``.h5``).
+    cwd : str
+        The directory the parts are written to.
+    prefix : str
+        A prefix for the part files, unique within ``cwd``. Must not contain digits
+        or underscores.
+
+    Returns
+    -------
+    list of str
+        The parts, first in the queue first.
+    """
+    import re
+
+    cmd = ['CompositeTransformUtil', '--disassemble', op.abspath(transform_file), prefix]
+    LOGGER.info(' '.join(cmd))
+    proc = subprocess.run(cmd, capture_output=True, cwd=cwd, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f'CompositeTransformUtil --disassemble failed on {transform_file} '
+            f'(exit {proc.returncode}): {proc.stderr.decode()}'
+        )
+
+    # ANTs v2.4.x names the parts {index}_{prefix}_{ClassName}.{ext}, and v2.5+
+    # {prefix}_{index}_{ClassName}.{ext}.
+    pattern = re.compile(rf'^(?:(\d+)_{prefix}_|{prefix}_(\d+)_)')
+    parts = []
+    for fname in os.listdir(cwd):
+        match = pattern.match(fname)
+        if match:
+            parts.append((int(match.group(1) or match.group(2)), op.join(cwd, fname)))
+
+    if not parts:
+        raise RuntimeError(
+            f'CompositeTransformUtil wrote no parts for {transform_file}. '
+            f'stdout: {proc.stdout.decode()}, files in {cwd}: {os.listdir(cwd)}'
+        )
+    return [fname for _, fname in sorted(parts)]
+
+
+class _AssembleCompositeTransformInputSpec(BaseInterfaceInputSpec):
+    transforms = InputMultiObject(
+        File(exists=True),
+        mandatory=True,
+        desc=(
+            'Transforms in the order antsApplyTransforms takes them (the first is applied '
+            'last to the image). Composite (.h5) transforms are expanded into their parts.'
+        ),
+    )
+    out_file = traits.Str('composite_xfm.h5', usedefault=True, desc='Output file name')
+
+
+class _AssembleCompositeTransformOutputSpec(TraitedSpec):
+    out_file = File(exists=True, desc='A single ITK composite transform (.h5)')
+
+
+class AssembleCompositeTransform(SimpleInterface):
+    """Write a chain of transforms as one ITK composite transform.
+
+    The result is equivalent to passing ``transforms``, in the same order, to
+    ``antsApplyTransforms``. ``antsApplyTransforms -t A -t B`` maps a reference point
+    through ``B`` first, then ``A``; an ITK composite applies the last transform of its
+    queue first, so the queue is the reverse of that list, with each composite input
+    expanded into its own queue in place. Composites are expanded rather than nested,
+    because ITK cannot write a composite inside a composite.
+    """
+
+    input_spec = _AssembleCompositeTransformInputSpec
+    output_spec = _AssembleCompositeTransformOutputSpec
+
+    def _run_interface(self, runtime):
+        queue = []
+        for index, transform in enumerate(reversed(self.inputs.transforms)):
+            if transform.endswith('.h5'):
+                part_dir = op.join(runtime.cwd, f'parts{index:02d}')
+                os.makedirs(part_dir, exist_ok=True)
+                queue.extend(disassemble_transform_queue(transform, part_dir, 'part'))
+            else:
+                queue.append(transform)
+
+        out_file = op.join(runtime.cwd, self.inputs.out_file)
+        cmd = ['CompositeTransformUtil', '--assemble', out_file, *queue]
+        LOGGER.info(' '.join(cmd))
+        proc = subprocess.run(cmd, capture_output=True, cwd=runtime.cwd, check=False)
+        if proc.returncode != 0 or not op.isfile(out_file):
+            raise RuntimeError(
+                f'CompositeTransformUtil --assemble failed (exit {proc.returncode}): '
+                f'{proc.stderr.decode()}'
+            )
+        self._results['out_file'] = out_file
+        return runtime
+
+
 def compose_affines(reference_image, affine_list, output_file):
     """Use antsApplyTransforms to get a single affine from multiple affines."""
     cmd = f'antsApplyTransforms -d 3 -r {reference_image} -o Linear[{output_file}, 1] '

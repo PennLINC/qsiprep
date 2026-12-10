@@ -133,6 +133,50 @@ images, that space is not exactly aligned with any one of them; the
     )
 
 
+**********************************
+Precomputed anatomical derivatives
+**********************************
+
+:func:`qsiprep.workflows.anatomical.volume.init_precomputed_anat_wf` and
+:func:`qsiprep.workflows.anatomical.volume.init_precomputed_normalization_wf`
+
+``--derivatives`` points *QSIPrep* at an existing sMRIPrep dataset, or at an
+fMRIPrep dataset, whose anatomical outputs are the same. With
+``--anat-modality T1w``, if a dataset has a ``desc-preproc_T1w`` for the
+participant, *QSIPrep* uses it in place of steps 1-3: its
+``desc-brain_mask`` replaces SynthStrip, and its ``from-orig_to-T1w``
+transforms become the ``from-orig_to-anat`` transforms. The reference keeps
+the derivatives' frame and orientation, so their transforms stay valid for
+it. The derivatives' tissue classes (``dseg``) become the ``dseg``
+derivative, relabeled to *QSIPrep*'s classes (1 CSF, 2 gray matter, 3 white
+matter). If the derivatives include FreeSurfer's ``aseg`` of the reference
+(``desc-aseg_dseg``, which fMRIPrep and sMRIPrep write when they ran
+FreeSurfer), it replaces SynthSeg (step 4), whose labels are the same, as the
+``desc-aseg_dseg`` derivative. Otherwise SynthSeg segments the reference, and
+a ``dseg`` missing from the derivatives is made from its labels.
+
+sMRIPrep writes its registration to each template as an ITK composite of an
+affine followed by a SyN warp
+(``from-T1w_to-<template>_mode-image_xfm.h5`` and its inverse), estimated
+with the same niworkflows interface *QSIPrep* uses. For every template in
+``--output-spaces`` that the derivatives cover:
+
+- If it is the template that anchors AC-PC alignment, the AC-PC transform
+  (step 5) is the rigid component of that composite's affine, extracted as
+  *QSIPrep* does from its own registration, and no registration runs.
+- The ``from-ACPC_to-<template>`` transform is the derivatives' transform
+  applied after the inverse AC-PC transform, written as one composite, and
+  the ``from-<template>_to-ACPC`` transform is its inverse. Step 6 does not
+  run. The normalization reportlet shows the reference resampled through the
+  composed transform.
+
+Templates the derivatives do not cover are registered as in steps 5 and 6,
+starting from the precomputed reference. With
+``--subject-anatomical-reference sessionwise``, a reference from the session
+being processed is preferred to one without a session entity. A T2w used for
+distortion correction is registered to the T1w with a rotation search,
+because the session anchoring of step 4 relies on *QSIPrep*'s own merge.
+
 *******
 Lesions
 *******

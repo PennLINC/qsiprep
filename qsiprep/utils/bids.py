@@ -594,6 +594,219 @@ def collect_data(
     return subj_data, layout
 
 
+def _generated_by(dataset_dir):
+    """Describe the pipeline that wrote a derivatives dataset, e.g. ``sMRIPrep 0.21.0``."""
+    description = Path(dataset_dir) / 'dataset_description.json'
+    try:
+        generated_by = json.loads(description.read_text()).get('GeneratedBy') or []
+    except (OSError, ValueError):
+        return None
+
+    if not generated_by:
+        return None
+
+    name = generated_by[0].get('Name')
+    version = generated_by[0].get('Version')
+    return ' '.join(str(part) for part in (name, version) if part) or None
+
+
+def collect_anatomical_derivatives(
+    derivatives,
+    subject_id,
+    anat_images,
+    session_id=None,
+    contrast='T1w',
+):
+    """Find a precomputed anatomical reference for one subject in sMRIPrep-style derivatives.
+
+    sMRIPrep, and fMRIPrep's anatomical stage, write the preprocessed anatomical
+    reference (``desc-preproc``), its brain mask (``desc-brain_mask``), the
+    transforms from each input image to the reference (``from-orig_to-<contrast>``)
+    and composite transforms to and from each template
+    (``from-<contrast>_to-<template>_mode-image_xfm.h5`` and its inverse), plus
+    the tissue classes on the reference's grid (``dseg``) and, when they ran
+    FreeSurfer, its ``aseg`` (``desc-aseg_dseg``).
+
+    Parameters
+    ----------
+    derivatives : dict
+        Derivatives datasets to search, as ``{name: path}``.
+    subject_id : str
+        The participant label, without ``sub-``.
+    anat_images : list of str
+        The raw anatomical images of ``contrast`` that QSIPrep collected, in order.
+        The returned ``template_transforms`` follow this order.
+    session_id : str, optional
+        With ``--subject-anatomical-reference sessionwise``, the session being
+        processed. A reference from that session is preferred to one without a
+        session entity.
+    contrast : str, optional
+        The anatomical contrast (``T1w`` or ``T2w``).
+
+    Returns
+    -------
+    dict or None
+        ``None`` when no dataset has a reference for the subject. Otherwise a
+        dictionary with the keys ``dataset`` (the derivatives name),
+        ``generated_by`` (e.g. ``sMRIPrep 0.21.0``, or ``None``), ``anat_preproc``,
+        ``anat_mask``, ``anat_dseg`` (the tissue classes, or ``None``),
+        ``anat_aseg`` (FreeSurfer's ``aseg``, or ``None``), ``template_transforms``
+        (one per entry of ``anat_images``),
+        and ``transforms``, mapping each template name (with any cohort folded in
+        as ``Template+cohort``) to its ``forward`` and ``reverse`` transform files.
+
+    Raises
+    ------
+    ValueError
+        If several datasets, or several references in one dataset, match.
+    FileNotFoundError
+        If a matched dataset lacks the brain mask or an input-to-reference
+        transform, or a matched file cannot be read (e.g. it was not fetched).
+    """
+    from ..data import load as load_data
+
+    found = []
+    for name, root in (derivatives or {}).items():
+        subject_dir = Path(root) / f'sub-{subject_id}'
+        if not subject_dir.is_dir():
+            continue
+
+        files = []
+        for path in sorted(subject_dir.rglob(f'sub-{subject_id}_*')):
+            if path.parent.name != 'anat':
+                continue
+            entities, suffix, extension = _parse_bids_name(path)
+            files.append((path, entities, suffix, extension))
+
+        candidates = [
+            (path, entities)
+            for path, entities, suffix, extension in files
+            if suffix == contrast
+            and extension in ('.nii.gz', '.nii')
+            and entities.get('desc') == 'preproc'
+            and 'space' not in entities
+        ]
+        if session_id is not None:
+            matched = [c for c in candidates if c[1].get('ses') == session_id] or [
+                c for c in candidates if 'ses' not in c[1]
+            ]
+        else:
+            matched = [c for c in candidates if 'ses' not in c[1]] or candidates
+
+        if not matched:
+            continue
+
+        if len(matched) > 1:
+            listing = ', '.join(str(path) for path, _ in matched)
+            raise ValueError(
+                f'Derivatives dataset "{name}" has more than one preprocessed {contrast} '
+                f'reference for sub-{subject_id}: {listing}. Select one with '
+                '--subject-anatomical-reference sessionwise or remove the others.'
+            )
+        found.append((name, root, files, *matched[0]))
+
+    if not found:
+        return None
+
+    if len(found) > 1:
+        names = ', '.join(f'"{name}"' for name, *_ in found)
+        raise ValueError(
+            f'More than one derivatives dataset ({names}) has a preprocessed {contrast} '
+            f'reference for sub-{subject_id}. Pass only one of them to --derivatives.'
+        )
+
+    name, root, files, anat_preproc, preproc_entities = found[0]
+    base = {key: value for key, value in preproc_entities.items() if key != 'desc'}
+
+    def _strip(entities, *keys):
+        return {key: value for key, value in entities.items() if key not in keys}
+
+    anat_mask = None
+    anat_dseg = anat_aseg = None
+    forward, reverse, orig = {}, {}, {}
+    for path, entities, suffix, extension in files:
+        if (
+            suffix == 'mask'
+            and extension in ('.nii.gz', '.nii')
+            and entities.get('desc') == 'brain'
+            and 'space' not in entities
+            and _strip(entities, 'desc') == base
+        ):
+            anat_mask = path
+        elif (
+            suffix == 'dseg'
+            and extension in ('.nii.gz', '.nii')
+            and entities.get('desc') in (None, 'aseg')
+            and _strip(entities, 'desc') == base
+        ):
+            # The aseg has SynthSeg's labels; aparc+aseg adds cortical parcels
+            if entities.get('desc') == 'aseg':
+                anat_aseg = path
+            else:
+                anat_dseg = path
+        elif suffix == 'xfm' and entities.get('mode') == 'image':
+            source, target = entities.get('from'), entities.get('to')
+            stripped = _strip(entities, 'from', 'to', 'mode')
+            if extension == '.h5' and stripped == base:
+                if source == contrast and target:
+                    forward[target] = path
+                elif target == contrast and source:
+                    reverse[source] = path
+            elif source == 'orig' and target == contrast:
+                orig[tuple(sorted(stripped.items()))] = path
+
+    if anat_mask is None:
+        raise FileNotFoundError(
+            f'Derivatives dataset "{name}" has the {contrast} reference {anat_preproc} '
+            'but no brain mask (desc-brain_mask) next to it.'
+        )
+
+    template_transforms = []
+    for image in anat_images:
+        key = tuple(sorted(_parse_bids_name(image)[0].items()))
+        if key in orig:
+            template_transforms.append(orig[key])
+        elif len(anat_images) == 1:
+            # A single input image is the reference: there is nothing to align
+            template_transforms.append(load_data('itkIdentityTransform.txt'))
+        else:
+            raise FileNotFoundError(
+                f'Derivatives dataset "{name}" has no from-orig_to-{contrast} transform '
+                f'for {image}. With several {contrast} images, each one needs its '
+                'transform to the reference. Check that the derivatives were computed '
+                f'from the same {contrast} images QSIPrep selected.'
+            )
+
+    transforms = {
+        template: {'forward': forward[template], 'reverse': reverse[template]}
+        for template in sorted(set(forward) & set(reverse))
+    }
+
+    needed = [anat_preproc, anat_mask, *template_transforms]
+    needed += [path for path in (anat_aseg, anat_dseg) if path is not None]
+    needed += [path for pair in transforms.values() for path in pair.values()]
+    missing = [str(path) for path in needed if not Path(path).exists()]
+    if missing:
+        raise FileNotFoundError(
+            f'These files in derivatives dataset "{name}" cannot be read (if the dataset '
+            f'is managed by DataLad, run "datalad get" on them): {", ".join(missing)}'
+        )
+
+    return {
+        'dataset': name,
+        'generated_by': _generated_by(root),
+        'anat_preproc': str(anat_preproc),
+        'anat_mask': str(anat_mask),
+        'anat_aseg': None if anat_aseg is None else str(anat_aseg),
+        'anat_dseg': None if anat_dseg is None else str(anat_dseg),
+        'template_transforms': [str(path) for path in template_transforms],
+        'transforms': {
+            template: {key: str(path) for key, path in pair.items()}
+            for template, pair in transforms.items()
+        },
+    }
+
+
 def write_derivative_description(bids_dir, deriv_dir):
     from qsiprep import __version__
 

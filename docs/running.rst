@@ -79,6 +79,15 @@ of entities is in the `PyBIDS configuration
 If you want some scans combined and others processed separately, run
 *QSIPrep* more than once with different filter files.
 
+``--derivatives`` reuses an anatomical reference computed by sMRIPrep, or by
+the anatomical stage of fMRIPrep. Each dataset is given as ``NAME=PATH`` or a
+bare ``PATH``. With ``--anat-modality T1w``, a participant whose
+``desc-preproc_T1w`` is in one of the datasets skips the merge, N4 and
+SynthStrip, and every template in ``--output-spaces`` that the dataset has
+transforms for skips its registration. The raw T1w images are still read
+from the BIDS dataset, and they name the anatomical derivatives. See
+:ref:`anatomical_methods` for what is reused and what still runs.
+
 
 .. _workflow_scope:
 
