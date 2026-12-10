@@ -19,6 +19,9 @@ requires-python = ">=3.11"
 dependencies = [
     'importlib_resources; python_version < "3.12"',
     "acres",
+    # The schema-based BIDS validator that checks the input dataset
+    # (qsiprep/utils/bids.py). It brings its own Deno runtime from PyPI.
+    "bids-validator-deno >= 3.1.0, < 4",
     # Changing a pin here must land in a commit that touches this file: the pixi
     # lock bot re-locks only when the PR's latest commit changes it or pixi.lock.
     "cs_dmri >= 0.2.0, < 0.3",

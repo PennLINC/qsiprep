@@ -58,6 +58,28 @@ page explains how to read them. Rerunning with the same ``--work-dir`` picks
 up after the last successful node.
 
 
+.. _validation_errors:
+
+**********************
+BIDS validation errors
+**********************
+
+Unless ``--skip-bids-validation`` is given, *QSIPrep* first runs the BIDS
+Validator on the requested participants (:ref:`input_validation`) and prints
+its report. Each issue in the report starts with ``[ERROR]`` or ``[WARNING]``
+and a code, followed by the files it was found in. Warnings do not stop the
+run. Errors stop it before any processing, with the message::
+
+    RuntimeError: The BIDS validator found errors in <bids_dir>; ...
+
+``NOT_INCLUDED`` means that a file's name or location is not part of the BIDS
+specification. Rename the file, or list it in a ``.bidsignore`` file at the top
+of the dataset if it should stay.
+
+If the message instead says that the validator stopped before it finished, the
+validator itself failed and the dataset was not checked.
+
+
 .. _grouping_errors:
 
 ****************************

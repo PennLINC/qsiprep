@@ -50,7 +50,8 @@ Selecting subjects, sessions and files
 ``--participant-label`` and ``--session-label`` take space-separated lists of
 labels, with or without the ``sub-``/``ses-`` prefix. ``--bids-database-dir``
 points PyBIDS at a reusable index, which saves minutes on large datasets, and
-``--skip-bids-validation`` skips the validator.
+``--skip-bids-validation`` skips the check of the dataset with the BIDS
+Validator (:ref:`input_validation`).
 
 ``--bids-filter-file`` restricts which files are read. *QSIPrep* finds its
 inputs with one query per data type::
