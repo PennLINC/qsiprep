@@ -176,6 +176,15 @@ class _MaskWithinDWIFieldOfViewOutputSpec(TraitedSpec):
 
 
 class MaskWithinDWIFieldOfView(SimpleInterface):
+    """Constrain a brain mask to voxels with valid DWI signal support.
+
+    Intersect the positive input mask with finite b0 values above
+    ``b0_threshold``. For a 4D b0 image, use the mean across volumes,
+    ignoring NaNs. If a DWI series is provided, also require all volumes
+    to be finite and at least one volume to have an absolute intensity
+    above the threshold.
+    """
+
     input_spec = _MaskWithinDWIFieldOfViewInputSpec
     output_spec = _MaskWithinDWIFieldOfViewOutputSpec
 
