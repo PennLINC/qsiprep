@@ -94,6 +94,27 @@ reached by an identity transform, and it is registered to the anatomical in
 the same way. Which transforms are written in each case is listed in
 :ref:`transforms`.
 
+.. _dwiref_t2w:
+
+By default, each group's corrected b=0 decides where the group goes: the
+template is built from the b=0s, and the template (or, with
+``--dwiref-definition distortion-group``, each b=0) is registered to the
+anatomical. With ``--force t2w-based-dwiref``, a group whose DRBUDDI correction
+includes a T2w is placed by that T2w instead, as DRBUDDI's rigid registration
+of it to the b=0 placed it (``structural_used.nii``), and DRBUDDI always runs
+its multistart search for that rigid rather than keeping its cross-correlation
+or mutual-information result when the two roughly agree. Every such group then
+brings a copy of the same T2w, so the groups are aligned to each other and to
+the anatomical through the T2w, and differences in b=0 contrast, shading or
+blur between sessions cannot pull them apart.
+
+The T2w is used only to estimate transforms. Every image that is written or
+shown is still DWI data: the subject template that is saved, its ACPC copy,
+the template QC and every registration and distortion-correction report are
+made from the b=0s, moved by the transforms the T2w produced. A b=0 that sits
+badly against the anatomical in those reports therefore shows a real problem
+with the DWI, not with the T2w.
+
 .. workflow::
     :graph2use: orig
     :simple_form: yes
