@@ -579,6 +579,12 @@ class workflow(_Config):
     """SynB0 + TOPUP runs a second SynB0 pass with every head motion method, and GRE
     fieldmaps get a second registration pass; ``--force one-pass-sdc`` turns both off
     (derived from ``force`` by the parser)."""
+    force_t2w_based_dwiref = False
+    """``--force t2w-based-dwiref`` was given: every DWI group whose DRBUDDI correction
+    includes a T2w is placed (in the subject template and against the anatomical) by
+    the T2w as DRBUDDI's rigid registration placed it, instead of by its corrected
+    *b*=0, and that rigid always runs DRBUDDI's multistart search. Written images and
+    reports still show the *b*=0s (derived from ``force`` by the parser)."""
     force_nocsf_synthstrip = False
     """``--force no-csf-synthstrip`` was given: the nonlinear registration to the
     anatomical template uses a SynthStrip ``--no-csf`` mask as its moving-image

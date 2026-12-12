@@ -170,6 +170,7 @@ def init_fsl_hmc_wf(
                 't2w_image',
                 # Not from SDC, but from the eddy-resampled data
                 'b0_template',
+                'dwiref_anchor',
                 'b0_template_mask',
             ]
         ),
@@ -714,6 +715,7 @@ def init_fsl_hmc_wf(
                 ('outputnode.down_fa_corrected_image', 'down_fa_corrected_image'),
                 ('outputnode.t2w_image', 't2w_image'),
                 ('outputnode.b0_ref', 'b0_template'),
+                ('outputnode.dwiref_anchor', 'dwiref_anchor'),
             ]),
         ])  # fmt:skip
         if gre_seed:

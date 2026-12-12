@@ -603,6 +603,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             t1w_source_file=anat_source_file,
             transform=config.workflow.dwiref_construction_transform,
             num_iterations=config.workflow.dwiref_construction_iters,
+            anchored=config.workflow.force_t2w_based_dwiref,
             name='dwiref_wf',
         )
         workflow.connect([
@@ -1168,6 +1169,13 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             input_name = f'inputnode.{output_wfname}_b0_template'
             output_name = f'outputnode.{output_wfname}_transform'
 
+            if config.workflow.force_t2w_based_dwiref:
+                workflow.connect([
+                    (dwi_preproc_wf, dwiref_wf, [
+                        ('outputnode.dwiref_anchor_image',
+                         f'inputnode.{output_wfname}_anchor'),
+                    ]),
+                ])  # fmt:skip
             workflow.connect([
                 (dwi_preproc_wf, dwiref_wf, [
                     ('outputnode.b0_ref_image', input_name),

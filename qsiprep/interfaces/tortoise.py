@@ -491,6 +491,14 @@ class _DRBUDDIInputSpec(TORTOISEInputSpec):
         desc='Hold the initial transforms fixed through the multi-resolution pyramid, so each '
         'stage learns a residual on top of them instead of low-passing and re-estimating them',
     )
+    structural_rigid_tolerance = traits.Float(
+        argstr='--DRBUDDI_structural_rigid_tolerance %g',
+        desc='How far apart the CC and MI rigid registrations of the structural image may '
+        'be (sum of squared rotations in radians plus sum of squared translations in mm '
+        'divided by 400) for DRBUDDI to keep one of them instead of running its '
+        'multistart search. 0 always runs the multistart search. TORTOISE default: 0.005. '
+        'Requires a TORTOISE with PennLINC/qsiprep_TORTOISE#4.',
+    )
     disable_itk_threads = traits.Bool(True, usedefault=True, argstr='--disable_itk_threads')
     use_cuda = traits.Bool(False, usedefault=True, desc=_USE_CUDA_TRAIT_DESC)
 
@@ -578,6 +586,14 @@ class _DRBUDDIAggregateOutputsInputSpec(TORTOISEInputSpec):
     fieldmap_type = traits.Enum('epi', 'rpe_series', mandatory=True)
     structural_image = File(exists=True)
     wm_seg = File(exists=True, desc='White matter segmentation image')
+    anchor_from_structural = traits.Bool(
+        False,
+        usedefault=True,
+        desc="Return DRBUDDI's ``structural_used.nii`` (the T2w, placed by DRBUDDI's "
+        'rigid registration of it to the b=0) as ``dwiref_anchor`` instead of the '
+        'undistorted b=0 (``--force t2w-based-dwiref``). ``structural_image`` must be '
+        'set. ``b0_ref`` is the undistorted b=0 either way.',
+    )
 
 
 class _DRBUDDIAggregateOutputsOutputSpec(TraitedSpec):
@@ -594,6 +610,12 @@ class _DRBUDDIAggregateOutputsOutputSpec(TraitedSpec):
     down_fa_corrected_image = File(exists=True)
     # The best image for coregistration to the corrected DWI
     b0_ref = File(exists=True)
+    dwiref_anchor = File(
+        exists=True,
+        desc="The image that places this run among the subject's runs and in the "
+        'anatomical: ``b0_ref``, or under ``--force t2w-based-dwiref`` the T2w as '
+        'DRBUDDI placed it. Used for alignment only; reports and outputs show ``b0_ref``.',
+    )
 
 
 def lsr_ratio(reference_file, blip_b0_corrected_file):
@@ -613,22 +635,68 @@ def lsr_ratio(reference_file, blip_b0_corrected_file):
     return nb.Nifti1Image(ratio, reference.affine, reference.header)
 
 
+def select_drbuddi_anchor(undistorted_reference, structural_image, from_structural):
+    """Pick the image that places a DRBUDDI run among the subject's runs.
+
+    Parameters
+    ----------
+    undistorted_reference : str
+        DRBUDDI's ``b0_corrected_final.nii``.
+    structural_image : str or None
+        DRBUDDI's ``structural_used.nii``, or None when no structural was given.
+    from_structural : bool
+        ``--force t2w-based-dwiref`` applies to this run.
+
+    Returns
+    -------
+    str
+        ``structural_image`` when ``from_structural``, else ``undistorted_reference``.
+
+    Raises
+    ------
+    RuntimeError
+        When ``from_structural`` is set but DRBUDDI wrote no structural image.
+        Falling back to the b=0 would anchor this run differently from the
+        subject's other runs without saying so.
+    """
+    if not from_structural:
+        return undistorted_reference
+    if not structural_image:
+        raise RuntimeError(
+            '--force t2w-based-dwiref: DRBUDDI produced no structural_used.nii for this '
+            'run, so it cannot be anchored to the T2w.'
+        )
+    return structural_image
+
+
 class DRBUDDIAggregateOutputs(SimpleInterface):
     input_spec = _DRBUDDIAggregateOutputsInputSpec
     output_spec = _DRBUDDIAggregateOutputsOutputSpec
 
     def _run_interface(self, runtime):
-        # Always coregister from DRBUDDI's undistorted b=0, never from
-        # ``structural_used.nii``. That file is the structural resampled through
-        # the rigid DRBUDDI estimates for it (``Rigidly registering structural
-        # image`` in its log, DRBUDDI.cxx), and that rigid is not reliable: on a
-        # TRXScan fixture with a known truth it moved a T2w handed over 0.8 deg
-        # off the b=0 frame to 5.3 deg off, the same answer from a coarse and
-        # from an exact pre-alignment. Coregistering from it put the DWI 5.3 deg
-        # / 3.8 mm off in ACPC space; from ``b0_corrected_final`` 0.4 deg /
-        # 0.4 mm. The undistorted b=0 lives on the structural's grid in the b=0
-        # frame, and it is what every corrected volume is actually aligned with.
+        # The b=0 reference is DRBUDDI's undistorted b=0, never
+        # ``structural_used.nii``: it is what every corrected volume is aligned
+        # with, and what the reports show. ``structural_used.nii`` is the
+        # structural resampled through the rigid DRBUDDI estimates for it
+        # (``Rigidly registering structural image`` in its log, DRBUDDI.cxx).
+        # That rigid has not always been reliable: on a TRXScan fixture with a
+        # known truth it moved a T2w handed over 0.8 deg off the b=0 frame to
+        # 5.3 deg off, the same answer from a coarse and from an exact
+        # pre-alignment. Coregistering from it put the DWI 5.3 deg / 3.8 mm off
+        # in ACPC space; from ``b0_corrected_final`` 0.4 deg / 0.4 mm.
         self._results['b0_ref'] = self.inputs.undistorted_reference
+
+        # ``--force t2w-based-dwiref`` anchors the run to the T2w instead: the
+        # subject's runs are aligned (and registered to the anatomical) through
+        # copies of one T2w, each placed by DRBUDDI, rather than through b=0s
+        # whose contrast and shading differ between sessions. The workflow pairs
+        # it with a structural rigid tolerance of 0, so DRBUDDI always runs its
+        # multistart search for that rigid.
+        self._results['dwiref_anchor'] = select_drbuddi_anchor(
+            self.inputs.undistorted_reference,
+            self.inputs.structural_image if isdefined(self.inputs.structural_image) else None,
+            self.inputs.anchor_from_structural,
+        )
 
         # there may be 2 transforms for the blip down data. If so, compose them
         if isdefined(self.inputs.bdown_to_bup_rigid_trans_h5):
@@ -1161,11 +1229,15 @@ def _count_b0s(bvals):
     return int(np.sum(np.abs(bvals - bvals.min()) < 30))
 
 
-def generate_drbuddi_boilerplate(fieldmap_type, t2w_sdc, with_topup=False, initialized=False):
+def generate_drbuddi_boilerplate(
+    fieldmap_type, t2w_sdc, with_topup=False, initialized=False, t2w_dwiref=False
+):
     """Generate boilerplate that describes how DRBUDDI is being used.
 
     ``initialized`` says DRBUDDI starts from a field-map-derived deformation,
     whose estimation is described by the workflow that precedes this one.
+    ``t2w_dwiref`` says the run is anchored to the T2w as DRBUDDI placed it
+    (``--force t2w-based-dwiref``).
     """
     tortoise = versioned('*TORTOISE*', tortoise_version())
     if with_topup:
@@ -1205,6 +1277,14 @@ def generate_drbuddi_boilerplate(fieldmap_type, t2w_sdc, with_topup=False, initi
 
     if t2w_sdc:
         desc.append('A T2-weighted image was included in the multimodal registration.')
+    if t2w_sdc and t2w_dwiref:
+        desc.append(
+            "DRBUDDI's rigid registration of the T2-weighted image to the *b*=0 image always "
+            'used its multistart search, and the T2-weighted image as placed by that '
+            'registration, rather than the corrected *b*=0 image, determined where this '
+            'series was placed relative to the anatomical reference and to the '
+            "participant's other series."
+        )
     desc.append(
         "Signal intensity was redistributed with TORTOISE's LSR method: each polarity's "
         'volumes were scaled by the ratio of the harmonic mean of the two corrected *b*=0 '
