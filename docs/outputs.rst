@@ -209,11 +209,10 @@ The gradient deviation map holds, as nine volumes in row-major order, the
 3x3 matrix ``L`` such that the gradient actually applied at a voxel is
 ``L @ g`` for the nominal vector ``g``. It changes both direction and
 b-value, and downstream tools that accept a gradient deviation file (for
-example DSI Studio) can use it directly. Its orientation into ``ACPC`` space
-comes from a rigid registration TORTOISE estimates itself, recorded in the
-sidecar as ``GradientDeviationOrientation``, which is close to but not the
-same as the coregistration *QSIPrep* applied to the data. It is not written
-for outputs assembled by ``--distortion-group-merge``. Its in-brain
+example DSI Studio) can use it directly. It is placed and rotated with the
+transforms that resampled the data, so it is in the frame of the rotated
+b-vectors; the sidecar's ``GradientDeviationOrientation`` says so. It is not
+written for outputs assembled by ``--distortion-group-merge``. Its in-brain
 summary is in ``desc-image_qc.tsv`` (:ref:`qc_data`).
 
 .. _denoising_maps:

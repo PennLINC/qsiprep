@@ -1854,20 +1854,54 @@ def test_dwi_finalize_wf_grad_dev_sidecar_records_coefficient_basename_only(tmp_
     assert str(tmp_path) not in meta['GradientCoefficientFile']
 
 
-def test_dwi_finalize_wf_grad_dev_sidecar_records_the_orientation_approximation(tmp_path):
-    """Test that the grad_dev sidecar records the orientation approximation.
+def test_dwi_finalize_wf_grad_dev_sidecar_records_what_orients_it(tmp_path):
+    """Test that the grad_dev sidecar names the transforms that orient the L matrix.
 
-    The L matrix is oriented by a transform TORTOISE re-derives internally,
-    not by the coregistration affine qsiprep resampled the data with. A reader
-    cannot tell that from the file, so the sidecar has to say it.
+    Maps written before the transforms were passed were oriented by a
+    registration TORTOISE estimated itself, so a reader needs the sidecar to
+    tell which kind a file is.
     """
     wf = _finalize_wf_with_gradients(tmp_path)
 
     meta = wf.get_node('ds_grad_dev').inputs.meta_dict
     note = meta['GradientDeviationOrientation']
 
-    assert 'CreateGradientNonlinearityBMatrix' in note
-    assert 'not by the coregistration transform' in note
+    assert 'transforms QSIPrep resampled the data with' in note
+    assert 'ACPC grid' in note
+
+
+def test_grad_dev_is_given_the_chain_of_its_own_resolution(tmp_path):
+    """Test that each grad_dev node gets the transform chain of its own output grid.
+
+    Without the chain the tool registers the two b=0 images itself, which can
+    drift off silently; a cross-wired chain would place the L matrix on the
+    wrong grid.
+    """
+    wf = _finalize_wf_with_gradients(tmp_path, output_spaces=MULTI_ACPC)
+
+    for suffix in ('_res2mm', '_res1p5mm'):
+        trans_wf = wf.get_node(f'dwi_trans_wf{suffix}')
+        edge = wf._graph.get_edge_data(trans_wf, wf.get_node(f'grad_dev{suffix}'))
+        assert edge is not None
+        assert ('outputnode.sdc_warp_transforms', 'transforms') in edge['connect']
+
+
+def test_dwi_trans_wf_exposes_the_corrected_frame_chain(tmp_path):
+    """Test that the resampling workflow exposes its chain without an SDC warp to write.
+
+    grad_dev needs it whenever a gradient file is given, which does not depend
+    on whether a susceptibility displacement derivative is written.
+    """
+    from qsiprep.utils.spaces import parse_output_spaces
+    from qsiprep.workflows.dwi.resampling import init_dwi_trans_wf
+
+    _finalize_cfg(tmp_path)
+    (spec,) = parse_output_spaces(['acpc:res-2mm'])
+    wf = init_dwi_trans_wf(
+        source_file='/data/sub-01_dwi.nii.gz', mem_gb=1, resolution=spec.resolution
+    )
+    edge = wf._graph.get_edge_data(wf.get_node('compose_transforms'), wf.get_node('outputnode'))
+    assert ('sdc_warp_transforms', 'sdc_warp_transforms') in edge['connect']
 
 
 # ---------------------------------------------------------------------------
