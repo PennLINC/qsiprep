@@ -1,17 +1,12 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-MRtrix3 Interfaces
-~~~~~~~~~~~~~~~~~~
-
-
-"""
+"""MRtrix3 Interfaces."""
 
 import os
 
 import nibabel as nb
 import numpy as np
-from nilearn.image import load_img, threshold_img
+from nilearn.image import crop_img, load_img, threshold_img
 from nipype import logging
 from nipype.interfaces.base import (
     BaseInterfaceInputSpec,
@@ -27,15 +22,30 @@ from nipype.interfaces.mrtrix3 import MRConvert
 from nipype.interfaces.mrtrix3.base import MRTrix3Base, MRTrix3BaseInputSpec
 from nipype.utils.filemanip import fname_presuffix, which
 from niworkflows.viz.utils import compose_view, cuts_from_bbox
+from scipy import ndimage
 
+from ..utils.misc import format_dwidenoise2_schedule
 from ..viz.utils import plot_denoise
 from .denoise import (
     SeriesPreprocReport,
     SeriesPreprocReportInputSpec,
     SeriesPreprocReportOutputSpec,
+    _to_magnitude,
 )
 
 LOGGER = logging.getLogger('nipype.interface')
+# dwidenoise2 reads its schedule from this file, which DWIDenoise2 writes in the node directory
+_DWIDENOISE2_SCHEDULE_FILE = 'schedule.txt'
+# The input copy with invalid voxels filled, written uncompressed to save time
+_DWIDENOISE2_FILLED_INPUT = 'dwidenoise2_input_filled.nii'
+# Invalid voxels within this many voxels of valid data are left for dwidenoise2 to exclude
+_DWIDENOISE2_FILL_MARGIN = 8
+# Valid voxels this close to invalid ones keep their input where dwidenoise2 writes NaN
+_DWIDENOISE2_REPAIR_DISTANCE = 2
+# Confounds column counting, per volume, the voxels that kept their input value
+DWIDENOISE2_NONFINITE_COLUMN = 'DWIDenoise2_nonfinite_voxels'
+# Confounds column repeating, in every volume of a series, its noise map's NaN voxel count
+DWIDENOISE2_NOISE_NAN_COLUMN = 'DWIDenoise2_noise_map_nan_voxels'
 RC3_ROOT = which('average_response')  # Only exists in RC3
 if RC3_ROOT is not None:
     # Use the directory containing average_response
@@ -128,6 +138,13 @@ class DWIDenoiseInputSpec(MRTrix3BaseInputSpec, SeriesPreprocReportInputSpec):
         keep_extension=False,
         desc='the output noise map',
     )
+    rank_image = File(
+        argstr='-rank %s',
+        desc=(
+            'the signal rank selected for each voxel. Only the development-branch '
+            'dwidenoise has -rank.'
+        ),
+    )
     out_file = File(
         name_template='%s_denoised.nii.gz',
         name_source=['in_file'],
@@ -143,13 +160,12 @@ class DWIDenoiseInputSpec(MRTrix3BaseInputSpec, SeriesPreprocReportInputSpec):
 
 class DWIDenoiseOutputSpec(SeriesPreprocReportOutputSpec):
     noise_image = File(desc='the output noise map', exists=True)
+    rank_image = File(desc='the signal rank selected for each voxel', exists=True)
     out_file = File(desc='the output denoised DWI image', exists=True)
 
 
 class DWIDenoise(SeriesPreprocReport, MRTrix3Base):
-    """
-    Denoise DWI data and estimate the noise level based on the optimal
-    threshold for PCA.
+    """Denoise DWI data and estimate the noise level based on the optimal threshold for PCA.
 
     DWI data denoising and noise map estimation by exploiting data redundancy
     in the PCA domain using the prior knowledge that the eigenspectrum of
@@ -171,6 +187,12 @@ class DWIDenoise(SeriesPreprocReport, MRTrix3Base):
     input_spec = DWIDenoiseInputSpec
     output_spec = DWIDenoiseOutputSpec
 
+    def _list_outputs(self):
+        outputs = super()._list_outputs()
+        if isdefined(self.inputs.rank_image):
+            outputs['rank_image'] = os.path.abspath(self.inputs.rank_image)
+        return outputs
+
     def _get_plotting_images(self):
         input_dwi = load_img(self.inputs.in_file)
         outputs = self._list_outputs()
@@ -186,9 +208,11 @@ class DWIDenoise2InputSpec(MRTrix3BaseInputSpec, SeriesPreprocReportInputSpec):
     mask = File(exists=True, desc='mask image')
     # The sliding-window kernel and the subsampling factor are properties of the
     # multi-resolution schedule rather than command-line options
-    schedule = traits.Str(
+    schedule = traits.List(
+        traits.Dict,
+        minlen=1,
         argstr='-schedule %s',
-        desc='name of a bundled noise estimation schedule, or a path to a schedule file',
+        desc='rows of a noise estimation schedule, written to schedule.txt at run time',
     )
     datatype = traits.Enum(
         'float32',
@@ -302,6 +326,13 @@ class DWIDenoise2InputSpec(MRTrix3BaseInputSpec, SeriesPreprocReportInputSpec):
         argstr='-rank_output %s',
         desc='estimated output rank after patch aggregation',
     )
+    rank_density = File(
+        argstr='-rankpermm_out %s',
+        desc=(
+            'the signal-rank density (rank per mm of kernel radius) that sized the '
+            'reconstruction kernel; only written with a multi-row schedule'
+        ),
+    )
     variance_removed = File(
         argstr='-variance_removed %s',
         desc='fraction of variance removed by PCA',
@@ -362,6 +393,171 @@ class DWIDenoise2InputSpec(MRTrix3BaseInputSpec, SeriesPreprocReportInputSpec):
     )
 
 
+def check_finite_image(path, label):
+    """Raise if an image holds any NaN or infinite value.
+
+    dwidenoise2 can exit successfully having written whole slices of NaN (seen with
+    ``-demodulate linear``). Later steps turn them into dark or empty voxels, so the damage
+    is only visible downstream; stopping at the denoiser names the cause.
+
+    Parameters
+    ----------
+    path : str
+        Image to check. Complex-valued images are checked in both parts.
+    label : str
+        What the image is, for the error message.
+
+    Raises
+    ------
+    RuntimeError
+        If any voxel is not finite, naming the affected slices (third axis) and the number
+        of affected volumes.
+    """
+    data = np.asanyarray(nb.load(path).dataobj)
+    bad = ~np.isfinite(data)
+    if not bad.any():
+        return
+    where = np.nonzero(bad)
+    slices = np.unique(where[2]).tolist() if data.ndim > 2 else []
+    volumes = np.unique(where[3]).size if data.ndim > 3 else 1
+    raise RuntimeError(
+        f'{label} {path} has {int(bad.sum())} non-finite voxels, in slice(s) {slices} of '
+        f'{volumes} volume(s).'
+    )
+
+
+def count_noise_map_nan(path):
+    """Count the NaN voxels of a dwidenoise2 noise map, and reject any other bad value.
+
+    dwidenoise2 marks each patch whose PCA failed with NaN in its noise map. The native
+    noise map keeps them; :class:`~qsiprep.interfaces.noise_map.ResampleNoiseMaps` fills
+    them from their neighbors before resampling.
+
+    Parameters
+    ----------
+    path : str
+        The noise map.
+
+    Returns
+    -------
+    int
+        The number of NaN voxels.
+
+    Raises
+    ------
+    RuntimeError
+        If the map holds an infinite value or has no finite voxel.
+    """
+    data = np.asanyarray(nb.load(path).dataobj)
+    if np.isinf(data).any() or not np.isfinite(data).any():
+        check_finite_image(path, 'dwidenoise2 noise map')
+    return int(np.isnan(data).sum())
+
+
+def invalid_voxel_mask(data):
+    """Find the voxels dwidenoise2 treats as invalid.
+
+    dwidenoise2 excludes voxels that hold the same value in every volume (such as a
+    background zeroed by masking or defacing) or a non-finite value in any volume, and
+    segfaults during noise level estimation when a large region of them lies far from
+    valid data. Zeros in only some volumes are not excluded.
+
+    Parameters
+    ----------
+    data : :class:`numpy.ndarray`
+        4D image data, real or complex.
+
+    Returns
+    -------
+    :class:`numpy.ndarray`
+        Boolean 3D mask of the invalid voxels.
+    """
+    return ~np.isfinite(data).all(axis=-1) | (data == data[..., :1]).all(axis=-1)
+
+
+def distant_invalid_voxels(invalid, margin=_DWIDENOISE2_FILL_MARGIN):
+    """Select the invalid voxels more than ``margin`` voxels from any valid voxel.
+
+    Only these are filled. dwidenoise2 excludes the invalid voxels near valid data itself,
+    which keeps the fill out of the patches of valid voxels; filling those as well biases
+    the noise estimate low there.
+
+    Parameters
+    ----------
+    invalid : :class:`numpy.ndarray`
+        Boolean 3D mask of the invalid voxels, from :func:`invalid_voxel_mask`.
+    margin : float, optional
+        Distance from valid data, in voxels, within which invalid voxels are not selected.
+
+    Returns
+    -------
+    :class:`numpy.ndarray`
+        Boolean 3D mask of the invalid voxels to fill.
+    """
+    if invalid.all():
+        return invalid.copy()
+    return invalid & (ndimage.distance_transform_edt(invalid) > margin)
+
+
+def voxels_near_invalid(invalid, distance=_DWIDENOISE2_REPAIR_DISTANCE):
+    """Select the valid voxels within ``distance`` voxels of an invalid voxel.
+
+    Where dwidenoise2 writes a non-finite value into one of these, the input value is kept.
+
+    Parameters
+    ----------
+    invalid : :class:`numpy.ndarray`
+        Boolean 3D mask of the invalid voxels, from :func:`invalid_voxel_mask`.
+    distance : float, optional
+        Distance from the invalid voxels, in voxels.
+
+    Returns
+    -------
+    :class:`numpy.ndarray`
+        Boolean 3D mask of the selected valid voxels.
+    """
+    if not invalid.any() or invalid.all():
+        return np.zeros_like(invalid)
+    return ~invalid & (ndimage.distance_transform_edt(~invalid) <= distance)
+
+
+def fill_invalid_voxels(data, mask, seed=0):
+    """Give invalid voxels small positive values that dwidenoise2 accepts.
+
+    Each value is 0.5-1.5 thousandths of the 99th percentile of the valid data's
+    magnitude, so the filled voxels stay far below any tissue signal; complex data get a
+    random phase as well. The random generator is seeded, so a rerun fills identically.
+
+    Parameters
+    ----------
+    data : :class:`numpy.ndarray`
+        4D image data, real or complex.
+    mask : :class:`numpy.ndarray`
+        Boolean 3D mask of the voxels to fill, from :func:`distant_invalid_voxels`.
+    seed : int, optional
+        Seed of the random generator.
+
+    Returns
+    -------
+    :class:`numpy.ndarray`
+        A float (or complex) copy of ``data`` with the masked voxels filled.
+    """
+    dtype = np.complex64 if np.iscomplexobj(data) else np.float32
+    filled = data.astype(dtype, copy=True)
+    valid = np.abs(data[~mask])
+    valid = valid[np.isfinite(valid)]
+    scale = 1e-3 * float(np.percentile(valid, 99)) if valid.size else 1.0
+    if not scale > 0:
+        scale = 1.0
+    rng = np.random.default_rng(seed)
+    shape = (int(mask.sum()), data.shape[-1])
+    values = scale * (0.5 + rng.random(shape))
+    if np.iscomplexobj(data):
+        values = values * np.exp(2j * np.pi * rng.random(shape))
+    filled[mask] = values.astype(dtype)
+    return filled
+
+
 class DWIDenoise2OutputSpec(SeriesPreprocReportOutputSpec):
     noise_image = File(desc='the output noise map', exists=True)
     out_file = File(desc='the output denoised DWI image', exists=True)
@@ -371,6 +567,7 @@ class DWIDenoise2OutputSpec(SeriesPreprocReportOutputSpec):
     rank_pcanonzero = File(exists=True, desc='non-zero PCA rank before denoising')
     rank_input = File(exists=True, desc='estimated input rank per denoising patch')
     rank_output = File(exists=True, desc='estimated output rank after patch aggregation')
+    rank_density = File(exists=True, desc='signal rank per mm of kernel radius')
     variance_removed = File(exists=True, desc='fraction of variance removed by PCA')
     eigenspectra = File(exists=True, desc='matrix of eigenvalue spectra across patches')
     residual_statistics = traits.Tuple(
@@ -384,9 +581,7 @@ class DWIDenoise2OutputSpec(SeriesPreprocReportOutputSpec):
 
 
 class DWIDenoise2(SeriesPreprocReport, MRTrix3Base):
-    """
-    Denoise DWI data and estimate the noise level based on the optimal
-    threshold for PCA.
+    """Denoise DWI data and estimate the noise level based on the optimal threshold for PCA.
 
     DWI data denoising and noise map estimation by exploiting data redundancy
     in the PCA domain using the prior knowledge that the eigenspectrum of
@@ -413,7 +608,115 @@ class DWIDenoise2(SeriesPreprocReport, MRTrix3Base):
             # -fslgrad takes both files, so format them here rather than passing a tuple
             # to a File trait, which nipype would try to shell-quote as a single value.
             return spec.argstr % (value, self.inputs.bval_file)
+        if name == 'schedule':
+            # The command runs in the node directory, where _run_interface writes the rows
+            return spec.argstr % _DWIDENOISE2_SCHEDULE_FILE
+        if name == 'in_file' and getattr(self, '_filled_input', None):
+            # dwidenoise2 reads the copy with its invalid voxels filled (see _run_interface)
+            return spec.argstr % self._filled_input
         return super()._format_arg(name, spec, value)
+
+    def _run_interface(self, runtime):
+        if isdefined(self.inputs.schedule):
+            with open(os.path.join(runtime.cwd, _DWIDENOISE2_SCHEDULE_FILE), 'w') as fobj:
+                fobj.write(format_dwidenoise2_schedule(self.inputs.schedule))
+
+        # dwidenoise2 segfaults on a large region of invalid voxels far from valid data, so
+        # it gets a copy in which those hold small values
+        self._filled_input = None
+        self._extra_confounds = {}
+        in_img = nb.load(self.inputs.in_file)
+        invalid = invalid_voxel_mask(np.asanyarray(in_img.dataobj))
+        to_fill = distant_invalid_voxels(invalid)
+        if to_fill.any():
+            LOGGER.warning(
+                '%s has %d voxels that are constant across volumes or not finite; the %d more '
+                'than %d voxels from valid data are filled with small values for dwidenoise2.',
+                self.inputs.in_file,
+                int(invalid.sum()),
+                int(to_fill.sum()),
+                _DWIDENOISE2_FILL_MARGIN,
+            )
+            filled = fill_invalid_voxels(np.asanyarray(in_img.dataobj), to_fill)
+            self._filled_input = os.path.join(runtime.cwd, _DWIDENOISE2_FILLED_INPUT)
+            # The input header may be integer or scaled, which would round the fill to zero
+            header = in_img.header.copy()
+            header.set_data_dtype(filled.dtype)
+            header.set_slope_inter(1, 0)
+            nb.Nifti1Image(filled, in_img.affine, header).to_filename(self._filled_input)
+            del filled
+        try:
+            runtime = super()._run_interface(runtime)
+        finally:
+            if self._filled_input and os.path.exists(self._filled_input):
+                os.remove(self._filled_input)
+        # nipype only checks the exit status after the report hook has run, and a crashed
+        # dwidenoise2 leaves no output for the report, so the missing-file error would hide
+        # the real failure. Check it here instead.
+        returncode = getattr(runtime, 'returncode', 0)
+        if returncode:
+            stderr = [line for line in (getattr(runtime, 'stderr', '') or '').splitlines() if line]
+            raise RuntimeError(
+                f'dwidenoise2 exited with code {returncode}.\n' + '\n'.join(stderr[-5:])
+            )
+        outputs = self._list_outputs()
+        if not os.path.exists(outputs['out_file']):
+            raise RuntimeError(f'dwidenoise2 exited without writing {outputs["out_file"]}.')
+        n_volumes = in_img.shape[3] if len(in_img.shape) > 3 else 1
+        repaired = np.zeros(n_volumes, dtype=int)
+        if invalid.any():
+            out_img = nb.load(outputs['out_file'])
+            out_data = np.asanyarray(out_img.dataobj).copy()
+            # dwidenoise2 can write NaN into valid voxels at the edge of the excluded region;
+            # those keep their input value
+            repair = ~np.isfinite(out_data) & voxels_near_invalid(invalid)[..., None]
+            if repair.any():
+                LOGGER.warning(
+                    'dwidenoise2 wrote non-finite values into %d voxels of %s next to the '
+                    'voxels it excluded; they keep their input values.',
+                    int(repair.any(axis=-1).sum()),
+                    self.inputs.in_file,
+                )
+                out_data[repair] = np.asanyarray(in_img.dataobj)[repair]
+                repaired = repair.reshape(-1, n_volumes).sum(axis=0)
+            # Excluded voxels are zero, as dwidenoise2 writes them, and so are filled ones
+            out_data[invalid] = 0
+            nb.Nifti1Image(out_data, out_img.affine, out_img.header).to_filename(
+                outputs['out_file']
+            )
+            del out_data
+        noise_nan = 0
+        if isdefined(outputs.get('noise_image')) and os.path.exists(outputs['noise_image']):
+            noise_nan = count_noise_map_nan(outputs['noise_image'])
+            if noise_nan:
+                LOGGER.warning(
+                    'dwidenoise2 marked %d voxels of the noise map for %s with NaN, where the '
+                    'PCA of a patch failed.',
+                    noise_nan,
+                    self.inputs.in_file,
+                )
+        self._extra_confounds = {
+            DWIDENOISE2_NONFINITE_COLUMN: repaired.tolist(),
+            DWIDENOISE2_NOISE_NAN_COLUMN: [noise_nan] * n_volumes,
+        }
+        # Any other non-finite value is a failure of dwidenoise2, not of the fill
+        check_finite_image(outputs['out_file'], 'dwidenoise2 output')
+        if isdefined(self.inputs.rank_density):
+            # dwidenoise2 exits successfully without the map when its schedule has one row
+            if not os.path.exists(outputs['rank_density']):
+                raise RuntimeError(
+                    f'dwidenoise2 wrote no rank density map ({outputs["rank_density"]}); it '
+                    'writes one only with a multi-row schedule.'
+                )
+            check_finite_image(outputs['rank_density'], 'dwidenoise2 rank density map')
+        return runtime
+
+    def _list_outputs(self):
+        outputs = super()._list_outputs()
+        for name in ('rank_output', 'rank_density'):
+            if isdefined(getattr(self.inputs, name)):
+                outputs[name] = os.path.abspath(getattr(self.inputs, name))
+        return outputs
 
     def _get_plotting_images(self):
         input_dwi = load_img(self.inputs.in_file)
@@ -444,9 +747,16 @@ class DWIBiasCorrectInputSpec(MRTrix3BaseInputSpec, SeriesPreprocReportInputSpec
         position=-1,
         desc='the output bias corrected DWI image',
     )
-    ants_b = traits.Str(default_value='[150,3]', argstr='-ants.b %s', usedefault=True)
-    ants_c = traits.Str(default_value='[200x200,1e-6]', argstr='-ants.c %s', usedefault=True)
-    ants_s = traits.Str(default_value='4', argstr='-ants.s %s')
+    # _format_arg builds the flag: 3.0.x spells it -ants.b, the dev branch -ants_b.
+    ants_b = traits.Str(default_value='[150,3]', argstr='%s', usedefault=True)
+    ants_c = traits.Str(default_value='[200x200,1e-6]', argstr='%s', usedefault=True)
+    ants_s = traits.Str(default_value='4', argstr='%s')
+    mrtrix_version = traits.Enum(
+        'stable',
+        'dev',
+        usedefault=True,
+        desc='which MRtrix3 installation this node will run against',
+    )
     out_report = File('n4_report.svg', usedefault=True, desc='filename for the visual report')
     bzero_max = traits.Int(
         argstr='-config BZeroThreshold %d',
@@ -460,12 +770,13 @@ class DWIBiasCorrectOutputSpec(SeriesPreprocReportOutputSpec):
 
 
 class DWIBiasCorrect(SeriesPreprocReport, MRTrix3Base):
-    """
-    Perform B1 field inhomogeneity correction for a DWI volume series.
+    """Perform B1 field inhomogeneity correction for a DWI volume series.
+
     For more information, see
     <https://mrtrix.readthedocs.io/en/latest/reference/scripts/dwibiascorrect.html>
-    Example
-    -------
+
+    Examples
+    --------
     >>> import nipype.interfaces.mrtrix3 as mrt
     >>> bias_correct = mrt.DWIBiasCorrect()
     >>> bias_correct.inputs.in_file = 'dwi.mif'
@@ -478,6 +789,13 @@ class DWIBiasCorrect(SeriesPreprocReport, MRTrix3Base):
     _cmd = 'dwibiascorrect'
     input_spec = DWIBiasCorrectInputSpec
     output_spec = DWIBiasCorrectOutputSpec
+    _report_labels = ('Uncorrected', 'Bias corrected')
+
+    def _format_arg(self, name, spec, value):
+        if name in ('ants_b', 'ants_c', 'ants_s'):
+            separator = '_' if self.inputs.mrtrix_version == 'dev' else '.'
+            return f'-ants{separator}{name[-1]} {value}'
+        return super()._format_arg(name, spec, value)
 
     def _get_plotting_images(self):
         input_dwi = load_img(self.inputs.in_file)
@@ -518,6 +836,17 @@ class MRDeGibbsInputSpec(MRTrix3BaseInputSpec, SeriesPreprocReportInputSpec):
     maxw = traits.Int(
         default=3, argstr='-maxW %d', desc='right border of window used for TV computation'
     )
+    dimensionality = traits.Enum(
+        2,
+        3,
+        argstr='-dimensionality %d',
+        desc=(
+            'dimensionality of the operation: 2 for the slice-wise method of Kellner et al., '
+            '3 for the volume-wise extension of Bautista et al. Left unset, mrdegibbs '
+            'defaults to 2. Requires --mrtrix-version dev; the released mrdegibbs does '
+            'not accept this option.'
+        ),
+    )
 
 
 class MRDeGibbsOutputSpec(SeriesPreprocReportOutputSpec):
@@ -542,6 +871,10 @@ class MRDeGibbs(SeriesPreprocReport, MRTrix3Base):
 
         input_dwi, denoised_nii, _ = self._get_plotting_images()
 
+        # mrdegibbs passes complex data through; the report always shows magnitude.
+        input_dwi = _to_magnitude(input_dwi)
+        denoised_nii = _to_magnitude(denoised_nii)
+
         # find an image to use as the background
         image_data = input_dwi.get_fdata()
         image_intensities = np.array([img.mean() for img in image_data.T])
@@ -562,7 +895,10 @@ class MRDeGibbs(SeriesPreprocReport, MRTrix3Base):
             contour_nii = load_img(self.inputs.mask)
         else:
             mask_nii = threshold_img(denoised_lowb_nii, 50)
-        cuts = cuts_from_bbox(contour_nii or mask_nii, cuts=self._n_cuts)
+
+        ref_nii = contour_nii or mask_nii
+        cuts = cuts_from_bbox(ref_nii, cuts=self._n_cuts)
+        _, crop_offset = crop_img(ref_nii, return_offset=True)
 
         diff_lowb_nii = nb.Nifti1Image(
             orig_lowb_nii.get_fdata() - denoised_lowb_nii.get_fdata(),
@@ -581,6 +917,7 @@ class MRDeGibbs(SeriesPreprocReport, MRTrix3Base):
                 'moving-image',
                 estimate_brightness=True,
                 cuts=cuts,
+                crop_offset=crop_offset,
                 label='De-Gibbs',
                 lowb_contour=None,
                 highb_contour=None,
@@ -592,6 +929,7 @@ class MRDeGibbs(SeriesPreprocReport, MRTrix3Base):
                 'fixed-image',
                 estimate_brightness=True,
                 cuts=cuts,
+                crop_offset=crop_offset,
                 label='Estimated Ringing',
                 lowb_contour=None,
                 highb_contour=None,

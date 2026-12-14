@@ -1,25 +1,17 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-Interfaces to generate reportlets
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+"""Interfaces to generate reportlets."""
 
-
-"""
-
+import html
 import os
 import os.path as op
 import re
 import time
 from collections import defaultdict
 
-import matplotlib as mpl
-import matplotlib.pyplot as plt
 import nibabel as nb
 import numpy as np
 import pandas as pd
-import seaborn as sns
-from matplotlib import animation
 from nilearn.maskers import NiftiLabelsMasker
 from nipype.interfaces.base import (
     BaseInterfaceInputSpec,
@@ -34,22 +26,27 @@ from nipype.interfaces.base import (
     traits,
 )
 
+from ..utils.jacobian import volume_mean
+from ..viz.utils import plot_sdc_warp
 from .bids import get_bids_params
+from .dsi_studio import QC_WARNINGS_COLUMN
 from .gradients import concatenate_bvals, concatenate_bvecs
+from .gradunwarp import _mask_on_grid, gradient_nonlinearity_qc
 
-SUBJECT_TEMPLATE = """\t<ul class="elem-desc">
+SUBJECT_TEMPLATE = """{mrtrix_warning}\t<ul class="elem-desc">
 \t\t<li>Subject ID: {subject_id}</li>
 \t\t<li>Structural images: {n_t1s:d} T1-weighted {t2w}</li>
 \t\t<li>Diffusion-weighted series: inputs {n_dwis:d}, outputs {n_outputs:d}</li>
 {groupings}
 \t\t<li>Resampling targets: ACPC</li>
 \t\t<li>Transform targets: {output_spaces}</li>
+\t\t<li>{acpc_anchor}</li>
 \t</ul>
 """
 
 SUBJECT_SESSION_ANAT_TEMPLATE = """\t<ul class="elem-desc">
 \t\t<li>Subject ID: {subject_id}</li>
-\t\t<li>Session ID: {session_id}</li>
+\t\t<li>Session ID: {session_label}</li>
 \t\t<li>Structural images: {n_t1s:d} T1-weighted {t2w}</li>
 \t\t<li>Diffusion-weighted series: inputs {n_dwis:d}, outputs {n_outputs:d}</li>
 {groupings}
@@ -57,15 +54,16 @@ SUBJECT_SESSION_ANAT_TEMPLATE = """\t<ul class="elem-desc">
 \t</ul>
 """
 
-DIFFUSION_TEMPLATE = """\t\t<h3 class="elem-title">Summary</h3>
+DIFFUSION_TEMPLATE = """{dwi_biascorrect_warning}\t\t<h3 class="elem-title">Summary</h3>
 \t\t<ul class="elem-desc">
 \t\t\t<li>Phase-encoding (PE) direction: {pedir}</li>
 \t\t\t<li>Susceptibility distortion correction: {sdc}</li>
-\t\t\t<li>Coregistration Transform: {coregistration}</li>
+\t\t\t<li>Coregistration DOF: {coregistration}</li>
+\t\t\t<li>DWI bias correction: {dwi_biascorrect}</li>
 \t\t\t<li>Denoising Method: {denoise_method}</li>
 \t\t\t<li>Denoising Window: {denoise_window}</li>
-\t\t\t<li>HMC Transform: {hmc_transform}</li>
-\t\t\t<li>HMC Model: {hmc_model}</li>
+{hmc_transform_line}\t\t\t<li>HMC Model: {hmc_model}</li>
+\t\t\t<li>Gradient correction: {gradient_correction}</li>
 \t\t\t<li>DWI series resampled to spaces: ACPC</li>
 \t\t\t<li>Confounds collected: {confounds}</li>
 \t\t\t<li>Impute slice threshold: {impute_slice_threshold}</li>
@@ -76,6 +74,7 @@ DIFFUSION_TEMPLATE = """\t\t<h3 class="elem-title">Summary</h3>
 ABOUT_TEMPLATE = """\t<ul>
 \t\t<li>qsiprep version: {version}</li>
 \t\t<li>qsiprep command: <code>{command}</code></li>
+\t\t<li>MRtrix3: {mrtrix3}</li>
 \t\t<li>Date preprocessed: {date}</li>
 \t</ul>
 </div>
@@ -90,6 +89,35 @@ GROUPING_TEMPLATE = """\t<ul>
 \t\t<li>Output Name: {output_name}</li>
 {input_files}
 </ul>
+"""
+
+DWI_BIASCORRECT_AUTO_WARNING = """\t\t<div class="alert alert-warning" role="alert">
+\t\t\t<strong>Automatic bias-correction decision.</strong>
+\t\t\tThis run used <code>--dwi-biascorrect auto</code>, which decides whether to run
+\t\t\tN4 from the BIDS <code>ImageType</code> metadata. How well that check generalizes
+\t\t\tacross vendors and sequences is not established. Confirm the decision below
+\t\t\tmatches your expectation for this data.
+\t\t</div>
+"""
+
+MRTRIX_DEV_WARNING = """\t<div class="alert alert-warning" role="alert">
+\t\t<strong>Development-branch MRtrix3.</strong>
+\t\tThis run used the MRtrix3 development branch rather than a released version, at
+\t\tyour request via <code>--mrtrix-version dev</code>. Development-branch code has not
+\t\tbeen through a release cycle and may contain bugs. Inspect these outputs before
+\t\trelying on them.
+\t</div>
+"""
+
+QC_WARNINGS_TEMPLATE = """\t<div class="alert alert-warning" role="alert">
+\t\t<strong>Some QC measures could not be computed.</strong>
+\t\tThose values are <code>n/a</code> in this series' <code>desc-image_qc.tsv</code>.
+\t\tPreprocessing continued, but this failure can point to a problem in the data it
+\t\twas run on, such as extreme intensity values, so inspect the outputs.
+\t\t<ul>
+{items}
+\t\t</ul>
+\t</div>
 """
 
 INTERACTIVE_TEMPLATE = """
@@ -142,11 +170,15 @@ class SubjectSummaryInputSpec(BaseInterfaceInputSpec):
     t2w = InputMultiPath(File(exists=True), desc='T2w structural images')
     subjects_dir = Directory(desc='FreeSurfer subjects directory')
     subject_id = Str(desc='Subject ID')
-    session_id = Str(desc='Session ID')
+    session_label = Str(desc='Session ID')
     dwi_groupings = traits.Dict(desc='groupings of DWI files and their output names')
     output_spaces = traits.List(desc='Target spaces')
-    template = Str(desc='Template space')
+    templates = InputMultiObject(traits.Str, desc='Requested standard output spaces')
+    acpc_anchor = Str(desc='Which template anchors AC-PC alignment, and why')
     freesurfer_status = traits.Enum('Not run', 'Partial', 'Full', desc='FreeSurfer status')
+    mrtrix_version = traits.Enum(
+        'stable', 'dev', usedefault=True, desc='which MRtrix3 installation was used'
+    )
 
 
 class SubjectSummaryOutputSpec(SummaryOutputSpec):
@@ -169,42 +201,50 @@ class SubjectSummary(SummaryInterface):
         if self.inputs.t2w:
             t2w_seg = f'(+ {len(self.inputs.t2w):d} T2-weighted)'
 
-        # Add text for how the dwis are grouped
-        n_dwis = 0
+        # Add text for how the dwis are grouped. A file may be a member of
+        # several outputs (virtual acquisition mode), so inputs are counted
+        # uniquely.
+        input_files = set()
         n_outputs = 0
         groupings = ''
         if isdefined(self.inputs.dwi_groupings):
             for output_fname, group_info in self.inputs.dwi_groupings.items():
                 n_outputs += 1
-                files_desc = []
-                files_desc.append(
+                files_desc = [
                     f'\t\t\t<li>Scan group: {output_fname} '
-                    f'(PE Dir {group_info["dwi_series_pedir"]})</li><ul>'
-                )
-                files_desc.append('\t\t\t\t<li>DWI Files: </li>')
-                for dwi_file in group_info['dwi_series']:
+                    f'(PE Dir {group_info["pe_dir"]})</li><ul>',
+                    '\t\t\t\t<li>DWI Files: </li>',
+                ]
+                for dwi_file in group_info['dwi_files']:
                     files_desc.append(f'\t\t\t\t\t<li> {dwi_file} </li>')
-                    n_dwis += 1
-                fieldmap_type = group_info['fieldmap_info']['suffix']
-                if fieldmap_type is not None:
-                    files_desc.append(f'\t\t\t\t<li>Fieldmap type: {fieldmap_type} </li>')
-
-                    for key, value in group_info['fieldmap_info'].items():
-                        files_desc.append(f'\t\t\t\t\t<li> {key}: {str(value)} </li>')
-                        n_dwis += 1
+                    input_files.add(dwi_file)
+                if group_info['fieldmap'] is not None:
+                    files_desc.append(f'\t\t\t\t<li>Fieldmap type: {group_info["fieldmap"]} </li>')
                 files_desc.append('</ul>')
                 groupings += GROUPING_TEMPLATE.format(
                     output_name=output_fname, input_files='\n'.join(files_desc)
                 )
 
+        templates = self.inputs.templates if isdefined(self.inputs.templates) else []
+        if templates:
+            templates_desc = ', '.join(templates)
+        else:
+            templates_desc = 'none (no standard space requested)'
+
         return SUBJECT_TEMPLATE.format(
             subject_id=self.inputs.subject_id,
             n_t1s=len(self.inputs.t1w),
             t2w=t2w_seg,
-            n_dwis=n_dwis,
+            n_dwis=len(input_files),
             n_outputs=n_outputs,
             groupings=groupings,
-            output_spaces=['ACPC', self.inputs.template],
+            output_spaces=f'ACPC, {templates_desc}',
+            acpc_anchor=(
+                self.inputs.acpc_anchor
+                if isdefined(self.inputs.acpc_anchor)
+                else 'AC-PC alignment is anchored to MNI152NLin2009cAsym.'
+            ),
+            mrtrix_warning=(MRTRIX_DEV_WARNING if self.inputs.mrtrix_version == 'dev' else ''),
         )
 
 
@@ -217,12 +257,17 @@ class DiffusionSummaryInputSpec(BaseInterfaceInputSpec):
     )
     distortion_correction = traits.Str(mandatory=True, desc='Method used for SDC')
     impute_slice_threshold = traits.CFloat(desc='threshold for imputing a slice')
-    hmc_transform = traits.Str(mandatory=True, desc='transform used during HMC')
+    hmc_transform = traits.Str(desc='transform optimized during HMC (SHORELine runs only)')
     hmc_model = traits.Str(desc='model used for hmc')
-    b0_to_anat_transform = traits.Enum('Rigid', 'Affine', desc='Transform type for coregistration')
+    dwi2anat_dof = traits.Enum(6, 12, desc='Degrees of freedom for coregistration')
+    dwi_biascorrect = traits.Enum('n4', 'auto', 'none', desc='--dwi-biascorrect mode requested')
+    dwi_biascorrect_applied = traits.Bool(desc='whether N4 actually ran for this output')
     denoise_method = traits.Str(desc='method used for image denoising')
-    dwi_denoise_window = traits.Either(
+    dwidenoise_window = traits.Either(
         traits.Int(), traits.Str(), desc='window size for dwidenoise'
+    )
+    gradient_correction = traits.Str(
+        'none', usedefault=True, desc='Gradient nonlinearity correction applied'
     )
     output_spaces = traits.List(desc='Target spaces')
     confounds_file = File(exists=True, desc='Confounds file')
@@ -245,19 +290,38 @@ class DiffusionSummary(SummaryInterface):
             conflist = ''
 
         validation_summaries = []
-        for summary in self.inputs.validation_reports:
-            with open(summary) as summary_f:
-                validation_summaries.extend(summary_f.readlines())
+        if isdefined(self.inputs.validation_reports):
+            for summary in self.inputs.validation_reports:
+                with open(summary) as summary_f:
+                    validation_summaries.extend(summary_f.readlines())
         validation_summary = '\n'.join(validation_summaries)
 
+        hmc_transform_line = ''
+        if isdefined(self.inputs.hmc_transform):
+            hmc_transform_line = f'\t\t\t<li>HMC Transform: {self.inputs.hmc_transform}</li>\n'
+
+        biascorrect = ''
+        biascorrect_warning = ''
+        if isdefined(self.inputs.dwi_biascorrect):
+            biascorrect = self.inputs.dwi_biascorrect
+            if biascorrect == 'auto':
+                biascorrect_warning = DWI_BIASCORRECT_AUTO_WARNING
+            if isdefined(self.inputs.dwi_biascorrect_applied):
+                # Under `auto` the mode alone does not say whether N4 ran.
+                outcome = 'applied' if self.inputs.dwi_biascorrect_applied else 'skipped'
+                biascorrect = f'{biascorrect} ({outcome})'
+
         return DIFFUSION_TEMPLATE.format(
+            dwi_biascorrect=biascorrect,
+            dwi_biascorrect_warning=biascorrect_warning,
             pedir=pedir,
             sdc=self.inputs.distortion_correction,
-            coregistration=self.inputs.b0_to_anat_transform,
-            hmc_transform=self.inputs.hmc_transform,
+            coregistration=self.inputs.dwi2anat_dof,
+            hmc_transform_line=hmc_transform_line,
             hmc_model=self.inputs.hmc_model,
             denoise_method=self.inputs.denoise_method,
-            denoise_window=self.inputs.dwi_denoise_window,
+            denoise_window=self.inputs.dwidenoise_window,
+            gradient_correction=self.inputs.gradient_correction,
             output_spaces='ACPC',
             confounds=re.sub(r'[\t ]+', ', ', conflist),
             impute_slice_threshold=self.inputs.impute_slice_threshold,
@@ -269,15 +333,29 @@ class AboutSummaryInputSpec(BaseInterfaceInputSpec):
     version = Str(desc='qsiprep version')
     command = Str(desc='qsiprep command')
     # Date not included - update timestamp only if version or command changes
+    mrtrix_version = traits.Enum(
+        'stable', 'dev', usedefault=True, desc='which MRtrix3 installation was used'
+    )
+    mrtrix3_home = Str(desc='path of the MRtrix3 installation that was used')
+    mrtrix3_version = Str(desc='version of the MRtrix3 installation that was used')
 
 
 class AboutSummary(SummaryInterface):
     input_spec = AboutSummaryInputSpec
 
     def _generate_segment(self):
+        mrtrix3 = self.inputs.mrtrix_version
+        if isdefined(self.inputs.mrtrix3_version) and self.inputs.mrtrix3_version:
+            mrtrix3 = f'{mrtrix3} {self.inputs.mrtrix3_version}'
+        if isdefined(self.inputs.mrtrix3_home) and self.inputs.mrtrix3_home:
+            mrtrix3 = f'{mrtrix3} ({self.inputs.mrtrix3_home})'
+        else:
+            mrtrix3 = f'{mrtrix3} (requested; no declared installation, resolved from PATH)'
+
         return ABOUT_TEMPLATE.format(
             version=self.inputs.version,
             command=self.inputs.command,
+            mrtrix3=mrtrix3,
             date=time.strftime('%Y-%m-%d %H:%M:%S %z'),
         )
 
@@ -293,6 +371,27 @@ class TopupSummary(SummaryInterface):
         return TOPUP_TEMPLATE.format(summary=self.inputs.summary)
 
 
+class InteractiveReportInputSpec(BaseInterfaceInputSpec):
+    segment = Str(mandatory=True, desc='pre-rendered HTML segment to write as a reportlet')
+
+
+class InteractiveReport(SummaryInterface):
+    """Write a pre-rendered, self-contained HTML segment as a reportlet.
+
+    The segment is a scoped fragment (its own inline ``<style>``/``<script>``,
+    e.g. the DWI grouping widget) that nireports inlines directly into the
+    report. Unlike the other summaries, the HTML is assembled by the caller (the
+    grouping page is built from a rich Python object at workflow-construction
+    time) and passed straight through, so it can be sunk with the standard
+    :class:`~qsiprep.interfaces.bids.DerivativesDataSink` provenance.
+    """
+
+    input_spec = InteractiveReportInputSpec
+
+    def _generate_segment(self):
+        return self.inputs.segment
+
+
 class GradientPlotInputSpec(BaseInterfaceInputSpec):
     orig_bvec_files = InputMultiObject(
         File(exists=True), mandatory=True, desc='bvecs from DWISplit'
@@ -301,6 +400,10 @@ class GradientPlotInputSpec(BaseInterfaceInputSpec):
         File(exists=True), mandatory=True, desc='bvals from DWISplit'
     )
     source_files = traits.List(desc='source file for each gradient')
+    source_pe_dirs = traits.Dict(
+        desc='map from source file path to PhaseEncodingDirection, so the viewer '
+        'can color by phase encoding as well as by source file'
+    )
     final_bvec_file = File(exists=True, desc='bval file')
 
 
@@ -313,103 +416,58 @@ class GradientPlot(SummaryInterface):
     output_spec = GradientPlotOutputSpec
 
     def _run_interface(self, runtime):
-        outfile = os.path.join(runtime.cwd, 'bvec_plot.gif')
-        sns.set_style('whitegrid')
-        sns.set_context('paper', font_scale=0.8)
+        from qsiplan.metadata import B0_THRESHOLD
+        from qsiplan.viz.qspace import q_points, scheme_fragment, scheme_payload
 
+        from .. import config
+
+        outfile = os.path.join(runtime.cwd, 'sampling_scheme.html')
         orig_bvecs = concatenate_bvecs(self.inputs.orig_bvec_files)
         bvals = concatenate_bvals(self.inputs.orig_bval_files, None)
-        if isdefined(self.inputs.source_files):
-            file_array = np.array(self.inputs.source_files)
-            _, filenums = np.unique(file_array, return_inverse=True)
-        else:
-            filenums = np.ones_like(bvals)
 
-        # Account for the possibility that this is a PE Pair average
+        # One color category per source file, plus each file's phase-encoding
+        # direction, so the viewer can color by either.
+        if isdefined(self.inputs.source_files):
+            labels, filenums = np.unique(np.array(self.inputs.source_files), return_inverse=True)
+            files = [op.basename(label) for label in labels]
+        else:
+            labels = np.array(['dwi'])
+            filenums = np.zeros(len(bvals), dtype=int)
+            files = ['dwi']
+        # A PE-pair average carries two source files per volume; keep the first.
         if len(filenums) == len(bvals) * 2:
             filenums = filenums[: len(bvals)]
 
-        # Plot the final bvecs if provided
-        final_bvecs = None
-        if isdefined(self.inputs.final_bvec_file):
-            final_bvecs = np.loadtxt(self.inputs.final_bvec_file).T
+        pe_map = self.inputs.source_pe_dirs if isdefined(self.inputs.source_pe_dirs) else {}
+        file_pes = [pe_map.get(str(label)) or 'unknown' for label in labels]
+        pes = list(dict.fromkeys(file_pes))
 
-        plot_gradients(bvals, orig_bvecs, filenums, outfile, final_bvecs)
+        panels = [
+            {'title': 'Acquired (original b-vectors)', 'coords': q_points(bvals, orig_bvecs)}
+        ]
+        if isdefined(self.inputs.final_bvec_file):
+            final_bvecs = concatenate_bvecs([self.inputs.final_bvec_file])
+            panels.append(
+                {
+                    'title': 'After preprocessing (rotated b-vectors)',
+                    'coords': q_points(bvals, final_bvecs),
+                }
+            )
+
+        meta = [
+            {'b': int(round(float(bval))), 'file': int(filenum), 'pe': file_pes[filenum]}
+            for bval, filenum in zip(bvals, filenums, strict=True)
+        ]
+        b0_threshold = (
+            B0_THRESHOLD
+            if config.workflow.b0_threshold is None
+            else float(config.workflow.b0_threshold)
+        )
+        data = scheme_payload(panels, meta, list(files), pes=pes, b0_threshold=b0_threshold)
+        with open(outfile, 'w') as fobj:
+            fobj.write(scheme_fragment(data))
         self._results['plot_file'] = outfile
         return runtime
-
-
-def plot_gradients(bvals, orig_bvecs, source_filenums, output_fname, final_bvecs=None, frames=60):
-    qrads = np.sqrt(bvals)
-    qvecs = qrads[:, np.newaxis] * orig_bvecs
-    qx, qy, qz = qvecs.T
-    maxvals = qvecs.max(0)
-    minvals = qvecs.min(0)
-    total_max = max(np.abs(maxvals).max(), np.abs(minvals).max())
-
-    def force_scaling(ax):
-        # trick to force equal aspect on all 3 axes
-        for direction in (-1, 1):
-            for point in np.diag(direction * total_max * np.array([1, 1, 1])):
-                ax.plot([point[0]], [point[1]], [point[2]], 'w')
-
-    def add_lines(ax):
-        labels = ['L', 'P', 'S']
-        for axnum in range(3):
-            minvec = np.zeros(3)
-            maxvec = np.zeros(3)
-            minvec[axnum] = minvals[axnum]
-            maxvec[axnum] = maxvals[axnum]
-            x, y, z = np.column_stack([minvec, maxvec])
-            ax.plot(x, y, z, color='k')
-            txt_pos = maxvec + 5
-            ax.text(txt_pos[0], txt_pos[1], txt_pos[2], labels[axnum], size=8, zorder=1, color='k')
-
-    if final_bvecs is not None:
-        if final_bvecs.shape[0] == 3:
-            final_bvecs = final_bvecs.T
-        fqx, fqy, fqz = (qrads[:, np.newaxis] * final_bvecs).T
-        fig, axes = plt.subplots(
-            nrows=1, ncols=2, figsize=(10, 5), subplot_kw={'projection': '3d'}
-        )
-        orig_ax = axes[0]
-        final_ax = axes[1]
-        axes_list = [orig_ax, final_ax]
-        final_ax.scatter(fqx, fqy, fqz, c=source_filenums, marker='+')
-        orig_ax.scatter(qx, qy, qz, c=source_filenums, marker='+')
-        final_ax.axis('off')
-        add_lines(final_ax)
-        final_ax.set_title('After Preprocessing')
-    else:
-        fig, orig_ax = plt.subplots(
-            nrows=1, ncols=1, figsize=(10, 5), subplot_kw={'aspect': 'equal', 'projection': '3d'}
-        )
-        axes_list = [orig_ax]
-        orig_ax.scatter(qx, qy, qz, c=source_filenums, marker='+')
-
-    fig.tight_layout()
-    orig_ax.axis('off')
-    orig_ax.set_title('Original Scheme')
-    add_lines(orig_ax)
-    force_scaling(orig_ax)
-    # Animate rotating the axes
-    rotate_amount = np.ones(frames) * 180 / frames
-    stay_put = np.zeros_like(rotate_amount)
-    rotate_azim = np.concatenate([rotate_amount, stay_put, -rotate_amount, stay_put])
-    rotate_elev = np.concatenate([stay_put, rotate_amount, stay_put, -rotate_amount])
-    plt.tight_layout()
-
-    def rotate(i):
-        for ax in axes_list:
-            ax.azim += rotate_azim[i]
-            ax.elev += rotate_elev[i]
-        return tuple(axes_list)
-
-    anim = animation.FuncAnimation(fig, rotate, frames=frames * 4, interval=20, blit=False)
-    anim.save(output_fname, writer='imagemagick', fps=32)
-
-    plt.close(fig)
-    fig = None
 
 
 def topup_selection_to_report(
@@ -417,6 +475,8 @@ def topup_selection_to_report(
 ):
     """Write a description of how the images were selected for TOPUP.
 
+    Examples
+    --------
     >>> selected_indices = [0, 15, 30, 45]
     >>> original_files = ["sub-1_dir-AP_dwi.nii.gz"] * 30 + ["sub-1_dir-PA_dwi.nii.gz"] * 30
     >>> spec_lookup = {"sub-1_dir-AP_dwi.nii.gz": "0 1 0 0.087",
@@ -508,6 +568,41 @@ from sub-1_dir-PA_dwi.nii.gz.
     return ''.join(desc)
 
 
+class _SDCWarpPlotInputSpec(BaseInterfaceInputSpec):
+    warp_file = File(exists=True, mandatory=True, desc='SDC displacement field on the ACPC grid')
+    b0_ref = File(exists=True, mandatory=True, desc='ACPC b=0 reference image for the background')
+    n_slices = traits.Int(3, usedefault=True, desc='slices to show per plane')
+    step = traits.Int(4, usedefault=True, desc='draw an arrow every N voxels')
+    title = traits.Str('SDC displacement field (ACPC space)', usedefault=True, desc='figure title')
+
+
+class _SDCWarpPlotOutputSpec(TraitedSpec):
+    out_file = File(exists=True, desc='SVG glyph figure of the SDC displacement field')
+
+
+class SDCWarpPlot(SimpleInterface):
+    """Quiver of the SDC displacement field over the ACPC b=0, like Slicer's glyphs.
+
+    Shows how the phase-encoding direction sat relative to the ACPC output and how
+    large the susceptibility displacements are (see
+    :func:`qsiprep.viz.utils.plot_sdc_warp`).
+    """
+
+    input_spec = _SDCWarpPlotInputSpec
+    output_spec = _SDCWarpPlotOutputSpec
+
+    def _run_interface(self, runtime):
+        self._results['out_file'] = plot_sdc_warp(
+            self.inputs.warp_file,
+            self.inputs.b0_ref,
+            os.path.join(runtime.cwd, 'sdc_warp_glyph.svg'),
+            n_slices=self.inputs.n_slices,
+            step=self.inputs.step,
+            title=self.inputs.title,
+        )
+        return runtime
+
+
 class _SeriesQCInputSpec(BaseInterfaceInputSpec):
     pre_qc = File(exists=True, desc='qc file from the raw data', mandatory=True)
     t1_qc = File(exists=True, desc='qc file from preprocessed image in t1 space')
@@ -516,14 +611,46 @@ class _SeriesQCInputSpec(BaseInterfaceInputSpec):
     t1_mask_file = File(exists=True, desc='brain mask in t1 space')
     t1_cnr_file = File(exists=True, desc='CNR file in t1 space')
     t1_fieldmap_hz_file = File(exists=True, desc='Fieldmap in Hz file in t1 space')
-    t1_b0_series = File(exists=True, desc='time series of b=0 images')
+    t1_tsnr_file = File(exists=True, desc='b=0 temporal SNR map in t1 space')
     t1_dice_score = traits.Float()
     mni_dice_score = traits.Float()
+    grad_dev_file = File(exists=True, desc='gradient deviation tensor map in t1 space')
+    gradwarp_field = File(exists=True, desc='applied gradwarp displacement field')
+    gradwarp_mask_file = File(exists=True, desc='brain mask in the space of gradwarp_field')
+    noise_map_file = File(
+        exists=True, desc='denoiser noise map in t1 space, one volume per member series'
+    )
+    noise_map_meta = traits.Dict(desc='sidecar of noise_map_file')
+    noise_quantity = traits.Enum(
+        'sigma',
+        'residual_rms',
+        usedefault=True,
+        desc='what the noise map holds, which names its columns',
+    )
+    rank_map_file = File(exists=True, desc='denoiser signal rank map in t1 space')
+    rank_map_meta = traits.Dict(desc='sidecar of rank_map_file')
+    rank_density_file = File(exists=True, desc='denoiser signal rank density map in t1 space')
+    rank_density_meta = traits.Dict(desc='sidecar of rank_density_file')
+    jacobian_weights = InputMultiObject(
+        File(exists=True), desc='distinct Jacobian or LSR weight maps in t1 space'
+    )
+    jacobian_weight_index = traits.List(
+        traits.Int(), desc='per-volume index into jacobian_weights'
+    )
+    jacobian_weight_deviation = traits.Float(
+        desc='given when jacobian_weights is already the mean over volumes of '
+        "distinct maps: the deviation of a volume's weight from it"
+    )
     output_file_name = traits.File()
 
 
 class _SeriesQCOutputSpec(TraitedSpec):
     series_qc_file = File(exists=True)
+    qc_warnings_report = File(
+        exists=True,
+        desc='HTML reportlet naming QC stages DSI Studio or cs_dmri could not measure. '
+        'Undefined when every stage succeeded.',
+    )
 
 
 class SeriesQC(SimpleInterface):
@@ -531,11 +658,23 @@ class SeriesQC(SimpleInterface):
     output_spec = _SeriesQCOutputSpec
 
     def _run_interface(self, runtime):
-        image_qc = _load_qc_file(self.inputs.pre_qc, prefix='raw_')
-        if isdefined(self.inputs.t1_qc):
-            image_qc.update(_load_qc_file(self.inputs.t1_qc, prefix='t1_'))
-        if isdefined(self.inputs.t1_qc_postproc):
-            image_qc.update(_load_qc_file(self.inputs.t1_qc_postproc, prefix='t1post_'))
+        image_qc = {}
+        qc_warnings = []
+        for qc_file, prefix, label in (
+            (self.inputs.pre_qc, 'raw_', 'Raw data'),
+            (self.inputs.t1_qc, 't1_', 'Resampled data'),
+            (self.inputs.t1_qc_postproc, 't1post_', 'Resampled data after final denoising'),
+        ):
+            if not isdefined(qc_file):
+                continue
+            stage = _load_qc_file(qc_file, prefix=prefix)
+            # The reason travels in merged_qc.csv but is not a QC measure, so it
+            # goes to the HTML report rather than into image_qc.tsv.
+            warning = stage.pop(prefix + QC_WARNINGS_COLUMN, None)
+            if isinstance(warning, str) and warning.strip():
+                qc_warnings.append((label, warning.strip()))
+            image_qc.update(stage)
+
         motion_summary = calculate_motion_summary(self.inputs.confounds_file)
         image_qc.update(motion_summary)
 
@@ -548,12 +687,48 @@ class SeriesQC(SimpleInterface):
         if isdefined(self.inputs.t1_mask_file):
             if isdefined(self.inputs.t1_cnr_file):
                 image_qc.update(get_cnr_values(self.inputs.t1_cnr_file, self.inputs.t1_mask_file))
-            if isdefined(self.inputs.t1_b0_series):
-                # TODO: Add a function to get b=0 TSNR
-                pass
+            if isdefined(self.inputs.t1_tsnr_file):
+                image_qc.update(
+                    get_tsnr_values(self.inputs.t1_tsnr_file, self.inputs.t1_mask_file)
+                )
             if isdefined(self.inputs.t1_fieldmap_hz_file):
                 image_qc.update(
                     get_fieldmap_values(self.inputs.t1_fieldmap_hz_file, self.inputs.t1_mask_file)
+                )
+            for map_name, prefix, index_key in DENOISER_MAP_QC:
+                map_file = getattr(self.inputs, f'{map_name}_file')
+                if not isdefined(map_file):
+                    continue
+                meta = getattr(self.inputs, f'{map_name}_meta')
+                image_qc.update(
+                    get_denoiser_map_values(
+                        map_file,
+                        self.inputs.t1_mask_file,
+                        prefix or f'noise_{self.inputs.noise_quantity}',
+                        volume_index=meta.get(index_key) if isdefined(meta) else None,
+                    )
+                )
+            if isdefined(self.inputs.jacobian_weights):
+                weight_index = self.inputs.jacobian_weight_index
+                deviation = self.inputs.jacobian_weight_deviation
+                image_qc.update(
+                    get_jacobian_values(
+                        self.inputs.jacobian_weights,
+                        self.inputs.t1_mask_file,
+                        weight_index=weight_index if isdefined(weight_index) else None,
+                        volume_deviation=deviation if isdefined(deviation) else 0.0,
+                    )
+                )
+            if isdefined(self.inputs.grad_dev_file):
+                field = self.inputs.gradwarp_field
+                field_mask = self.inputs.gradwarp_mask_file
+                image_qc.update(
+                    gradient_nonlinearity_qc(
+                        self.inputs.grad_dev_file,
+                        self.inputs.t1_mask_file,
+                        gradwarp_field=field if isdefined(field) else None,
+                        gradwarp_mask=field_mask if isdefined(field_mask) else None,
+                    )
                 )
 
         # Get the metadata
@@ -562,8 +737,20 @@ class SeriesQC(SimpleInterface):
         bids_info = get_bids_params(output_file)
         image_qc.update(bids_info)
         output = op.join(runtime.cwd, 'dwi_qc.tsv')
-        pd.DataFrame(image_qc).to_csv(output, sep='\t', index=False)
+        # n/a is the BIDS spelling of a missing value in a TSV.
+        pd.DataFrame(image_qc).to_csv(output, sep='\t', index=False, na_rep='n/a')
         self._results['series_qc_file'] = output
+
+        if qc_warnings:
+            report = op.join(runtime.cwd, 'qc_warnings.html')
+            items = '\n'.join(
+                f'\t\t\t<li>{html.escape(label)}: {html.escape(message)}</li>'
+                for label, message in qc_warnings
+            )
+            with open(report, 'w') as fobj:
+                fobj.write(QC_WARNINGS_TEMPLATE.format(items=items))
+            self._results['qc_warnings_report'] = report
+
         return runtime
 
 
@@ -598,6 +785,160 @@ def get_fieldmap_values(fieldmap_image, brain_mask):
         hz_values = masker.fit_transform(fieldmap_img).flatten()
         freqs[f'fieldmap_hz_{strategy}'] = hz_values
     return freqs
+
+
+#: The denoiser maps SeriesQC summarizes: input name, column prefix (the noise map's
+#: names its quantity) and the sidecar key giving each output volume's map volume
+DENOISER_MAP_QC = (
+    ('noise_map', None, 'NoiseMapIndex'),
+    ('rank_map', 'rank', 'RankMapIndex'),
+    ('rank_density', 'rank_density', 'RankDensityMapIndex'),
+)
+
+
+def _weighted_quantiles(values, weights, quantiles):
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    positions = np.searchsorted(cumulative, np.asarray(quantiles) * cumulative[-1])
+    return values[order][np.minimum(positions, values.size - 1)]
+
+
+def get_denoiser_map_values(map_file, brain_mask, prefix, volume_index=None):
+    """Summarize a denoiser map inside the brain mask, as ``image_qc.tsv`` columns.
+
+    Parameters
+    ----------
+    map_file : str
+        A noise, rank or rank density map on the output grid, one volume per
+        member series.
+    brain_mask : str
+        A brain mask of the output.
+    prefix : str
+        The column prefix.
+    volume_index : list of int or None, optional
+        The map volume describing each output volume (the sidecar's
+        ``NoiseMapIndex`` and its kin). Each map volume then counts once per output
+        volume it describes, so a short series weighs less than a long one. Without
+        it every map volume counts once.
+
+    Returns
+    -------
+    dict
+        See :func:`summarize_in_mask`.
+    """
+    map_img = nb.load(map_file)
+    data = np.asanyarray(map_img.dataobj, dtype=np.float64)
+    return summarize_in_mask(data, map_img.affine, brain_mask, prefix, volume_index=volume_index)
+
+
+def get_tsnr_values(tsnr_image, brain_mask):
+    """Summarize the b=0 temporal SNR map inside the brain mask, as ``image_qc.tsv`` columns.
+
+    :class:`~qsiprep.interfaces.tsnr.DWITSNR` writes 0 where it has no estimate
+    (no variance across the b=0 volumes, or fewer than two of them), so those
+    voxels are left out, as they are from the sidecar's ``MedianTSNR``.
+
+    Returns
+    -------
+    dict
+        The ``b0_tsnr`` summaries of :func:`summarize_in_mask`; empty when the map
+        has no estimate in the brain.
+    """
+    tsnr_img = nb.load(tsnr_image)
+    data = np.asanyarray(tsnr_img.dataobj, dtype=np.float64)
+    data[data == 0] = np.nan
+    return summarize_in_mask(data, tsnr_img.affine, brain_mask, 'b0_tsnr')
+
+
+def get_jacobian_values(weight_images, brain_mask, weight_index=None, volume_deviation=0.0):
+    """Summarize the applied Jacobian or LSR weights inside the brain mask.
+
+    Distinct maps (one per volume with eddy-current correction) are first averaged
+    over volumes, as the default ``desc-jacobian`` derivative is, so the columns do
+    not depend on ``--write-jacobian-4d``.
+
+    Parameters
+    ----------
+    weight_images : list of str
+        The distinct weight maps on the output grid.
+    brain_mask : str
+        A brain mask of the output.
+    weight_index : list of int or None, optional
+        The map applied to each output volume.
+    volume_deviation : float, optional
+        The deviation to report for a single map, when that map is already the
+        mean over volumes of distinct maps.
+
+    Returns
+    -------
+    dict
+        The ``jacobian_weight`` summaries of :func:`summarize_in_mask`, and
+        ``jacobian_weight_volume_deviation``: the 99th percentile over voxels of the
+        largest relative difference between a volume's own weight and the mean,
+        0 when every volume shares one map.
+    """
+    images = [nb.load(path) for path in weight_images]
+    if len(images) == 1:
+        data = np.asanyarray(images[0].dataobj, dtype=np.float64)
+        deviation = volume_deviation
+    else:
+        data, deviation = volume_mean(images, list(weight_index or []))
+    values = summarize_in_mask(data, images[0].affine, brain_mask, 'jacobian_weight')
+    values['jacobian_weight_volume_deviation'] = [deviation]
+    return values
+
+
+def summarize_in_mask(data, affine, brain_mask, prefix, volume_index=None):
+    """Summarize a 3D or 4D map inside a brain mask, as ``image_qc.tsv`` columns.
+
+    Parameters
+    ----------
+    data : numpy.ndarray
+        The map.
+    affine : numpy.ndarray
+        Its voxel-to-world affine.
+    brain_mask : str
+        A brain mask, resampled to the map's grid if needed.
+    prefix : str
+        The column prefix.
+    volume_index : list of int or None, optional
+        For a 4D map, the map volume of each output volume; each map volume counts
+        once per entry. Without it every map volume counts once.
+
+    Returns
+    -------
+    dict
+        The ``_median``, ``_mean``, ``_standard_deviation``, ``_p05`` and ``_p95``
+        of the map over the brain voxels of every volume. Empty when no brain
+        voxel has a finite value.
+    """
+    if data.ndim == 3:
+        data = data[..., np.newaxis]
+    mask = _mask_on_grid(brain_mask, data.shape[:3], affine)
+
+    if volume_index is None:
+        volume_weights = np.ones(data.shape[3])
+    else:
+        volume_weights = np.bincount(volume_index, minlength=data.shape[3])[: data.shape[3]]
+
+    in_mask = data[mask]
+    weights = np.broadcast_to(volume_weights.astype(np.float64), in_mask.shape)
+    keep = np.isfinite(in_mask) & (weights > 0)
+    values, weights = in_mask[keep], weights[keep]
+    if values.size == 0:
+        return {}
+
+    mean = np.average(values, weights=weights)
+    p05, median, p95 = _weighted_quantiles(values, weights, [0.05, 0.5, 0.95])
+    return {
+        f'{prefix}_median': [float(median)],
+        f'{prefix}_mean': [float(mean)],
+        f'{prefix}_standard_deviation': [
+            float(np.sqrt(np.average((values - mean) ** 2, weights=weights)))
+        ],
+        f'{prefix}_p05': [float(p05)],
+        f'{prefix}_p95': [float(p95)],
+    }
 
 
 def get_cnr_values(cnr_image, brain_mask):
@@ -662,7 +1003,10 @@ def calculate_motion_summary(confounds_tsv):
             'max_rel_rotation': [np.nan],
             'max_rel_translation': [np.nan],
         }
-    df = pd.read_csv(confounds_tsv, delimiter='\t')
+    # Single-unit confounds are tab-separated (.tsv); the distortion-group merge
+    # feeds MergeDWIs' comma-separated merged confounds (.csv).
+    sep = ',' if str(confounds_tsv).endswith('.csv') else '\t'
+    df = pd.read_csv(confounds_tsv, delimiter=sep)
 
     # the default case where each output image comes from one input image
     if 'trans_x' in df.columns:
@@ -703,15 +1047,3 @@ def calculate_motion_summary(confounds_tsv):
         'max_rel_rotation': compare_series('max_rel_rotation', max),
         'max_rel_translation': compare_series('max_rel_translation', max),
     }
-
-
-def _filename_to_colors(labels_column, colormap='rainbow'):
-    cmap = mpl.cm.get_cmap(colormap)
-    labels, _ = pd.factorize(labels_column)
-    n_samples = labels.shape[0]
-    max_label = labels.max()
-    if max_label == 0:
-        return [(1.0, 0.0, 0.0)] * n_samples
-    labels = labels / max_label
-    colors = np.array([cmap(label) for label in labels])
-    return colors.tolist()

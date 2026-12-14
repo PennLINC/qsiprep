@@ -22,8 +22,7 @@
 #
 #     https://www.nipreps.org/community/licensing/
 #
-r"""
-A Python module to maintain unique, run-wide *QSIPrep* settings.
+r"""A Python module to maintain unique, run-wide *QSIPrep* settings.
 
 This module implements the memory structures to keep a consistent, singleton config.
 Settings are passed across processes via filesystem, and a copy of the settings for
@@ -85,9 +84,8 @@ The :py:mod:`config` is responsible for other conveniency actions.
   * Switching Python's :obj:`multiprocessing` to *forkserver* mode.
   * Set up a filter for warnings as early as possible.
   * Automated I/O magic operations. Some conversions need to happen in the
-    store/load processes (e.g., from/to :obj:`~pathlib.Path` \<-\> :obj:`str`,
+    store/load processes (e.g., from/to :obj:`~pathlib.Path` \<-\> ``str``,
     :py:class:`~bids.layout.BIDSLayout`, etc.)
-
 """
 
 import os
@@ -167,13 +165,6 @@ if os.getenv('IS_DOCKER_8395080871'):
     if _cgroup.exists() and 'docker' in _cgroup.read_text():
         _exec_env = 'docker'
     del _cgroup
-
-_fs_license = os.getenv('FS_LICENSE')
-if not _fs_license and os.getenv('FREESURFER_HOME'):
-    _fs_home = os.getenv('FREESURFER_HOME')
-    if _fs_home and (Path(_fs_home) / 'license.txt').is_file():
-        _fs_license = str(Path(_fs_home) / 'license.txt')
-    del _fs_home
 
 _templateflow_home = Path(
     os.getenv('TEMPLATEFLOW_HOME', os.path.join(os.getenv('HOME'), '.cache', 'templateflow'))
@@ -255,8 +246,6 @@ class _Config:
     @classmethod
     def get(cls):
         """Return defined settings."""
-        from niworkflows.utils.spaces import Reference, SpatialReferences
-
         out = {}
         for k, v in cls.__dict__.items():
             if k.startswith('_') or v is None:
@@ -270,26 +259,20 @@ class _Config:
                     v = {key: str(val) for key, val in v.items()}
                 else:
                     v = str(v)
-            if isinstance(v, SpatialReferences):
-                v = ' '.join(str(s) for s in v.references) or None
-            if isinstance(v, Reference):
-                v = str(v) or None
             out[k] = v
         return out
 
 
 class environment(_Config):
-    """
-    Read-only options regarding the platform and environment.
+    """Read-only options regarding the platform and environment.
 
-    Crawls runtime descriptive settings (e.g., default FreeSurfer license,
+    Crawls runtime descriptive settings (e.g.,
     execution environment, nipype and *QSIPrep* versions, etc.).
     The ``environment`` section is not loaded in from file,
     only written out when settings are exported.
     This config section is useful when reporting issues,
     and these variables are tracked whenever the user does not
     opt-out using the ``--notrack`` argument.
-
     """
 
     cpu_count = os.cpu_count()
@@ -300,6 +283,12 @@ class environment(_Config):
     """A string representing the execution platform."""
     free_mem = _free_mem_at_start
     """Free memory at start."""
+    mrtrix3_home = None
+    """Absolute path of the MRtrix3 installation selected by ``--mrtrix-version``,
+    or ``None`` when the platform declares no MRtrix3 installations."""
+    mrtrix3_version = None
+    """Version of the MRtrix3 installation selected by ``--mrtrix-version``,
+    or ``None`` when the platform declares no MRtrix3 installations."""
     overcommit_policy = _oc_policy
     """Linux's kernel virtual memory overcommit policy."""
     overcommit_limit = _oc_limit
@@ -333,7 +322,7 @@ class nipype(_Config):
     }
     """Settings for NiPype's execution plugin."""
     remove_unnecessary_outputs = True
-    """Clean up unused outputs after running"""
+    """Clean up unused outputs after running."""
     resource_monitor = False
     """Enable resource monitor."""
     stop_on_first_crash = True
@@ -394,7 +383,7 @@ class execution(_Config):
     bids_dir = None
     """An existing path to the dataset, which must be BIDS-compliant."""
     derivatives = {}
-    """Path(s) to search for pre-computed derivatives"""
+    """Path(s) to search for pre-computed derivatives."""
     bids_database_dir = None
     """Path to the directory containing SQLite database indices for the input BIDS dataset."""
     bids_description_hash = None
@@ -423,9 +412,6 @@ class execution(_Config):
     """Folder where derivatives will be stored."""
     output_layout = None
     """Layout of derivatives within output_dir."""
-    # output_spaces = None
-    # """List of (non)standard spaces designated (with the ``--output-spaces`` flag of
-    # the command line) as spatial references for outputs."""
     reports_only = False
     """Only build the reports, based on the reportlets found in a cached working directory."""
     report_output_level = None
@@ -434,12 +420,10 @@ class execution(_Config):
     """Unique identifier of this particular run."""
     participant_label = None
     """List of participant identifiers that are to be preprocessed."""
-    session_id = None
-    """List of session identifiers that are to be preprocessed"""
+    session_label = None
+    """List of session identifiers that are to be preprocessed."""
     processing_list = []
-    """List of (subject_id, [session_id, ...]) to be preprocessed together."""
-    skip_anat_based_spatial_normalization = False
-    """Should we skip normalizing the anatomical data to a template?"""
+    """List of (subject_id, [session_label, ...]) to be preprocessed together."""
     templateflow_home = _templateflow_home
     """The root folder of the TemplateFlow client."""
     work_dir = Path('work').absolute()
@@ -450,6 +434,7 @@ class execution(_Config):
     """A dictionary of dataset links to be used to track Sources in sidecars."""
 
     _layout = None
+    _derived_database_dir = False
 
     _paths = (
         'bids_dir',
@@ -467,12 +452,23 @@ class execution(_Config):
     @classmethod
     def init(cls):
         """Create a new BIDS Layout accessible with :attr:`~execution.layout`."""
+        if (
+            cls._layout is not None
+            and Path(cls._layout.root).resolve() != Path(cls.bids_dir).resolve()
+        ):
+            # The config is a process-wide singleton: a second dataset in the same process
+            # (several integration tests in one pytest run) must not keep the first one's
+            # layout, nor the database that layout derived for itself.
+            cls._layout = None
+            if cls._derived_database_dir:
+                cls.bids_database_dir = None
         if cls._layout is None:
             import re
 
             from bids.layout import BIDSLayout
             from bids.layout.index import BIDSLayoutIndexer
 
+            cls._derived_database_dir = cls.bids_database_dir is None
             _db_path = cls.bids_database_dir or (cls.work_dir / cls.run_uuid / 'bids_db')
             _db_path.mkdir(exist_ok=True, parents=True)
 
@@ -536,7 +532,6 @@ class execution(_Config):
 
 
 # These variables are not necessary anymore
-del _fs_license
 del _exec_env
 del _nipype_ver
 del _templateflow_home
@@ -552,78 +547,162 @@ class workflow(_Config):
     anat_modality = None
     """Modality to use as the anatomical reference. Images of this
     contrast will be skull stripped and segmented for use in the
-    visual reports. If --infant, T2w is forced."""
-    anat_only = False
-    """Execute the anatomical preprocessing only."""
-    anatomical_template = None
-    """Anatomical template to use. This field doesn't include the cohort."""
+    visual reports."""
     b0_threshold = None
     """Any value in the .bval file less than this will be considered a b=0 image."""
-    b0_motion_corr_to = None
-    """Perform SHORELine's initial b=0-based registration to first volume?
-    Or make a template? Either 'iterative' or 'first'. DEPRECATED: later versions will
-    always use 'iterative'."""
-    b0_to_anat_transform = None
-    """Transformation model for b=0-to-anatomical coregistration. Either 'Rigid' or
-    'Affine'."""
+    dwi2anat_dof = None
+    """Degrees of freedom for DWI-to-anatomical coregistration: 6 or 12."""
     anat_biascorrect = None
     """Whether to N4-correct anatomicals: ``n4``, ``auto`` or ``none``."""
-    b1_biascorrect_stage = None
-    """The stage of processing at which to apply B1 bias correction. Either "final" (after
-    resampling), "none" (skipped entirely) or "legacy" (before concatenation)."""
-    denoise_after_combining = False
-    """Run ``dwidenoise`` after combining dwis, but before motion correction."""
+    dwi_biascorrect = None
+    """Whether to N4-correct DWIs: ``n4``, ``auto`` or ``none``."""
     denoise_method = None
-    """Image-based denoising method. Either "dwidenoise" (MRtrix), "patch2self" (DIPY)
-    or "none". DWIDenoise parameters may be appended as semicolon-delimited name:value
-    pairs."""
-    distortion_group_merge = None
+    """Image-based denoising method: "dwidenoise" (MRtrix3), "dwidenoise2", "patch2self"
+    (DIPY), "svht" (svht_denoise) or "none"."""
+    denoise_config = None
+    """Configuration JSON for dwidenoise2 or svht_denoise (``--denoise-config``)."""
+    distortion_group_merge = 'concat'
     """How to combine images across distortion groups (concatenate, average or none)."""
-    dwi_denoise_window = None
+    dwidenoise_window = None
     """Window size in voxels for image-based denoising, integer or "auto"."""
     diffprep_config = None
     """Configuration JSON for running TORTOISE DIFFPREP."""
     eddy_config = None
     """Configuration for running Eddy."""
-    fmap_bspline = None
-    """Regularize fieldmaps with a field of B-Spline basis."""
-    fmap_demean = None
-    """Remove the mean from fieldmaps."""
-    force_syn = None
-    """Run *fieldmap-less* susceptibility-derived distortions estimation."""
+    force = None
+    """Forced processing choices (see ``--force``)."""
+    force_sdc_anat_reference = False
+    """``--force sdc-anat-reference`` was given: the anatomical SDC reference
+    overrides the fieldmap application for every DWI series (derived from
+    ``force`` by the parser)."""
+    two_pass_sdc = True
+    """SynB0 + TOPUP runs a second SynB0 pass with every head motion method, and GRE
+    fieldmaps get a second registration pass; ``--force one-pass-sdc`` turns both off
+    (derived from ``force`` by the parser)."""
+    force_nocsf_synthstrip = False
+    """``--force no-csf-synthstrip`` was given: the nonlinear registration to the
+    anatomical template uses a SynthStrip ``--no-csf`` mask as its moving-image
+    mask (derived from ``force`` by the parser). The saved brain masks and the
+    AC-PC alignment keep the default SynthStrip mask."""
     gpu = None
     """Tasks to run on the GPU (see ``qsiprep.utils.gpu``)."""
-    hmc_model = None
-    """Model used to generate target images for hmc."""
+    gradient_file = None
+    """Gradient nonlinearity coefficient file or displacement field."""
+    hmc_method = None
+    """Which software corrects head motion: eddy, shoreline or tortoise."""
     hmc_transform = None
-    """Transformation to be used in SHORELine."""
+    """Transformation SHORELine optimizes during head motion correction: Affine or
+    Rigid. Derived from ``--shoreline-config``; None unless ``hmc_method`` is
+    shoreline."""
     ignore = None
     """Ignore particular steps for *QSIPrep*."""
     infant = False
-    """Configure pipelines specifically for infant brains"""
-    intramodal_template_iters = None
-    """Number of iterations for intramodal template construction."""
-    intramodal_template_transform = None
-    """Transformation used for building the intramodal template."""
+    """Configure pipelines specifically for infant brains."""
+    dwiref_definition = None
+    """Which dwiref coregistration targets: ``distortion-group`` or ``subject``."""
+    dwiref_construction_iters = None
+    """Number of iterations for dwiref template construction."""
+    dwiref_construction_transform = None
+    """Transformation used for building the dwiref template."""
+    mrtrix_version = 'stable'
+    """Which MRtrix3 installation to use: "stable" (a released version) or "dev"
+    (the development branch, which is required for complex-valued ``mrdegibbs``)."""
     subject_anatomical_reference = None
-    """How should the anatomical space be defined: sessionwise, unbiased or first-lex"""
+    """How should the anatomical space be defined: sessionwise, unbiased or first-lex."""
     no_b0_harmonization = False
     """Skip re-scaling dwi scans to have matching b=0 intensities."""
-    output_resolution = None
-    """Isotropic voxel size for outputs."""
-    pepolar_method = None
-    """SDC method to be used for PEPOLAR fieldmaps."""
+    output_spaces = None
+    """Canonical ``--output-spaces`` tokens, as a list of strings. ``None`` means the
+    default, ``acpc:res-nativemin MNI152NLin2009cAsym``."""
+    write_jacobian_4d = False
+    """Write the Jacobian intensity modulation as one map per DWI volume instead of
+    its mean over volumes."""
+    sdc_anat_reference = 'none'
+    """Which anatomical-derived image the fieldmap-less correction uses:
+    ``none`` (default, fieldmap-less SDC off), ``synb0``, ``invt1w`` or ``t2w``."""
+    sdc_fieldmapless_method = 'topup'
+    """Which correction handles DWI series no fieldmap reaches: ``topup`` (SynB0 +
+    TOPUP, the default), ``syn`` or ``unpile``."""
+    sdc_method = None
+    """Which tool corrects susceptibility distortion for PEPOLAR data:
+    topup, drbuddi or topup+drbuddi (the parser resolves ``auto``)."""
     separate_all_dwis = False
     """Process all dwis separately - do not attempt concatenation."""
+    shoreline_config = None
+    """Configuration JSON for SHORELine (``--shoreline-config``)."""
     shoreline_iters = None
-    """How many iterations to run SHORELine."""
+    """How many iterations to run SHORELine. Derived from ``--shoreline-config``;
+    None unless ``hmc_method`` is shoreline."""
+    shoreline_model = None
+    """Signal model SHORELine uses to predict motion-correction targets:
+    3dshore, tensor or none. Derived from ``--shoreline-config``; None unless
+    ``hmc_method`` is shoreline."""
     tortoise_gpu_cpu_ratio = None
     """Volumes the GPU takes per DIFFPREP pass; None leaves TORTOISE's default."""
     unringing_method = None
-    """Method for Gibbs-ringing removal. Either "none", "mrdegibbs" or "rpg"."""
-    use_syn_sdc = None
-    """Run *fieldmap-less* susceptibility-derived distortions estimation
-    in the absence of any alternatives."""
+    """Method for Gibbs-ringing removal. Either "none", "mrdegibbs", "rpg" or "svht"."""
+
+    @classmethod
+    def init(cls):
+        """Put the MRtrix3 installation selected by ``--mrtrix-version`` first on ``PATH``.
+
+        ``dwibiascorrect`` is a Python script that resolves ``mrcalc``, ``dwiextract``,
+        ``mrmath``, ``mrconvert`` and ``N4BiasFieldCorrection`` through its own ``PATH``
+        lookup, so ordering ``PATH`` is the only way to keep a single node on a single
+        MRtrix3 version.
+        """
+        roots = {
+            'stable': os.getenv('MRTRIX3_STABLE_HOME'),
+            'dev': os.getenv('MRTRIX3_DEV_HOME'),
+        }
+        versions = {
+            'stable': os.getenv('MRTRIX3_STABLE_VERSION'),
+            'dev': os.getenv('MRTRIX3_DEV_VERSION'),
+        }
+        if not any(roots.values()):
+            # A bare-metal installation has a single MRtrix3 on PATH already. The
+            # setting still drives argument spellings and the workflow's shape.
+            environment.mrtrix3_home = None
+            environment.mrtrix3_version = None
+            return
+
+        selected = roots[cls.mrtrix_version]
+        if not selected or not Path(selected, 'bin').is_dir():
+            raise RuntimeError(
+                f'--mrtrix-version {cls.mrtrix_version} was requested, but no MRtrix3 '
+                'installation was found for it.'
+            )
+
+        other = roots['dev' if cls.mrtrix_version == 'stable' else 'stable']
+        # The other tree stays reachable: dwidenoise2 exists only in the development
+        # branch, so it must resolve there whichever version is selected.
+        bins = [str(Path(selected, 'bin'))]
+        if other:
+            bins.append(str(Path(other, 'bin')))
+
+        # Drop existing entries for either tree first. The image bakes both into PATH,
+        # so prepending without this would accumulate duplicates on every config reload.
+        rest = [
+            entry
+            for entry in os.environ.get('PATH', '').split(os.pathsep)
+            if entry and entry not in bins
+        ]
+        os.environ['PATH'] = os.pathsep.join(bins + rest)
+        environment.mrtrix3_home = selected
+        environment.mrtrix3_version = versions[cls.mrtrix_version]
+
+    @classmethod
+    def parsed_output_spaces(cls):
+        """Parse :attr:`output_spaces` into :class:`~qsiprep.utils.spaces.SpaceSpec`."""
+        from qsiprep.utils.spaces import DEFAULT_OUTPUT_SPACES, parse_output_spaces
+
+        return parse_output_spaces(cls.output_spaces or DEFAULT_OUTPUT_SPACES)
+
+    # Settings holding a Path must be listed here. ``get()`` only stringifies
+    # what ``_paths`` names, and toml writes anything else as its repr, so an
+    # unlisted Path reaches the workflow-building subprocess as the literal
+    # string "PosixPath('/path')".
+    _paths = ('denoise_config', 'gradient_file', 'shoreline_config')
 
 
 class loggers:
@@ -645,13 +724,11 @@ class loggers:
 
     @classmethod
     def init(cls):
-        """
-        Set the log level, initialize all loggers into :py:class:`loggers`.
+        """Set the log level, initialize all loggers into :py:class:`loggers`.
 
-            * Add new logger levels (25: IMPORTANT, and 15: VERBOSE).
-            * Add a new sub-logger (``cli``).
-            * Logger configuration.
-
+        * Add new logger levels (25: IMPORTANT, and 15: VERBOSE).
+        * Add a new sub-logger (``cli``).
+        * Logger configuration.
         """
         from nipype import config as ncfg
 
@@ -670,15 +747,15 @@ class loggers:
 
 
 class seeds(_Config):
-    """Initialize the PRNG and track random seed assignments"""
+    """Initialize the PRNG and track random seed assignments."""
 
     _random_seed = None
     master = None
-    """Master random seed to initialize the Pseudorandom Number Generator (PRNG)"""
+    """Master random seed to initialize the Pseudorandom Number Generator (PRNG)."""
     ants = None
-    """Seed used for antsRegistration, antsAI, antsMotionCorr"""
+    """Seed used for antsRegistration, antsAI, antsMotionCorr."""
     numpy = None
-    """Seed used by NumPy"""
+    """Seed used by NumPy."""
 
     @classmethod
     def init(cls):
@@ -693,14 +770,14 @@ class seeds(_Config):
 
 
 def _set_ants_seed():
-    """Fix random seed for antsRegistration, antsAI, antsMotionCorr"""
+    """Fix random seed for antsRegistration, antsAI, antsMotionCorr."""
     val = random.randint(1, 65536)
     os.environ['ANTS_RANDOM_SEED'] = str(val)
     return val
 
 
 def _set_numpy_seed():
-    """NumPy's random seed is independent from Python's `random` module"""
+    """Set NumPy's random seed, which is independent from Python's `random` module."""
     import numpy as np
 
     val = random.randint(1, 65536)
@@ -711,14 +788,14 @@ def _set_numpy_seed():
 def from_dict(settings, init=True, ignore=None):
     """Read settings from a flat dictionary.
 
-    Arguments
-    ---------
-    setting : dict
-        Settings to apply to any configuration
-    init : `bool` or :py:class:`~collections.abc.Container`
+    Parameters
+    ----------
+    settings : dict
+        Settings to apply to any configuration.
+    init : bool or :py:class:`~collections.abc.Container`, optional
         Initialize all, none, or a subset of configurations.
-    ignore : :py:class:`~collections.abc.Container`
-        Collection of keys in ``setting`` to ignore
+    ignore : :py:class:`~collections.abc.Container` or None, optional
+        Collection of keys in ``settings`` to ignore.
     """
 
     # Accept global True/False or container of configs to initialize
@@ -736,13 +813,13 @@ def from_dict(settings, init=True, ignore=None):
 def load(filename, skip=None, init=True):
     """Load settings from file.
 
-    Arguments
-    ---------
+    Parameters
+    ----------
     filename : :py:class:`os.PathLike`
         TOML file containing QSIPrep configuration.
-    skip : dict or None
-        Sets of values to ignore during load, keyed by section name
-    init : `bool` or :py:class:`~collections.abc.Container`
+    skip : dict or None, optional
+        Sets of values to ignore during load, keyed by section name.
+    init : bool or :py:class:`~collections.abc.Container`, optional
         Initialize all, none, or a subset of configurations.
     """
     from toml import loads
@@ -760,7 +837,6 @@ def load(filename, skip=None, init=True):
             section = getattr(sys.modules[__name__], sectionname)
             ignore = skip.get(sectionname)
             section.load(configs, ignore=ignore, init=initialize(sectionname))
-    init_spaces()
 
 
 def get(flat=False):
@@ -798,25 +874,3 @@ def to_filename(filename):
     """Write settings to file."""
     filename = Path(filename)
     filename.write_text(dumps())
-
-
-def init_spaces(checkpoint=True):
-    """Initialize the :attr:`~workflow.spaces` setting."""
-    from niworkflows.utils.spaces import Reference, SpatialReferences
-
-    # spaces = execution.output_spaces or SpatialReferences()
-    spaces = SpatialReferences()
-    if not isinstance(spaces, SpatialReferences):
-        spaces = SpatialReferences(
-            [ref for s in spaces.split(' ') for ref in Reference.from_string(s)]
-        )
-
-    if checkpoint and not spaces.is_cached():
-        spaces.checkpoint()
-
-    # Add the default standard space if not already present (required by several sub-workflows)
-    if 'MNI152NLin2009cAsym' not in spaces.get_spaces(nonstandard=False, dim=(3,)):
-        spaces.add(Reference('MNI152NLin2009cAsym', {}))
-
-    # Make the SpatialReferences object available
-    workflow.spaces = spaces

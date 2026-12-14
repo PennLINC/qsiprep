@@ -1,11 +1,6 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-Image tools interfaces
-~~~~~~~~~~~~~~~~~~~~~~
-
-
-"""
+"""Image tools interfaces."""
 
 import glob
 import os
@@ -138,13 +133,52 @@ class SplitDWIsFSLOutputSpec(TraitedSpec):
     b0_indices = traits.List(desc='list of original indices for each b0 image')
 
 
+def _split_4d_to_3d(in_file, cwd):
+    """Write each volume of a 4D image as its own 3D file (replaces ``fslsplit -t``).
+
+    fslsplit comes from fsl-avwutils, which qsiprep no longer installs. Like
+    fslsplit, the full header carries over: the qform/sform (and their codes)
+    are preserved by nibabel's slicer, and the temporal pixdim (TR) plus xyzt
+    units -- which the slicer would otherwise drop -- are copied back so a
+    later merge recovers the original repetition time.
+    """
+    img = nb.load(in_file)
+    tr = float(img.header['pixdim'][4])
+    units = img.header.get_xyzt_units()
+    out_files = []
+    for volnum in range(img.shape[3]):
+        vol = img.slicer[..., volnum]
+        vol.header['pixdim'][4] = tr
+        vol.header.set_xyzt_units(*units)
+        out_file = fname_presuffix(in_file, suffix=f'_vol{volnum:04d}', newpath=cwd)
+        vol.to_filename(out_file)
+        out_files.append(out_file)
+    return out_files
+
+
+def _merge_3d_to_4d(in_files, cwd):
+    """Concatenate 3D images along a new time axis (replaces ``fslmerge -t``).
+
+    The temporal pixdim (TR) and xyzt units are carried from the first input,
+    matching fslmerge, which nibabel would otherwise reset when it rebuilds the
+    header for the 4D image.
+    """
+    imgs = [nb.load(fname) for fname in in_files]
+    data = np.stack([np.asanyarray(img.dataobj) for img in imgs], axis=-1)
+    merged = nb.Nifti1Image(data, imgs[0].affine, imgs[0].header)
+    merged.header['pixdim'][4] = imgs[0].header['pixdim'][4]
+    merged.header.set_xyzt_units(*imgs[0].header.get_xyzt_units())
+    out_file = fname_presuffix(in_files[0], suffix='_merged', newpath=cwd)
+    merged.to_filename(out_file)
+    return out_file
+
+
 class SplitDWIsFSL(SimpleInterface):
     input_spec = SplitDWIsFSLInputSpec
     output_spec = SplitDWIsFSLOutputSpec
 
     def _run_interface(self, runtime):
-        split = fsl.Split(dimension='t', in_file=self.inputs.dwi_file)
-        split_dwi_files = split.run().outputs.out_files
+        split_dwi_files = _split_4d_to_3d(self.inputs.dwi_file, runtime.cwd)
 
         split_bval_files, split_bvec_files = split_bvals_bvecs(
             self.inputs.bval_file,
@@ -201,7 +235,6 @@ class IntraModalMerge(SimpleInterface):
                 """Container in use does not have FSL. To use this workflow,
                 please download the qsiprep container with FSL installed."""
             )
-        from nipype.interfaces import fsl
 
         in_files = self.inputs.in_files
         if not isinstance(in_files, list):
@@ -237,8 +270,7 @@ class IntraModalMerge(SimpleInterface):
                 return runtime
             in_files = in_files[0]
         else:
-            magmrg = fsl.Merge(dimension='t', in_files=self.inputs.in_files)
-            in_files = magmrg.run().outputs.merged_file
+            in_files = _merge_3d_to_4d(self.inputs.in_files, runtime.cwd)
         mcflirt = fsl.MCFLIRT(
             cost='normcorr', save_mats=True, save_plots=True, ref_vol=0, in_file=in_files
         )
@@ -407,13 +439,20 @@ class Conform(SimpleInterface):
         if self.inputs.deoblique_header:
             is_oblique = np.any(np.abs(nb.affines.obliquity(reoriented.affine)) > 0)
             if is_oblique:
-                LOGGER.warning('Removing obliquity from image affine')
-                new_affine = reoriented.affine.copy()
-                new_affine[:, :-1] = 0
-                new_affine[(0, 1, 2), (0, 1, 2)] = reoriented.header.get_zooms()[:3] * np.sign(
-                    reoriented.affine[(0, 1, 2), (0, 1, 2)]
+                # Resample onto an axis-aligned grid that covers the same world volume.
+                # Zeroing the direction cosines instead (the old behaviour) kept the voxels
+                # and the origin, which moved every voxel in world space by the obliquity
+                # (21 mm at the brain centre for a 5 degree tilt) and misplaced the anatomy
+                # for everything that works in scanner coordinates, gradient nonlinearity
+                # correction included.
+                LOGGER.warning(
+                    'Oblique anatomical image: resampling onto an axis-aligned grid '
+                    '(world coordinates preserved)'
                 )
-                reoriented = nb.Nifti1Image(reoriented.get_fdata(), new_affine, reoriented.header)
+                target_affine, target_shape = deoblique_grid(reoriented)
+                data = nli.resample_img(reoriented, target_affine, target_shape).get_fdata()
+                conform_xfm = conform_xfm.dot(np.linalg.inv(reoriented.affine).dot(target_affine))
+                reoriented = nb.Nifti1Image(data, target_affine, reoriented.header)
 
         # Image may be reoriented, rescaled, and/or resized
         if reoriented is not orig_img:
@@ -435,6 +474,38 @@ class Conform(SimpleInterface):
         return runtime
 
 
+def deoblique_grid(img):
+    """Return an axis-aligned ``(affine, shape)`` covering an oblique image's world volume.
+
+    The grid keeps the image's voxel sizes and axis polarities (its closest canonical
+    orientation) and spans the world bounding box of the oblique field of view, so
+    resampling onto it preserves every voxel's world position.
+    """
+    affine = np.asarray(img.affine, dtype=np.float64)
+    zooms = np.asarray(img.header.get_zooms()[:3], dtype=np.float64)
+    ornt = nb.io_orientation(affine)  # closest canonical axis and polarity per voxel axis
+    signs = np.ones(3)
+    for _vox_axis, (world_axis, flip) in enumerate(ornt):
+        signs[int(world_axis)] = flip
+    shape = np.asarray(img.shape[:3])
+    corners = np.array(
+        [
+            [i, j, k, 1.0]
+            for i in (0, shape[0] - 1)
+            for j in (0, shape[1] - 1)
+            for k in (0, shape[2] - 1)
+        ]
+    )
+    world = (affine @ corners.T)[:3]
+    lo, hi = world.min(axis=1), world.max(axis=1)
+    new_zooms = np.array([zooms[int(ornt[v, 0])] for v in range(3)])  # zoom per world axis
+    new_shape = np.ceil((hi - lo) / new_zooms).astype(int) + 1
+    target_affine = np.eye(4)
+    target_affine[:3, :3] = np.diag(signs * new_zooms)
+    target_affine[:3, 3] = np.where(signs > 0, lo, hi)
+    return target_affine, tuple(int(n) for n in new_shape)
+
+
 class ConformDwiInputSpec(BaseInterfaceInputSpec):
     dwi_file = File(mandatory=True, desc='dwi image')
     bval_file = File(exists=True)
@@ -451,11 +522,14 @@ class ConformDwiOutputSpec(TraitedSpec):
 
 class ConformDwi(SimpleInterface):
     """Conform a series of dwi images to enable merging.
+
     Performs three basic functions:
+
     #. Orient image to requested orientation
     #. Validate the qform and sform, set qform code to 1
     #. Flip bvecs accordingly
     #. Do nothing to the bvals
+
     Note: This is not as nuanced as fmriprep's version
     """
 
@@ -530,7 +604,7 @@ class ConformDwi(SimpleInterface):
 
 class _ChooseInterpolatorInputSpec(BaseInterfaceInputSpec):
     dwi_files = InputMultiObject(File(exists=True), mandatory=True)
-    output_resolution = traits.Float(mandatory=True)
+    output_grid = File(exists=True, mandatory=True)
     sloppy = traits.Bool(False, usedefault=True)
 
 
@@ -541,21 +615,26 @@ class _ChooseInterpolatorOutputSpec(TraitedSpec):
 
 
 class ChooseInterpolator(SimpleInterface):
-    """If the requested output resolution is more than 10% smaller than the input, use BSpline."""
+    """Use Lanczos, or Linear when the output resolution is more than 10% finer than the input."""
 
     input_spec = _ChooseInterpolatorInputSpec
     output_spec = _ChooseInterpolatorOutputSpec
 
     def _run_interface(self, runtime):
         if self.inputs.sloppy:
-            self._results['interpolation_method'] = 'NearestNeighbor'
-            LOGGER.warning('Using NN interpolation for sloppy mode')
+            # Linear costs the same as nearest-neighbour here, and keeps the resampled
+            # images comparable with their truth in the sloppy integration tests.
+            self._results['interpolation_method'] = 'Linear'
+            LOGGER.warning('Using Linear interpolation for sloppy mode')
             return runtime
-        output_resolution = np.array([self.inputs.output_resolution] * 3)
+        from ..utils.spaces import canonical_zooms
+
+        # Pair the axes by world direction, not by index: a sagittal run's slice
+        # axis is the grid's x axis.
+        output_resolution = np.array(canonical_zooms(self.inputs.output_grid))
         interpolator = 'LanczosWindowedSinc'
         for input_file in self.inputs.dwi_files:
-            resolution_cutoff = 0.9 * np.array(nb.load(input_file).header.get_zooms()[:3])
-            print(output_resolution, resolution_cutoff)
+            resolution_cutoff = 0.9 * np.array(canonical_zooms(input_file))
             if np.any(output_resolution < resolution_cutoff):
                 interpolator = 'Linear'
                 LOGGER.warning('Using Linear interpolation for upsampling')
@@ -564,16 +643,221 @@ class ChooseInterpolator(SimpleInterface):
         return runtime
 
 
+class _SamplingGridInputSpec(BaseInterfaceInputSpec):
+    fixed_image = File(
+        exists=True,
+        mandatory=True,
+        desc='image whose world frame and field of view the grid covers',
+    )
+    zooms = traits.List(
+        traits.Float(),
+        minlen=3,
+        maxlen=3,
+        desc='voxel size of the grid along the world x, y and z axes, in mm',
+    )
+    zooms_image = File(
+        exists=True,
+        desc='image whose voxel size, on its closest world axes, the grid takes instead',
+    )
+    fov_mask = File(
+        exists=True,
+        desc='mask in the space of fixed_image; the grid is cropped to its bounding box',
+    )
+    margin = traits.Int(2, usedefault=True, desc='voxels of the grid added around the mask')
+
+
+class _SamplingGridOutputSpec(TraitedSpec):
+    out_file = File(exists=True, desc='empty LPS image on the grid')
+
+
+class SamplingGrid(SimpleInterface):
+    """Build an axis-aligned LPS output grid over an image's field of view.
+
+    This is what niworkflows' ``GenerateSamplingReference`` does for fMRIPrep's
+    native-space grids (a diagonal affine at the requested voxel size, cropped to a
+    mask's bounding box plus two voxels), oriented LPS because every QSIPrep
+    gradient writer assumes an axis-aligned LPS grid. The grid is in the world frame
+    of ``fixed_image``, which may itself be oblique: a space is a coordinate frame,
+    not a voxel grid.
+    """
+
+    input_spec = _SamplingGridInputSpec
+    output_spec = _SamplingGridOutputSpec
+
+    def _run_interface(self, runtime):
+        from ..utils.spaces import canonical_zooms
+
+        if isdefined(self.inputs.zooms):
+            zooms = self.inputs.zooms
+        elif isdefined(self.inputs.zooms_image):
+            zooms = canonical_zooms(self.inputs.zooms_image)
+        else:
+            raise ValueError('SamplingGrid needs zooms or zooms_image.')
+
+        mask_img = nb.load(self.inputs.fov_mask) if isdefined(self.inputs.fov_mask) else None
+        grid = axis_aligned_grid(
+            nb.load(self.inputs.fixed_image),
+            zooms,
+            mask_img=mask_img,
+            margin=self.inputs.margin,
+        )
+        out_file = fname_presuffix(
+            self.inputs.fixed_image, suffix='_grid', newpath=runtime.cwd, use_ext=True
+        )
+        grid.to_filename(out_file)
+        self._results['out_file'] = out_file
+        return runtime
+
+
+def axis_aligned_grid(fov_img, zooms, mask_img=None, margin=2):
+    """Return an empty LPS image covering ``fov_img`` (or ``mask_img``) at ``zooms``.
+
+    Parameters
+    ----------
+    fov_img : :class:`nibabel.spatialimages.SpatialImage`
+        Image whose field of view the grid covers when there is no mask.
+    zooms : sequence of float
+        Voxel size along the world x, y and z axes, in mm.
+    mask_img : :class:`nibabel.spatialimages.SpatialImage`, optional
+        A mask; the grid then covers its non-zero voxels, plus ``margin`` voxels of
+        the grid on every side.
+    margin : int, optional
+        Voxels of the grid added around the mask.
+
+    Returns
+    -------
+    :class:`nibabel.nifti1.Nifti1Image`
+        A zero-filled image with a diagonal LPS affine, whose voxel centers lie
+        within the covered region.
+    """
+    zooms = np.round(np.asarray(zooms, dtype=float), 3)
+    source = fov_img if mask_img is None else mask_img
+    if mask_img is None:
+        low = np.zeros(3)
+        high = np.asarray(fov_img.shape[:3], dtype=float) - 1
+    else:
+        voxels = np.argwhere(np.asanyarray(mask_img.dataobj) > 0)
+        if voxels.size == 0:
+            raise ValueError('The field-of-view mask is empty.')
+        low = voxels.min(0)[:3].astype(float)
+        high = voxels.max(0)[:3].astype(float)
+
+    # Every corner of the covered voxel block, out to the voxels' outer faces
+    low, high = low - 0.5, high + 0.5
+    corners = np.array(
+        [
+            [x, y, z, 1.0]
+            for x in (low[0], high[0])
+            for y in (low[1], high[1])
+            for z in (low[2], high[2])
+        ]
+    )
+    world = (source.affine @ corners.T).T[:, :3]
+    lower = world.min(0)
+    upper = world.max(0)
+    if mask_img is not None:
+        lower -= margin * zooms
+        upper += margin * zooms
+
+    shape = np.maximum(np.ceil((upper - lower) / zooms - 1e-6).astype(int), 1)
+    # L and P point toward -x and -y in RAS, so voxel 0 sits at the right, anterior,
+    # inferior corner of the region.
+    affine = np.diag([-zooms[0], -zooms[1], zooms[2], 1.0])
+    affine[:3, 3] = [
+        upper[0] - zooms[0] / 2,
+        upper[1] - zooms[1] / 2,
+        lower[2] + zooms[2] / 2,
+    ]
+    grid = nb.Nifti1Image(np.zeros(shape, dtype=np.uint8), affine)
+    grid.header.set_zooms(tuple(zooms))
+    grid.header.set_qform(affine, code=1)
+    grid.header.set_sform(affine, code=1)
+    return grid
+
+
+class _ReferenceGridAtSpacingInputSpec(BaseInterfaceInputSpec):
+    fov_image = File(
+        exists=True,
+        mandatory=True,
+        desc='image whose field of view and orientation define the grid',
+    )
+    spacing_image = File(exists=True, mandatory=True, desc='image whose voxel size the grid takes')
+
+
+class _ReferenceGridAtSpacingOutputSpec(TraitedSpec):
+    out_file = File(
+        exists=True,
+        desc='empty image on the field of view of fov_image at the spacing of spacing_image',
+    )
+
+
+class ReferenceGridAtSpacing(SimpleInterface):
+    """Build a resampling reference: one image's field of view at another image's voxel size.
+
+    The output covers the same physical extent as ``fov_image``, with its
+    orientation and its first-voxel corner, but is sampled at the voxel size
+    of ``spacing_image``. It is meant as the ``reference_image`` of a
+    resampling, so that an image can be brought into another image's frame
+    without losing its own resolution.
+    """
+
+    input_spec = _ReferenceGridAtSpacingInputSpec
+    output_spec = _ReferenceGridAtSpacingOutputSpec
+
+    def _run_interface(self, runtime):
+        fov_img = nb.load(self.inputs.fov_image)
+        zooms = np.asarray(nb.load(self.inputs.spacing_image).header.get_zooms()[:3], dtype=float)
+        grid = reference_grid_at_spacing(fov_img, zooms)
+        out_file = fname_presuffix(
+            self.inputs.fov_image, suffix='_refgrid', newpath=runtime.cwd, use_ext=True
+        )
+        grid.to_filename(out_file)
+        self._results['out_file'] = out_file
+        return runtime
+
+
+def reference_grid_at_spacing(fov_img, zooms):
+    """Return an empty image on ``fov_img``'s field of view sampled at ``zooms``.
+
+    Parameters
+    ----------
+    fov_img : :class:`nibabel.spatialimages.SpatialImage`
+        Image whose extent, orientation and corner define the grid.
+    zooms : sequence of float
+        Voxel size of the returned grid, in mm, one value per axis.
+
+    Returns
+    -------
+    :class:`nibabel.nifti1.Nifti1Image`
+        A zero-filled image. Its shape is the smallest grid at ``zooms`` that
+        covers the extent of ``fov_img``; its direction cosines and the
+        position of its first voxel corner are those of ``fov_img``.
+    """
+    zooms = np.asarray(zooms, dtype=float)
+    fov_zooms = np.asarray(fov_img.header.get_zooms()[:3], dtype=float)
+    shape = np.asarray(fov_img.shape[:3])
+    directions = fov_img.affine[:3, :3] / fov_zooms
+    new_shape = np.ceil(shape * fov_zooms / zooms - 1e-6).astype(int)
+    corner = fov_img.affine @ np.array([-0.5, -0.5, -0.5, 1.0])
+    new_affine = np.eye(4)
+    new_affine[:3, :3] = directions * zooms
+    new_affine[:3, 3] = corner[:3] + directions @ (zooms / 2.0)
+    grid = nb.Nifti1Image(np.zeros(new_shape, dtype=np.float32), new_affine)
+    grid.header.set_zooms(zooms)
+    return grid
+
+
 class ValidateImageOutputSpec(TraitedSpec):
     out_file = File(exists=True, desc='validated image')
     out_report = File(exists=True, desc='HTML segment containing warning')
 
 
 class ValidateImage(SimpleInterface):
-    """
-    Check the correctness of x-form headers (matrix and code)
+    """Check the correctness of x-form headers (matrix and code).
+
     This interface implements the `following logic
     <https://github.com/poldracklab/fmriprep/issues/873#issuecomment-349394544>`_:
+
     +-------------------+------------------+------------------+------------------\
 +------------------------------------------------+
     | valid quaternions | `qform_code > 0` | `sform_code > 0` | `qform == sform` \
@@ -699,8 +983,7 @@ class ValidateImage(SimpleInterface):
 
 
 def bvec_to_rasb(bval_file, bvec_file, img_file, workdir):
-    """Use mrinfo to convert a bvec to RAS+ world coordinate reference frame"""
-
+    """Use mrinfo to convert a bvec to RAS+ world coordinate reference frame."""
     # Make a temporary bvec file that mrtrix likes
     temp_bvec = fname_presuffix(bvec_file, suffix='_fix', newpath=workdir)
     lps_bvec = np.loadtxt(bvec_file).reshape(3, -1)
@@ -711,8 +994,17 @@ def bvec_to_rasb(bval_file, bvec_file, img_file, workdir):
     proc = Popen(cmd, stdout=PIPE, stderr=PIPE)
     out, err = proc.communicate()
     LOGGER.info(' '.join(cmd))
-    if err:
-        raise Exception(str(err))
+    stderr_text = err.decode('utf-8', errors='replace').strip()
+    # MRtrix3 uses stderr for advisories, not just errors. Recent versions print
+    # "axes realigned to approximate RAS" for any non-RAS image, which includes
+    # every LPS+ image QSIPrep produces. Only a non-zero return code is a failure.
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f'Command failed with return code {proc.returncode}: {" ".join(cmd)}\n{stderr_text}'
+        )
+
+    if stderr_text:
+        LOGGER.debug('%s wrote to stderr: %s', ' '.join(cmd), stderr_text)
 
     return np.fromstring(out, dtype=float, sep=' ')[:3]
 
@@ -802,7 +1094,8 @@ class TSplitOutputSpec(TraitedSpec):
 
 
 class TSplit(AFNICommand):
-    """Converts a 3D + time dataset into multiple 3D volumes (one volume per file).
+    """Convert a 3D + time dataset into multiple 3D volumes (one volume per file).
+
     For complete details, see the `3dTsplit4D Documentation.
     <https://afni.nimh.nih.gov/pub/dist/doc/program_help/3dTsplit4D.html>`_
     """
@@ -812,12 +1105,14 @@ class TSplit(AFNICommand):
     output_spec = TSplitOutputSpec
 
     def _list_outputs(self):
-        """Create a Bunch which contains all possible files generated
-        by running the interface.  Some files are always generated, others
+        """Create a Bunch which contains all possible files generated by running the interface.
+
+        Some files are always generated, others
         depending on which ``inputs`` options are set.
+
         Returns
         -------
-        outputs : Bunch object
+        outputs : Bunch
             Bunch object containing all possible files generated by
             interface object.
             If None, file was not generated

@@ -1,13 +1,9 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-Image tools interfaces
-~~~~~~~~~~~~~~~~~~~~~~
-
-
-"""
+"""Image tools interfaces."""
 
 import os
+import warnings
 from tempfile import NamedTemporaryFile
 
 import nibabel as nb
@@ -27,6 +23,7 @@ from nipype.interfaces.base import (
     traits,
 )
 from nipype.utils.filemanip import fname_presuffix
+from qsiplan.models import GridInfo
 from scipy import ndimage
 from scipy.ndimage.morphology import binary_fill_holes
 from skimage import morphology as sim
@@ -34,6 +31,54 @@ from skimage.segmentation import watershed
 from sklearn.preprocessing import power_transform, robust_scale
 
 LOGGER = logging.getLogger('nipype.interface')
+
+
+def _grid_info(img):
+    return GridInfo(
+        shape=tuple(int(dim) for dim in img.shape[:3]),
+        zooms=tuple(float(zoom) for zoom in img.header.get_zooms()[:3]),
+        affine=tuple(tuple(float(val) for val in row) for row in np.asarray(img.affine)),
+    )
+
+
+def concat_imgs_on_first_grid(in_imgs, **kwargs):
+    """Concatenate images voxel for voxel under the first one's affine, never resampling.
+
+    Planning has already compared the series of each correction unit with
+    :meth:`qsiplan.models.GridInfo.compare`; this applies the same comparison so the
+    concatenation does what the plan allowed. Every image on the first image's voxel
+    grid (``'match'``, ``'shifted'``, or ``'oblique'``, which planning allows only with
+    ``--ignore fov``) takes the first image's affine and is stacked as is, with no
+    interpolation; any field-of-view offset is left to head-motion correction. An image
+    on a different grid (``'grid'``: matrix or voxel size) is an error, as it is at
+    planning time.
+
+    Extra keyword arguments go to :func:`nilearn.image.concat_imgs`.
+    """
+    imgs = [nb.load(img) if isinstance(img, str | os.PathLike) else img for img in in_imgs]
+    names = [img.get_filename() or f'image #{index}' for index, img in enumerate(imgs)]
+    ref_img = imgs[0]
+    ref_grid = _grid_info(ref_img)
+    on_grid = [ref_img]
+    for img, name in zip(imgs[1:], names[1:], strict=True):
+        relation = ref_grid.compare(_grid_info(img))
+        if relation == 'grid':
+            raise ValueError(
+                f'{name} (shape {img.shape[:3]}, voxel size {img.header.get_zooms()[:3]}) '
+                f'is not on the voxel grid of {names[0]} (shape {ref_img.shape[:3]}, voxel '
+                f'size {ref_img.header.get_zooms()[:3]}) and cannot be stacked with it.'
+            )
+        if relation != 'match':
+            LOGGER.warning(
+                'Field of view of %s is %s relative to %s; stacking it without resampling, '
+                'under the affine of %s.',
+                name,
+                relation,
+                names[0],
+                names[0],
+            )
+        on_grid.append(img.__class__(img.dataobj, ref_img.affine, img.header))
+    return concat_imgs(on_grid, **kwargs)
 
 
 class MaskEPIInputSpec(BaseInterfaceInputSpec):
@@ -140,7 +185,10 @@ class Merge(SimpleInterface):
         self._results['out_file'] = fname_presuffix(
             self.inputs.in_files[0], suffix='_merged' + ext, newpath=runtime.cwd, use_ext=False
         )
-        new_nii = concat_imgs(self.inputs.in_files, dtype=self.inputs.dtype)
+        new_nii = concat_imgs_on_first_grid(self.inputs.in_files, dtype=self.inputs.dtype)
+        # nilearn copies the first input's header, so a float64 input would be
+        # written back as float64 whatever dtype asked for
+        new_nii.header.set_data_dtype(self.inputs.dtype)
 
         if isdefined(self.inputs.header_source):
             src_hdr = nb.load(self.inputs.header_source).header
@@ -158,31 +206,35 @@ class Merge(SimpleInterface):
 
 class _MaskWithinDWIFieldOfViewInputSpec(BaseInterfaceInputSpec):
     in_mask = File(exists=True, mandatory=True, desc='candidate brain mask')
-    b0_image = File(exists=True, mandatory=True, desc='mean b0 image used to constrain the mask')
-    dwi_series = File(
+    b0_image = File(
         exists=True,
-        mandatory=False,
-        desc='optional resampled DWI series used to remove all-zero support voxels',
+        mandatory=True,
+        desc='b=0 image on the same grid as in_mask, used to constrain the mask',
     )
-    b0_threshold = traits.Float(
-        1e-6,
+    relative_threshold = traits.Range(
+        low=0.0,
+        high=1.0,
+        value=0.01,
         usedefault=True,
-        desc='minimum finite mean-b0 value required to keep a mask voxel',
+        desc=(
+            'fraction of the median positive b=0 intensity inside in_mask that a voxel '
+            'must exceed to stay in the mask'
+        ),
     )
 
 
 class _MaskWithinDWIFieldOfViewOutputSpec(TraitedSpec):
-    out_mask = File(exists=True, desc='brain mask constrained to valid DWI support')
+    out_mask = File(exists=True, desc='brain mask constrained to voxels with b=0 signal')
 
 
 class MaskWithinDWIFieldOfView(SimpleInterface):
-    """Constrain a brain mask to voxels with valid DWI signal support.
+    """Remove brain mask voxels that have no b=0 signal.
 
-    Intersect the positive input mask with finite b0 values above
-    ``b0_threshold``. For a 4D b0 image, use the mean across volumes,
-    ignoring NaNs. If a DWI series is provided, also require all volumes
-    to be finite and at least one volume to have an absolute intensity
-    above the threshold.
+    SynthStrip runs on a padded image and can predict brain beyond the edge of the
+    acquired field of view, so its mask can include voxels where the b=0 image is zero.
+    This keeps only mask voxels whose b=0 value is finite and greater than
+    ``relative_threshold`` times the median positive b=0 value inside the mask.
+    A 4D ``b0_image`` is averaged over volumes first, ignoring NaNs.
     """
 
     input_spec = _MaskWithinDWIFieldOfViewInputSpec
@@ -194,35 +246,30 @@ class MaskWithinDWIFieldOfView(SimpleInterface):
 
         mask_data = np.asanyarray(mask_img.dataobj) > 0
         b0_data = np.asanyarray(b0_img.dataobj, dtype=np.float32)
-
         if b0_data.ndim == 4:
-            with np.errstate(invalid='ignore'):
-                b0_support = np.nanmean(b0_data, axis=3)
-        else:
-            b0_support = b0_data
+            with np.errstate(invalid='ignore'), warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                b0_data = np.nanmean(b0_data, axis=3)
 
-        # Keep only voxels with valid b0 signal and, if available, at least one finite
-        # non-negligible value across the full resampled DWI series.
-        valid_support = np.isfinite(b0_support) & (b0_support > self.inputs.b0_threshold)
-        if isdefined(self.inputs.dwi_series):
-            dwi_img = nb.load(self.inputs.dwi_series)
-            dwi_data = np.asanyarray(dwi_img.dataobj, dtype=np.float32)
-            if dwi_data.ndim != 4:
-                raise ValueError('dwi_series must be 4D')
-            finite_dwi = np.isfinite(dwi_data)
-            dwi_nonzero_support = np.any(
-                finite_dwi & (np.abs(dwi_data) > self.inputs.b0_threshold), axis=3
+        if b0_data.shape != mask_data.shape:
+            raise ValueError(
+                f'b0_image shape {b0_data.shape} does not match in_mask shape {mask_data.shape}'
             )
-            dwi_finite_everywhere = np.all(finite_dwi, axis=3)
-            valid_support &= dwi_nonzero_support & dwi_finite_everywhere
 
-        refined_mask = (mask_data & valid_support).astype(np.uint8)
+        finite = np.isfinite(b0_data)
+        positive_in_mask = b0_data[mask_data & finite & (b0_data > 0)]
+        threshold = 0.0
+        if positive_in_mask.size:
+            threshold = self.inputs.relative_threshold * float(np.median(positive_in_mask))
+
+        refined_mask = (mask_data & finite & (b0_data > threshold)).astype(np.uint8)
         removed_voxels = int(mask_data.sum() - refined_mask.sum())
         if removed_voxels:
-            LOGGER.warning(
-                'Removed %d mask voxels outside valid DWI support using threshold %g.',
+            LOGGER.info(
+                'Removed %d of %d brain mask voxels with b=0 intensity at or below %g.',
                 removed_voxels,
-                self.inputs.b0_threshold,
+                int(mask_data.sum()),
+                threshold,
             )
 
         self._results['out_mask'] = fname_presuffix(
@@ -271,9 +318,9 @@ class EnhanceB0(SimpleInterface):
 
 
 def _enhance_t2_contrast(in_file, newpath=None, offset=0.5):
-    """
-    Performs a logarithmic transformation of intensity that
-    effectively splits brain and background and makes the
+    """Apply a logarithmic transformation to the image intensities.
+
+    This effectively splits brain and background and makes the
     overall distribution more Gaussian.
     """
     out_file = fname_presuffix(in_file, suffix='_t1enh', newpath=newpath)
@@ -339,7 +386,7 @@ def biascorrect(nii, copy_input_header=True, cwd=None):
 
 
 def calculate_gradmax_b0_mask(b0_nii, show_plot=False, quantile_max=0.8, pad_size=10, cwd=None):
-    """Robustly finds a brain mask from a low-res b=0 image.
+    """Robustly find a brain mask from a low-res b=0 image.
 
     The steps for finding a mask for a b=0 image
 
@@ -351,14 +398,14 @@ def calculate_gradmax_b0_mask(b0_nii, show_plot=False, quantile_max=0.8, pad_siz
       6. Try a series of orders for opening. Select the order that maximizes the gradient
          from (3) at the edge of the opened mask.
 
-    **Returns**
-
-        mask_nii: spatial image
-            binary gradient-optimizing mask
-        scaled_nii: spatial image
-            robust scaled image for brain extraction
-        gradient_nii: spatial image
-            gradient image
+    Returns
+    -------
+    mask_nii : spatial image
+        binary gradient-optimizing mask
+    scaled_nii : spatial image
+        robust scaled image for brain extraction
+    gradient_nii : spatial image
+        gradient image
     """
     total_voxels = np.prod(b0_nii.shape)
     if pad_size:
@@ -470,14 +517,11 @@ def watershed_refined_b0_mask(
 ):
     """Refine the boundary of a mask using the watershed algorithm.
 
-    **Returns**
-
-        mask_nii: spatial image
-            binary gradient-optimizing mask
-        weighting_mask: spatial image
-            smoothed mask for use with N4
+    Returns
+    -------
+    mask_nii : spatial image
+        binary gradient-optimizing mask
     """
-
     initial_mask_nii, initial_scaled_nii, _ = calculate_gradmax_b0_mask(
         b0_nii, show_plot=show_plot, quantile_max=quantile_max, cwd=cwd
     )

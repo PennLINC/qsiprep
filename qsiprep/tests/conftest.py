@@ -13,16 +13,29 @@ def pytest_addoption(parser):
     parser.addoption('--output_dir', action='store')
 
 
+@pytest.fixture(autouse=True)
+def _no_version_checks(monkeypatch):
+    """Keep ``_build_parser`` from querying PyPI and GitHub for version notices.
+
+    ``test_version.py`` imports the real functions before this patch is applied, and
+    the banner tests replace these stubs with their own.
+    """
+    from qsiprep.cli import version
+
+    monkeypatch.setattr(version, 'check_latest', lambda: None)
+    monkeypatch.setattr(version, 'is_flagged', lambda: (False, None))
+
+
 # Set up the commandline options as fixtures
 @pytest.fixture(scope='session')
 def data_dir(request):
-    """Grab data directory."""
+    """Return the data directory."""
     return request.config.getoption('--data_dir')
 
 
 @pytest.fixture(scope='session')
 def working_dir(request):
-    """Grab working directory."""
+    """Create and return the working directory."""
     workdir = request.config.getoption('--working_dir')
     os.makedirs(workdir, exist_ok=True)
     return workdir
@@ -30,7 +43,7 @@ def working_dir(request):
 
 @pytest.fixture(scope='session')
 def output_dir(request):
-    """Grab output directory."""
+    """Create and return the output directory."""
     outdir = request.config.getoption('--output_dir')
     os.makedirs(outdir, exist_ok=True)
     return outdir

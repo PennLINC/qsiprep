@@ -3,22 +3,231 @@
 from nipype.interfaces import ants
 from nipype.interfaces import utility as niu
 from nipype.pipeline import engine as pe
+from nireports.interfaces.reporting.base import (
+    SimpleBeforeAfterRPT as SimpleBeforeAfter,
+)
 from niworkflows.engine.workflows import LiterateWorkflow as Workflow
+from niworkflows.interfaces.nibabel import RegridToZooms
+from packaging.version import Version
 
 from ... import config
 from ...data import load as load_data
+from ...interfaces.images import ExtractWM, ReferenceGridAtSpacing
 from ...interfaces.itk import ACPCReport, AffineToRigid
-from ...interfaces.niworkflows import ANTSRegistrationRPT
+from ...utils.versions import versioned
+
+# Slack added around a brain mask before it restricts a structural -> b=0 rigid
+FIXED_MASK_MARGIN_MM = 10.0
 
 DEFAULT_MEMORY_MIN_GB = 0.01
+
+
+def init_rotation_search_wf(transform='Rigid', name='rotation_search_wf'):
+    """Estimate an initial transform for a coregistration by global rotation search.
+
+    ``antsAI`` refines a grid of candidate orientations (all combinations of
+    three Euler angles at 20 degree spacing, +-81 degrees per axis) with a few
+    conjugate-gradient iterations each and keeps the candidate with the best
+    Mattes MI. A center-of-mass start alone leaves antsRegistration to recover
+    the full rotation, and a Mattes fit reliably captures only rotations of a
+    few tens of degrees; anything larger (an infant positioned differently for
+    the dMRI than for the anatomical) converges to a rotated local optimum.
+    The search runs on 4 mm resamples of the inputs: there are several hundred
+    candidates, and the result only needs to land within the capture range of
+    the full-resolution registration that follows.
+
+    The multi-start optimizer behind ``antsAI`` carried state between starts
+    before ANTs 2.6.0 (ANTs PR #1861), which made its answer depend on the
+    order of the candidates; older ANTs installations get a warning.
+
+    Parameters
+    ----------
+    transform : str, optional
+        'Rigid', 'Similarity' or 'Affine': the transform ``antsAI`` optimizes
+        at each candidate orientation. Use 'Rigid' between images of the same
+        subject and 'Similarity' against a template, where scale is unknown.
+    name : str, optional
+        Name of workflow (default: ``rotation_search_wf``)
+
+    Inputs
+    ------
+    fixed_image
+        Image being registered to
+    moving_image
+        Image that will be transformed to fixed_image
+
+    Outputs
+    -------
+    initial_transform
+        ITK transform file, suitable for ``initial_moving_transform``
+    """
+    workflow = Workflow(name=name)
+    inputnode = pe.Node(
+        niu.IdentityInterface(fields=['fixed_image', 'moving_image']), name='inputnode'
+    )
+    outputnode = pe.Node(niu.IdentityInterface(fields=['initial_transform']), name='outputnode')
+
+    res_fixed = pe.Node(RegridToZooms(zooms=(4.0, 4.0, 4.0), smooth=True), name='res_fixed')
+    res_moving = pe.Node(RegridToZooms(zooms=(4.0, 4.0, 4.0), smooth=True), name='res_moving')
+
+    # An arc of 0.45 (+-81 degrees) rather than 0.5 puts a 20-degree grid
+    # point at -1 degree: most studies roughly align head position, so a start
+    # next to identity matters more than reaching exactly +-90. Sloppy mode
+    # shrinks the arc to +-18 degrees (8 candidates vs 729).
+    arc_fraction = 0.1 if config.execution.sloppy else 0.45
+    rotation_search = pe.Node(
+        ants.AI(
+            metric=('Mattes', 32, 'Regular', 0.25),
+            transform=(transform, 0.1),
+            search_factor=(20.0, arc_fraction),
+            principal_axes=False,
+            convergence=(10, 1e-6, 10),
+            verbose=True,
+        ),
+        name='rotation_search',
+        n_procs=config.nipype.omp_nthreads,
+    )
+
+    # nipype reports the last release tag (ANTs' "2.6.0.dev1" means one commit
+    # past v2.6.0, and parses as "2.6.0"), so this catches exactly the builds
+    # that predate the fix. None means ANTs is not on the path yet.
+    ants_version = rotation_search.interface.version
+    if ants_version and Version(ants_version) < Version('2.6.0'):
+        config.loggers.workflow.warning(
+            'antsAI from ANTs %s: versions before 2.6.0 carry optimizer state '
+            'between candidate orientations (ANTs PR #1861), so the rotation '
+            'search can return an arbitrary candidate. Upgrade ANTs.',
+            ants_version,
+        )
+
+    workflow.connect([
+        (inputnode, res_fixed, [('fixed_image', 'in_file')]),
+        (inputnode, res_moving, [('moving_image', 'in_file')]),
+        (res_fixed, rotation_search, [('out_file', 'fixed_image')]),
+        (res_moving, rotation_search, [('out_file', 'moving_image')]),
+        (rotation_search, outputnode, [('output_transform', 'initial_transform')]),
+    ])  # fmt:skip
+    return workflow
+
+
+def init_structural_to_b0_alignment_wf(name='structural_to_b0_alignment_wf', masked=False):
+    """Pre-align a structural image into the frame of a distorted b=0 reference.
+
+    DRBUDDI rigidly registers its structural input to the b=0 internally, but
+    only from a center-of-mass initialization, which cannot recover a large
+    rotation between the anatomical and the dMRI acquisition, and it does not
+    refine a coarse start all the way; unpile refines a rigid pose of its T2w
+    reference jointly with the field, within the capture range of its start. An
+    ``antsAI`` rotation search provides the capture range and a rigid
+    ``antsRegistration`` started from it provides the accuracy; both receive
+    the structural resampled into the b=0 frame through that transform.
+
+    Parameters
+    ----------
+    name : str, optional
+        Name of workflow (default: ``structural_to_b0_alignment_wf``)
+    masked : bool, optional
+        Restrict the rigid registration to ``b0_mask``, dilated by
+        ``FIXED_MASK_MARGIN_MM`` (default: False, no mask)
+
+    Inputs
+    ------
+    structural_image
+        Anatomical image (e.g. the unfatsat T2w), in any orientation
+    b0_ref
+        b=0 reference image in the frame the distortion correction runs in
+    b0_mask
+        Brain mask of ``b0_ref`` (used only when ``masked``)
+
+    Outputs
+    -------
+    structural_aligned
+        The structural image resampled into the b=0 reference frame, on the
+        b=0 field of view but at the structural image's own voxel size
+
+    Notes
+    -----
+    The structural keeps its own voxel size on purpose. DRBUDDI sizes its
+    working grid from the structural image's spacing, refining it by 1.3x
+    until it is finer than 1 mm: a T2w handed over at the DWI's 1.7 mm is
+    refined to 0.77 mm, which more than doubles the voxel count of a 1 mm
+    T2w and exhausts an 8 GB GPU at the full-resolution stages. Resampling
+    onto the DWI grid also discards the anatomical detail the structural
+    metric is there to provide.
+    """
+    workflow = Workflow(name=name)
+    inputnode = pe.Node(
+        niu.IdentityInterface(fields=['structural_image', 'b0_ref', 'b0_mask']), name='inputnode'
+    )
+    outputnode = pe.Node(niu.IdentityInterface(fields=['structural_aligned']), name='outputnode')
+
+    # fixed=b0: antsAI's transform then maps b0-space points to structural
+    # space, which is exactly what resampling into the b0 frame needs
+    rotation_search_wf = init_rotation_search_wf(transform='Rigid')
+    ants_settings = load_data(
+        'fmap-any_registration_testing.json'
+        if config.execution.sloppy
+        else 'fmap-any_registration.json'
+    )
+    refine_alignment = pe.Node(
+        ants.Registration(from_file=str(ants_settings)),
+        name='refine_alignment',
+        n_procs=config.nipype.omp_nthreads,
+    )
+    # The b0's field of view and orientation, at the structural's voxel size
+    reference_grid = pe.Node(ReferenceGridAtSpacing(), name='reference_grid')
+    resample_structural = pe.Node(
+        ants.ApplyTransforms(dimension=3, interpolation='LanczosWindowedSinc'),
+        name='resample_structural',
+    )
+
+    if masked:
+        # A mask clipped to the brain blinds the metric to the skull and scalp, so the
+        # full-head structural can slide along the phase-encoding axis while the in-brain
+        # histogram still matches; the margin keeps the head boundary in the metric.
+        dilate_mask = pe.Node(
+            niu.Function(function=_dilate_mask_mm, output_names=['out_file']),
+            name='dilate_mask',
+        )
+        dilate_mask.inputs.margin_mm = FIXED_MASK_MARGIN_MM
+        workflow.connect([
+            (inputnode, dilate_mask, [('b0_mask', 'in_file')]),
+            (dilate_mask, refine_alignment, [('out_file', 'fixed_image_masks')]),
+        ])  # fmt:skip
+
+    workflow.connect([
+        (inputnode, rotation_search_wf, [
+            ('b0_ref', 'inputnode.fixed_image'),
+            ('structural_image', 'inputnode.moving_image'),
+        ]),
+        (inputnode, reference_grid, [
+            ('b0_ref', 'fov_image'),
+            ('structural_image', 'spacing_image'),
+        ]),
+        (inputnode, refine_alignment, [
+            ('b0_ref', 'fixed_image'),
+            ('structural_image', 'moving_image'),
+        ]),
+        (rotation_search_wf, refine_alignment, [
+            ('outputnode.initial_transform', 'initial_moving_transform'),
+        ]),
+        (inputnode, resample_structural, [('structural_image', 'input_image')]),
+        (reference_grid, resample_structural, [('out_file', 'reference_image')]),
+        (refine_alignment, resample_structural, [('composite_transform', 'transforms')]),
+        (resample_structural, outputnode, [('output_image', 'structural_aligned')]),
+    ])  # fmt:skip
+    return workflow
 
 
 def init_b0_to_anat_registration_wf(
     write_report=True, transform_type='Rigid', name='b0_anat_coreg'
 ):
-    """
+    """Build a workflow that registers a reference b0 image to T1 space.
+
     Calculates the registration between a reference b0 image and T1-space
-    using `antsRegistration`
+    using `antsRegistration`, initialized by an ``antsAI`` rotation search
+    so that large orientation differences between the dMRI and the
+    anatomical are recovered.
 
     .. workflow::
         :graph2use: orig
@@ -31,16 +240,12 @@ def init_b0_to_anat_registration_wf(
 
     Parameters
     ----------
-    mem_gb : float
-        Size of DWI file in GB
-    omp_nthreads : int
-        Maximum number of threads an individual process may use
-    name : str
-        Name of workflow (default: ``bold_reg_wf``)
-    transform_type : str
-        Either "Rigid" or "Affine"
-    write_report : bool
+    write_report : bool, optional
         Should a reportlet be written?
+    transform_type : str, optional
+        Either "Rigid" or "Affine"
+    name : str, optional
+        Name of workflow (default: ``b0_anat_coreg``)
 
     Inputs
     ------
@@ -69,7 +274,6 @@ def init_b0_to_anat_registration_wf(
         Boolean indicating whether BBR was rejected (mri_coreg registration returned)
     report
         svg reportlet for the coregistration
-
     """
     inputnode = pe.Node(
         niu.IdentityInterface(
@@ -91,23 +295,35 @@ def init_b0_to_anat_registration_wf(
     )
 
     workflow = Workflow(name=name)
+    transform = 'rigid' if transform_type == 'Rigid' else 'affine'
+    ants_version = versioned('*ANTs*', ants.Registration().version)
+    workflow.__desc__ = (
+        f'\n\nThe *b*=0 reference was coregistered to the anatomical reference with a '
+        f'{transform} transform estimated by `antsRegistration` ({ants_version}). The '
+        'registration was initialized by a global search over rotations with `antsAI`, so '
+        'that large differences in head orientation between the DWI and anatomical scans '
+        'were recovered. '
+    )
 
     # Defines a coregistration operation
-    coreg = ANTSRegistrationRPT(generate_report=write_report)
+    coreg = ants.Registration()
     coreg.inputs.metric = ['Mattes']
     coreg.inputs.transforms = [transform_type]
+    # All four levels in every mode. Stopping before the full-resolution level under --sloppy
+    # saved 18 s but made the truth-scored coregistration drift: 0.1 deg with four levels on the
+    # gradient-nonlinearity fixture, 1.15, 1.43 and 1.75 deg on three consecutive CI runs with
+    # three (Random sampling at 2x shrink is what the last level pins down).
     coreg.inputs.shrink_factors = [[8, 4, 2, 1]]
     coreg.inputs.smoothing_sigmas = [[7.0, 3.0, 1.0, 0.0]]
+    coreg.inputs.number_of_iterations = [[10000, 1000, 10000, 10000]]
     coreg.inputs.sigma_units = ['vox']
     coreg.inputs.sampling_strategy = ['Random']
     coreg.inputs.sampling_percentage = [0.25]
     coreg.inputs.radius_or_number_of_bins = [32]
-    coreg.inputs.initial_moving_transform_com = 0
     coreg.inputs.interpolation = 'HammingWindowedSinc'
     coreg.inputs.dimension = 3
     coreg.inputs.winsorize_lower_quantile = 0.025
     coreg.inputs.winsorize_upper_quantile = 0.975
-    coreg.inputs.number_of_iterations = [[10000, 1000, 10000, 10000]]
     coreg.inputs.transform_parameters = [[0.2]]
     coreg.inputs.convergence_threshold = [1e-06]
     coreg.inputs.collapse_output_transforms = True
@@ -115,7 +331,16 @@ def init_b0_to_anat_registration_wf(
     coreg.inputs.output_warped_image = True
     b0_to_anat = pe.Node(coreg, name='b0_to_anat', n_procs=config.nipype.omp_nthreads)
 
+    rotation_search_wf = init_rotation_search_wf(transform='Rigid')
+
     workflow.connect([
+        (inputnode, rotation_search_wf, [
+            ('t1_brain', 'inputnode.fixed_image'),
+            ('ref_b0_brain', 'inputnode.moving_image'),
+        ]),
+        (rotation_search_wf, b0_to_anat, [
+            ('outputnode.initial_transform', 'initial_moving_transform'),
+        ]),
         (inputnode, b0_to_anat, [
             ('t1_brain', 'fixed_image'),
             ('ref_b0_brain', 'moving_image'),
@@ -124,15 +349,35 @@ def init_b0_to_anat_registration_wf(
             ('forward_transforms', 'itk_b0_to_t1'),
             ('reverse_transforms', 'itk_t1_to_b0'),
             ('metric_value', 'coreg_metric'),
-            ('out_report', 'report'),
         ]),
     ])  # fmt:skip
+
+    if write_report:
+        # Flicker the anatomy against the b=0 that ANTs already resampled into
+        # anatomical space, contoured with the GM/WM boundary -- the same
+        # reportlet the distortion correction figures use. Both panels and the
+        # segmentation are in anatomical space, so nothing needs resampling.
+        sel_wm = pe.Node(ExtractWM(), name='sel_wm', mem_gb=DEFAULT_MEMORY_MIN_GB)
+        coreg_rpt = pe.Node(
+            SimpleBeforeAfter(before_label='Anatomical', after_label='b=0'),
+            name='coreg_rpt',
+            mem_gb=0.1,
+        )
+        workflow.connect([
+            (inputnode, sel_wm, [('t1_seg', 'in_seg')]),
+            (inputnode, coreg_rpt, [('t1_brain', 'before')]),
+            (b0_to_anat, coreg_rpt, [('warped_image', 'after')]),
+            (sel_wm, coreg_rpt, [('out', 'wm_seg')]),
+            (coreg_rpt, outputnode, [('out_report', 'report')]),
+        ])  # fmt:skip
+
     return workflow
 
 
 def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
-    """
-    Re-orients a b=0 image directly to AC-PC. A full affine registration is run,
+    """Build a workflow that re-orients a b=0 image directly to AC-PC.
+
+    A full affine registration is run,
     but only the rigid (translation + rotation) part is included.
 
     .. workflow::
@@ -144,45 +389,38 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
                                     omp_nthreads=1,
                                     write_report=False)
 
-    **Parameters**
-        baby_mode : bool
-            Use the infant t1w brain as the reference volume
-        mem_gb : float
-            Size of DWI file in GB
-        omp_nthreads : int
-            Maximum number of threads an individual process may use
-        name : str
-            Name of workflow (default: ``bold_reg_wf``)
-        transform_type : str
-            Either "Rigid" or "Affine"
-        write_report : bool
-            Should a reportlet be written?
+    Parameters
+    ----------
+    write_report : bool, optional
+        Should a reportlet be written?
+    name : str, optional
+        Name of workflow (default: ``b0_anat_coreg``)
 
-    **Inputs**
+    Inputs
+    ------
+    ref_b0_brain
+        Reference image to which DWI series is aligned
+        If ``fieldwarp == True``, ``ref_bold_brain`` should be unwarped
+    t1_brain
+        Standard space brain, either adult or infant template
+    t1_seg
+        Segmentation of preprocessed structural image, including
+        gray-matter (GM), white-matter (WM) and cerebrospinal fluid (CSF)
+    subjects_dir
+        FreeSurfer SUBJECTS_DIR
+    subject_id
+        FreeSurfer subject ID
 
-        ref_b0_brain
-            Reference image to which DWI series is aligned
-            If ``fieldwarp == True``, ``ref_bold_brain`` should be unwarped
-        t1_brain
-            Standard space brain, either adult or infant template
-        t1_seg
-            Segmentation of preprocessed structural image, including
-            gray-matter (GM), white-matter (WM) and cerebrospinal fluid (CSF)
-        subjects_dir
-            FreeSurfer SUBJECTS_DIR
-        subject_id
-            FreeSurfer subject ID
-
-    **Outputs**
-
-        itk_b0_to_t1
-            Affine transform from ``ref_bold_brain`` to T1 space (ITK format)
-        itk_t1_to_b0
-            Affine transform from T1 space to DWI space (ITK format)
-        coreg_metric
-            Mattes score from the coregistration
-        report
-            svg reportlet for the coregistration
+    Outputs
+    -------
+    itk_b0_to_t1
+        Affine transform from ``ref_bold_brain`` to T1 space (ITK format)
+    itk_t1_to_b0
+        Affine transform from T1 space to DWI space (ITK format)
+    coreg_metric
+        Mattes score from the coregistration
+    report
+        svg reportlet for the coregistration
     """
     inputnode = pe.Node(
         niu.IdentityInterface(
@@ -205,13 +443,15 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
 
     workflow = Workflow(name=name)
 
-    # Defines a coregistration operation
     ants_settings = str(load_data('intermodal_ACPC.json'))
     acpc_reg = pe.Node(
-        ANTSRegistrationRPT(generate_report=write_report, from_file=ants_settings),
+        ants.Registration(from_file=ants_settings),
         name='acpc_reg',
         n_procs=config.nipype.omp_nthreads,
     )
+
+    # The template is another subject at another age, so scale is unknown
+    rotation_search_wf = init_rotation_search_wf(transform='Similarity')
 
     # Extract the rigid components of the transform
     itk_to_rigid = pe.Node(AffineToRigid(), name='itk_to_rigid')
@@ -223,9 +463,14 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
     rigid_warp = pe.Node(
         ants.ApplyTransforms(dimension=3, interpolation='BSpline'), name='rigid_warp'
     )
-    acpc_report = pe.Node(ACPCReport(), name='acpc_report')
-
     workflow.connect([
+        (inputnode, rotation_search_wf, [
+            ('t1_brain', 'inputnode.fixed_image'),
+            ('ref_b0_brain', 'inputnode.moving_image'),
+        ]),
+        (rotation_search_wf, acpc_reg, [
+            ('outputnode.initial_transform', 'initial_moving_transform'),
+        ]),
         (inputnode, acpc_reg, [
             ('t1_brain', 'fixed_image'),
             (('t1_seg', _format_masks), 'fixed_image_masks'),
@@ -242,17 +487,40 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
             ('ref_b0_brain', 'input_image'),
             ('t1_brain', 'reference_image'),
         ]),
-        (translation_warp, acpc_report, [('output_image', 'translation_image')]),
-        (rigid_warp, acpc_report, [('output_image', 'rigid_image')]),
         (itk_to_rigid, outputnode, [
             ('rigid_transform', 'itk_b0_to_t1'),
             ('rigid_transform_inverse', 'itk_t1_to_b0'),
         ]),
-        (acpc_report, outputnode, [('out_report', 'report')]),
     ])  # fmt:skip
+
+    if write_report:
+        acpc_report = pe.Node(ACPCReport(), name='acpc_report')
+        workflow.connect([
+            (translation_warp, acpc_report, [('output_image', 'translation_image')]),
+            (rigid_warp, acpc_report, [('output_image', 'rigid_image')]),
+            (acpc_report, outputnode, [('out_report', 'report')]),
+        ])  # fmt:skip
 
     return workflow
 
 
 def _format_masks(mask_file):
     return ['NULL', mask_file]
+
+
+def _dilate_mask_mm(in_file, margin_mm):
+    """Dilate a binary mask by about ``margin_mm`` millimetres on its own grid."""
+    from pathlib import Path
+
+    import nibabel as nb
+    import numpy as np
+    from scipy import ndimage
+
+    img = nb.load(in_file)
+    iterations = max(1, int(np.ceil(margin_mm / min(img.header.get_zooms()[:3]))))
+    dilated = ndimage.binary_dilation(np.asanyarray(img.dataobj) > 0, iterations=iterations)
+    out_file = str(Path.cwd() / 'dilated_mask.nii.gz')
+    out = nb.Nifti1Image(dilated.astype('uint8'), img.affine, img.header)
+    out.set_data_dtype('uint8')
+    out.to_filename(out_file)
+    return out_file

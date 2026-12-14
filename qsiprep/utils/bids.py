@@ -22,9 +22,7 @@
 #
 #     https://www.nipreps.org/community/licensing/
 #
-"""
-Utilities to handle BIDS inputs
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+"""Utilities to handle BIDS inputs.
 
 Fetch some test data
 
@@ -32,7 +30,6 @@ Fetch some test data
     >>> from niworkflows import data
     >>> data_root = data.get_bids_examples(variant='BIDS-examples-1-enh-ds054')
     >>> os.chdir(data_root)
-
 """
 
 import json
@@ -47,6 +44,7 @@ import numpy as np
 import pandas as pd
 from bids import BIDSLayout
 from bids.layout import Query
+from nipype.utils.filemanip import split_filename
 
 from .. import config
 
@@ -103,21 +101,34 @@ class BIDSWarning(RuntimeWarning):
     pass
 
 
+def _norm(path):
+    """Return an absolute, lexically-normalized path that does *not* follow symlinks.
+
+    ``Path.resolve()`` follows symlinks, which moves a git-annex/datalad data
+    file (a symlink into ``.git/annex/objects``) out of its BIDS directory, so
+    its JSON/bval/bvec sidecars -- which sit beside the *symlink*, not the annex
+    object -- can no longer be found. Lexical normalization with
+    :func:`os.path.abspath` keeps the file at its BIDS location while still
+    resolving ``.`` and ``..``.
+    """
+    return Path(os.path.abspath(path))
+
+
 def find_bids_root(path):
     """Locate the root of the BIDS dataset containing ``path``.
 
     Parameters
     ----------
-    path : :obj:`str` or :obj:`pathlib.Path`
+    path : str or pathlib.Path
         A file inside a BIDS dataset.
 
     Returns
     -------
-    :obj:`pathlib.Path` or None
+    pathlib.Path or None
         The closest ancestor directory holding a ``dataset_description.json``,
         or ``None`` if ``path`` is not inside a BIDS dataset.
     """
-    for parent in Path(path).resolve().parents:
+    for parent in _norm(path).parents:
         if (parent / 'dataset_description.json').is_file():
             return parent
 
@@ -129,16 +140,16 @@ def _parse_bids_name(path):
 
     Parameters
     ----------
-    path : :obj:`str` or :obj:`pathlib.Path`
+    path : str or pathlib.Path
         A BIDS-style filename. It need not exist.
 
     Returns
     -------
-    entities : :obj:`dict`
+    entities : dict
         Mapping of entity key to entity value, e.g. ``{'sub': '01', 'part': 'mag'}``.
-    suffix : :obj:`str` or None
+    suffix : str or None
         The BIDS suffix, e.g. ``'dwi'``. ``None`` if the name carries no suffix.
-    extension : :obj:`str`
+    extension : str
         Everything from the first period of the filename onward, e.g. ``'.nii.gz'``.
     """
     name = Path(path).name
@@ -158,6 +169,33 @@ def _parse_bids_name(path):
     return entities, suffix, extension
 
 
+def same_session_images(images, references):
+    """List, for each image, the reference images acquired in the same session.
+
+    Parameters
+    ----------
+    images : list of str
+        BIDS image paths, e.g. a subject's T2w images.
+    references : list of str
+        BIDS image paths to pair them with, e.g. the same subject's T1w images.
+
+    Returns
+    -------
+    list of tuple of str
+        One tuple per image, in order, holding the references whose ``ses`` entity
+        matches the image's, in their original order. Files without a ``ses``
+        entity all belong to one session.
+    """
+
+    def _session(path):
+        return _parse_bids_name(path)[0].get('ses')
+
+    return [
+        tuple(str(ref) for ref in references if _session(ref) == _session(image))
+        for image in images
+    ]
+
+
 def _inheritance_levels(path):
     """List the directories that may hold files applicable to ``path``.
 
@@ -169,7 +207,7 @@ def _inheritance_levels(path):
     already been copied into a working directory -- only ever match files
     sitting beside them.
     """
-    path = Path(path).resolve()
+    path = _norm(path)
     root = find_bids_root(path)
     if root is None:
         return [path.parent]
@@ -189,14 +227,14 @@ def find_associated_files(path, extension):
 
     Parameters
     ----------
-    path : :obj:`str` or :obj:`pathlib.Path`
+    path : str or pathlib.Path
         The data file whose associated files are wanted.
-    extension : :obj:`str`
+    extension : str
         The extension to look for, including the leading period, e.g. ``'.json'``.
 
     Returns
     -------
-    :obj:`list` of :obj:`pathlib.Path`
+    list of pathlib.Path
         Applicable files ordered from the dataset root down to ``path``'s own
         directory, so the last element is the most specific one.
 
@@ -245,12 +283,12 @@ def load_sidecar(path):
 
     Parameters
     ----------
-    path : :obj:`str` or :obj:`pathlib.Path`
+    path : str or pathlib.Path
         The data file whose metadata is wanted.
 
     Returns
     -------
-    :obj:`dict`
+    dict
         The merged metadata. Empty if no sidecar applies.
     """
     metadata = {}
@@ -265,12 +303,12 @@ def find_bval(path):
 
     Parameters
     ----------
-    path : :obj:`str` or :obj:`pathlib.Path`
+    path : str or pathlib.Path
         The data file whose b-values are wanted.
 
     Returns
     -------
-    :obj:`str` or None
+    str or None
         Path to the most specific applicable ``.bval`` file, or ``None`` if
         there is not one.
     """
@@ -284,12 +322,12 @@ def find_bvec(path):
 
     Parameters
     ----------
-    path : :obj:`str` or :obj:`pathlib.Path`
+    path : str or pathlib.Path
         The data file whose b-vectors are wanted.
 
     Returns
     -------
-    :obj:`str` or None
+    str or None
         Path to the most specific applicable ``.bvec`` file, or ``None`` if
         there is not one.
     """
@@ -298,13 +336,103 @@ def find_bvec(path):
     return str(bvec_files[-1]) if bvec_files else None
 
 
-def collect_participants(bids_dir, participant_label=None, strict=False, bids_validate=True):
+def _get_concatenated_bids_name(all_dwis):
+    """Build a display name for a list of dwi files, for reportlet source files.
+
+    Output naming proper lives in :func:`qsiplan.models.derive_output_name`;
+    this common-prefix fallback only names reportlet source files when the
+    caller has no output prefix (:func:`get_source_file`).
     """
-    List the participants under the BIDS root and checks that participants
+    # If a single file, use its name, otherwise use the common prefix
+    if len(all_dwis) > 1:
+        no_runs = []
+        for dwi in all_dwis:
+            no_runs.append(
+                '_'.join([part for part in dwi.split('_') if not part.startswith('run')])
+            )
+
+        input_fname = os.path.commonprefix(no_runs)
+        fname = split_filename(input_fname)[1]
+        parts = fname.split('_')
+        full_parts = [part for part in parts if not part.endswith('-')]
+        fname = '_'.join(full_parts)
+
+    else:
+        input_fname = all_dwis[0]
+        fname = split_filename(input_fname)[1]
+
+    if fname.endswith('_dwi'):
+        fname = fname[:-4]
+
+    return fname.replace('.', '').replace(' ', '')
+
+
+def get_source_file(dwi_files, output_prefix=None, suffix=''):
+    """Build the source file name the reportlets need.
+
+    The reportlets need a source file. This file might not exist in the input data.
+    """
+    if output_prefix is None:
+        output_prefix = _get_concatenated_bids_name(dwi_files)
+    return str(Path(dwi_files[0]).parent / output_prefix) + suffix + '.nii.gz'
+
+
+def check_output_names_are_bids_unique(preproc_units):
+    """Fail when two units' derivatives would render to the same BIDS path.
+
+    QSIPlan uniquifies same-named correction units with a ``+N`` suffix
+    (``_unique_id``), which is an in-memory key rather than a BIDS entity, so
+    ``sub-01`` and ``sub-01+2`` can parse identically and every per-unit
+    derivative of the second silently overwrites the first.
+
+    The path checked is the one the datasinks use, built with
+    :func:`get_source_file`. That matters: the subject and session entity
+    patterns are path-anchored, so parsing a synthetic probe directory gives a
+    different, and under pybids >= 0.19 wrongly permissive, answer.
+
+    Parameters
+    ----------
+    preproc_units : list of :class:`qsiplan.adapters.PreprocUnit`
+        Every correction unit for one subject.
+
+    Raises
+    ------
+    RuntimeError
+        If two units' output names parse to the same entity set.
+
+    Notes
+    -----
+    No rule about ``+`` is encoded. The installed pybids is asked what it actually
+    does, so this stays correct across the 0.19 entity-pattern change and also
+    catches collisions that have nothing to do with ``+``.
+    """
+    from bids.layout import parse_file_entities
+
+    seen = {}
+    for unit in preproc_units:
+        source_file = get_source_file(list(unit.dwi_files), unit.output_name, suffix='_dwi')
+        key = tuple(sorted(parse_file_entities(source_file).items()))
+        if key in seen:
+            raise RuntimeError(
+                f'Output names {seen[key]!r} and {unit.output_name!r} render to the '
+                f'same BIDS name ({key}), so their derivatives would overwrite each '
+                'other. This is usually QSIPlan\'s "+N" uniquifier reaching a '
+                'filename, where its distinguishing character is not a BIDS entity. '
+                'Please report the dataset.'
+            )
+        seen[key] = unit.output_name
+
+
+def collect_participants(bids_dir, participant_label=None, strict=False, bids_validate=True):
+    """List the participants under the BIDS root and check the requested ones exist.
+
+    List the participants under the BIDS root and check that participants
     designated with the participant_label argument exist in that folder.
 
     Returns the list of participants to be finally processed.
 
+    Examples
+    --------
     Requesting all subjects in a BIDS directory root:
 
     >>> collect_participants('ds114')
@@ -330,8 +458,6 @@ def collect_participants(bids_dir, participant_label=None, strict=False, bids_va
     Traceback (most recent call last):
     qsiprep.utils.bids.BIDSError:
     ...
-
-
     """
     if isinstance(bids_dir, BIDSLayout):
         layout = bids_dir
@@ -386,7 +512,7 @@ def collect_participants(bids_dir, participant_label=None, strict=False, bids_va
 def collect_data(
     bids_dir,
     participant_label,
-    session_id=None,
+    session_label=None,
     filters=None,
     bids_validate=True,
     ignore=None,
@@ -407,18 +533,21 @@ def collect_data(
         't2w': {'datatype': 'anat', 'suffix': 'T2w'},
         't1w': {'datatype': 'anat', 'suffix': 'T1w'},
         'roi': {'datatype': 'anat', 'suffix': 'roi'},
-        'dwi': {'datatype': 'dwi', 'part': ['mag', None], 'suffix': 'dwi'},
+        # Collect every part; qsiplan's grouping performs the authoritative
+        # split (a part-phase file becomes its magnitude's companion, real/imag
+        # are dropped with a warning), so we must not pre-filter on part here.
+        'dwi': {'datatype': 'dwi', 'suffix': 'dwi'},
     }
     bids_filters = filters or {}
     for acq in queries.keys():
         entities = bids_filters.get(acq, {})
 
-        if ('session' in entities.keys()) and (session_id is not None):
+        if ('session' in entities.keys()) and (session_label is not None):
             config.loggers.workflow.warning(
                 'BIDS filter file value for session may conflict with values specified '
                 'on the command line'
             )
-        queries[acq]['session'] = session_id or Query.OPTIONAL
+        queries[acq]['session'] = session_label or Query.OPTIONAL
         queries[acq].update(entities)
 
     subj_data = {
@@ -674,59 +803,19 @@ def update_metadata_from_nifti_header(metadata, nifti_file):
     metadata['ImageOrientation'] = ''.join(orient) + '+'
 
 
-def scan_groups_to_sidecar(scan_groups):
-    """Create a sidecar that reflects how the preprocessed image was created."""
-
-    # Add the information about how the images were grouped and which fieldmaps were used
-    derivatives_metadata = {'ScanGrouping': scan_groups}
-
-    # Get metadata from the individual scans that were combined to make this preprocessed image
-    concatenated_dwi_files = scan_groups.get('dwi_series')
-    fieldmap_info = scan_groups.get('fieldmap_info')
-    if fieldmap_info.get('suffix') == 'rpe_series':
-        concatenated_dwi_files.extend(fieldmap_info.get('rpe_series', []))
-
-    scan_metadata = {}
-    for i_file, dwi_file in enumerate(concatenated_dwi_files):
-        dwi_file_name = Path(dwi_file).name
-        scan_metadata[dwi_file_name] = config.execution.layout.get_metadata(dwi_file)
-        if i_file == 0:
-            common_metadata = scan_metadata[dwi_file_name]
-        else:
-            keys_to_remove = []
-            for key in common_metadata:
-                if key not in scan_metadata[dwi_file_name]:
-                    keys_to_remove.append(key)
-                else:
-                    val1 = common_metadata[key]
-                    val2 = scan_metadata[dwi_file_name][key]
-                    if isinstance(val1, float) and isinstance(val2, float):
-                        if not np.isclose(val1, val2):
-                            keys_to_remove.append(key)
-                    elif val1 != val2:
-                        keys_to_remove.append(key)
-
-            for key in keys_to_remove:
-                common_metadata.pop(key)
-
-    derivatives_metadata['SourceMetadata'] = scan_metadata
-    derivatives_metadata = {**common_metadata, **derivatives_metadata}
-    derivatives_metadata['Sources'] = sorted(scan_metadata.keys())
-    return derivatives_metadata
-
-
 def parse_bids_for_age_months(
     bids_root: str | Path,
     subject_id: str,
-    session_id: str | None = None,
+    session_label: str | None = None,
 ) -> int | None:
-    """
+    """Query the BIDS metadata files for participant age, in chronological months.
+
     Given a BIDS root, query the BIDS metadata files for participant age, and return in
     chronological months.
 
     The heuristic followed is:
-    1) Check `sub-<subject_id>[/ses-<session_id>]/<sub-<subject_id>[_ses-<session-id>]_scans.tsv
-    2) Check `sub-<subject_id>/sub-<subject_id>_sessions.tsv`
+    1) Check `sub-<subject>[/ses-<session>]/<sub-<subject>[_ses-<session>]_scans.tsv
+    2) Check `sub-<subject>/sub-<subject>_sessions.tsv`
     3) Check `<root>/participants.tsv`
 
     Notes
@@ -754,20 +843,19 @@ def parse_bids_for_age_months(
     about our expectations at
 
         https://www.nipreps.org/community/licensing/
-
     """
     if subject_id.startswith('sub-'):
         subject_id = subject_id[4:]
-    if session_id and session_id.startswith('ses-'):
-        session_id = session_id[4:]
+    if session_label and session_label.startswith('ses-'):
+        session_label = session_label[4:]
 
     # Play nice with sessions
     subject = f'sub-{subject_id}'
-    session = f'ses-{session_id}' if session_id else ''
+    session = f'ses-{session_label}' if session_label else ''
     prefix = f'{subject}' + (f'_{session}' if session else '')
 
     subject_level = session_level = Path(bids_root) / subject
-    if session_id:
+    if session_label:
         session_level = subject_level / session
 
     age = None
@@ -784,7 +872,7 @@ def parse_bids_for_age_months(
         return age
 
     sessions_tsv = subject_level / f'{subject}_sessions.tsv'
-    if sessions_tsv.exists() and session_id is not None:
+    if sessions_tsv.exists() and session_label is not None:
         age = _get_age_from_tsv(sessions_tsv, index_column='session_id', index_value=session)
 
     if age is not None:
@@ -831,7 +919,6 @@ def _get_age_from_tsv(
     about our expectations at
 
         https://www.nipreps.org/community/licensing/
-
     """
     df = pd.read_csv(str(bids_tsv), sep='\t')
     age_col = None
@@ -902,7 +989,6 @@ def _get_age_units(bids_json: Path) -> ty.Literal['weeks', 'months', 'years', Fa
     about our expectations at
 
         https://www.nipreps.org/community/licensing/
-
     """
     try:
         data = json.loads(bids_json.read_text())
@@ -921,17 +1007,6 @@ def _get_age_units(bids_json: Path) -> ty.Literal['weeks', 'months', 'years', Fa
 
 def age_to_months(age: int | float, units: ty.Literal['weeks', 'months', 'years']) -> int:
     """Convert a given age, in either "weeks", "months", or "years", into months.
-
-    >>> age_to_months(1, "years")
-    12
-    >>> age_to_months(0.5, "years")
-    6
-    >>> age_to_months(2, "weeks")
-    0
-    >>> age_to_months(3, "weeks")
-    1
-    >>> age_to_months(8, "months")
-    8
 
     Notes
     -----
@@ -959,6 +1034,18 @@ def age_to_months(age: int | float, units: ty.Literal['weeks', 'months', 'years'
 
         https://www.nipreps.org/community/licensing/
 
+    Examples
+    --------
+    >>> age_to_months(1, "years")
+    12
+    >>> age_to_months(0.5, "years")
+    6
+    >>> age_to_months(2, "weeks")
+    0
+    >>> age_to_months(3, "weeks")
+    1
+    >>> age_to_months(8, "months")
+    8
     """
     WEEKS_TO_MONTH = 0.230137
     YEARS_TO_MONTH = 12
@@ -968,6 +1055,13 @@ def age_to_months(age: int | float, units: ty.Literal['weeks', 'months', 'years'
     elif units == 'years':
         age *= YEARS_TO_MONTH
     return int(round(age))
+
+
+# Upper age bound in months for each cohort, in cohort order starting at 1.
+COHORT_KEY = {
+    'MNIInfant': (2, 5, 8, 11, 14, 17, 21, 27, 33, 44, 60),
+    'UNCInfant': (8, 12, 24),
+}
 
 
 def cohort_by_months(template, months):
@@ -998,30 +1092,8 @@ def cohort_by_months(template, months):
     about our expectations at
 
         https://www.nipreps.org/community/licensing/
-
     """
-    cohort_key = {
-        'MNIInfant': (
-            # upper bound of template | cohort
-            2,  # 1
-            5,  # 2
-            8,  # 3
-            11,  # 4
-            14,  # 5
-            17,  # 6
-            21,  # 7
-            27,  # 8
-            33,  # 9
-            44,  # 10
-            60,  # 11
-        ),
-        'UNCInfant': (
-            8,  # 1
-            12,  # 2
-            24,  # 3
-        ),
-    }
-    ages = cohort_key.get(template)
+    ages = COHORT_KEY.get(template)
     if ages is None:
         raise KeyError('Template cohort information does not exist.')
 

@@ -1,6 +1,7 @@
 import logging
 import os
 import os.path as op
+import signal
 from glob import glob
 from subprocess import PIPE, Popen
 
@@ -16,7 +17,7 @@ from nipype.interfaces.base import (
     isdefined,
     traits,
 )
-from nipype.utils.filemanip import fname_presuffix, split_filename
+from nipype.utils.filemanip import split_filename
 
 from .. import config
 
@@ -94,8 +95,10 @@ class DSIStudioCreateSrc(DSIStudioCommandLine):
     _cmd = 'dsi_studio --action=src '
 
     def _pre_run_hook(self, runtime):
-        """As of QSIPrep > 0.17 DSI Studio changed from DIPY bvecs to FSL bvecs."""
+        """Convert DIPY-style bvals/bvecs to a DSI Studio b-table when needed.
 
+        As of QSIPrep > 0.17 DSI Studio changed from DIPY bvecs to FSL bvecs.
+        """
         # b_table files and dicom directories are ok
         if isdefined(self.inputs.input_b_table_file) or isdefined(self.inputs.input_dicom_dir):
             return runtime
@@ -138,52 +141,82 @@ class DSIStudioCreateSrc(DSIStudioCommandLine):
         return outputs
 
 
-class _DSIStudioQCOutputSpec(TraitedSpec):
-    qc_txt = File(exists=True, desc='Text file with QC measures')
+def _describe_exit(returncode):
+    """Render a subprocess status, naming the signal when there was one."""
+    if returncode is None:
+        return 'did not report an exit status'
+    if returncode < 0:
+        signum = -returncode
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = f'signal {signum}'
+        return f'was killed by {name}'
+    return f'exited with status {returncode}'
 
 
-class DSIStudioQC(SimpleInterface):
-    output_spec = _DSIStudioQCOutputSpec
+def _qc_output_problem(returncode, qc_txt):
+    """Say why DSI Studio produced no QC measurements, or return None.
 
-    def _run_interface(self, runtime):
-        # DSI Studio (0.12.2) action=qc has two modes, depending on whether the
-        # input is a file (src.gz|nii.gz)|(fib.gz) or a directory. For
-        # directories, the action will be run on a number of detected files
-        # (which *cannot* be symbolic links for some reason).
-        src_file = fname_presuffix(self.inputs.src_file, newpath=runtime.cwd)
-        cmd = ['dsi_studio', '--action=qc', '--source=' + src_file]
-        proc = Popen(
-            cmd,
-            cwd=runtime.cwd,
-            env=_get_dsi_studio_environment(),
-            stdout=PIPE,
-            stderr=PIPE,
+    DSI Studio can fail without saying so. It exits non-zero, or crashes on a
+    signal, or returns 0 having written an empty qc.txt. None of these was
+    checked, and the only symptom used to appear much later as ``IndexError:
+    list index out of range`` in ``load_src_qc_file``. A segfault on a DWI
+    series with extreme intensity outliers is one way to get here.
+
+    QC must not fail a run, so the caller logs this reason and the QC values
+    become n/a. The reason is also carried to SeriesQC, which puts it in the
+    HTML report.
+    """
+    status = _describe_exit(returncode)
+    if returncode != 0:
+        return f'DSI Studio {status}.'
+    if not op.exists(qc_txt):
+        return f'DSI Studio {status} but wrote no QC file.'
+    if op.getsize(qc_txt) == 0:
+        return (
+            f'DSI Studio {status} but wrote an empty QC file. It does this when it '
+            'cannot process the image at all, for example when the image has extreme '
+            'intensity outliers.'
         )
-        out, err = proc.communicate()
-        if out:
-            LOGGER.info(out.decode())
-        if err:
-            LOGGER.critical(err.decode())
-        self._results['qc_txt'] = op.join(runtime.cwd, 'qc.txt')
-        return runtime
+    return None
 
 
-class _DSIStudioSrcQCInputSpec(DSIStudioCommandLineInputSpec):
-    src_file = File(exists=True, copyfile=False, argstr='%s', desc='DSI Studio src[.gz] file')
+def _run_qc_action(source_file, cwd, qc_txt):
+    """Run DSI Studio's QC on one src or fib file and move its table to ``qc_txt``.
 
+    Returns why there are no measurements, or None. ``qc_txt`` exists either
+    way: an empty file reads as "no measurements" downstream.
+    """
+    cmd = ['dsi_studio', '--action=qc', '--source=' + source_file]
+    proc = Popen(
+        cmd,
+        cwd=cwd,
+        env=_get_dsi_studio_environment(),
+        stdout=PIPE,
+        stderr=PIPE,
+    )
+    out, err = proc.communicate()
+    if out:
+        LOGGER.info(out.decode())
+    if err:
+        LOGGER.critical(err.decode())
 
-class DSIStudioSrcQC(DSIStudioQC):
-    input_spec = _DSIStudioSrcQCInputSpec
-    ext = '.src.gz'
-
-
-class _DSIStudioFibQCInputSpec(DSIStudioCommandLineInputSpec):
-    src_file = File(exists=True, copyfile=False, argstr='%s', desc='DSI Studio fib[.gz] file')
-
-
-class DSIStudioFibQC(DSIStudioQC):
-    input_spec = _DSIStudioFibQCInputSpec
-    ext = '.fib.gz'
+    # DSI Studio names the table qc.txt for src and fib files alike
+    written = op.join(cwd, 'qc.txt')
+    problem = _qc_output_problem(proc.returncode, written)
+    if problem is not None:
+        LOGGER.warning(
+            'No DSI Studio QC measurements for %s; QC values will be n/a. %s Command: %s',
+            source_file,
+            problem,
+            ' '.join(cmd),
+        )
+    if op.exists(written):
+        os.replace(written, qc_txt)
+    else:
+        open(qc_txt, 'w').close()
+    return problem
 
 
 # Step 2 reonstruct ODFs: This is needed still in preprocessing because it's used for QC
@@ -276,9 +309,83 @@ class DSIStudioGQIReconstruction(DSIStudioCommandLine):
         return outputs
 
 
+class _DSIStudioQCInputSpec(BaseInterfaceInputSpec):
+    dwi_file = File(exists=True, mandatory=True, desc='a single 4D DWI series')
+    bval_file = File(exists=True, mandatory=True, desc='b-values of dwi_file')
+    bvec_file = File(exists=True, mandatory=True, desc='b-vectors of dwi_file')
+    bvec_convention = traits.Enum(
+        ('DIPY', 'FSL'),
+        usedefault=True,
+        desc='Convention used for bvecs. FSL assumes LAS+ no matter image orientation',
+    )
+    check_btable = traits.Enum(
+        (0, 1),
+        usedefault=True,
+        desc='Check if btable matches nifti orientation (not foolproof)',
+    )
+    num_threads = traits.Int(1, usedefault=True, nohash=True, desc='threads for the GQI fit')
+
+
+class _DSIStudioQCOutputSpec(TraitedSpec):
+    src_qc = File(exists=True, desc='QC measures of the src file')
+    fib_qc = File(exists=True, desc='QC measures of the GQI fit')
+    src_qc_warning = traits.Str(
+        desc='Why DSI Studio produced no src QC measurements. Undefined when it succeeded.'
+    )
+    fib_qc_warning = traits.Str(
+        desc='Why DSI Studio produced no fib QC measurements. Undefined when it succeeded.'
+    )
+
+
+class DSIStudioQC(SimpleInterface):
+    """Run DSI Studio's src and fib QC on a DWI series and keep only the measurements.
+
+    The src file and the GQI fit are made here and removed once their QC tables
+    are written. Nothing else reads them, and the fit with its ODFs is larger
+    than the series it was made from.
+    """
+
+    input_spec = _DSIStudioQCInputSpec
+    output_spec = _DSIStudioQCOutputSpec
+
+    def _run_interface(self, runtime):
+        create_src = DSIStudioCreateSrc(
+            input_nifti_file=self.inputs.dwi_file,
+            input_bvals_file=self.inputs.bval_file,
+            input_bvecs_file=self.inputs.bvec_file,
+            bvec_convention=self.inputs.bvec_convention,
+        )
+        create_src.resource_monitor = False
+        src_file = create_src.run(cwd=runtime.cwd).outputs.output_src
+        self._results['src_qc'] = op.join(runtime.cwd, 'src_qc.txt')
+        problem = _run_qc_action(src_file, runtime.cwd, self._results['src_qc'])
+        if problem is not None:
+            self._results['src_qc_warning'] = problem
+
+        fit_gqi = DSIStudioGQIReconstruction(
+            input_src_file=src_file,
+            thread_count=self.inputs.num_threads,
+            check_btable=self.inputs.check_btable,
+        )
+        fit_gqi.resource_monitor = False
+        fib_file = fit_gqi.run(cwd=runtime.cwd).outputs.output_fib
+        self._results['fib_qc'] = op.join(runtime.cwd, 'fib_qc.txt')
+        problem = _run_qc_action(fib_file, runtime.cwd, self._results['fib_qc'])
+        if problem is not None:
+            self._results['fib_qc_warning'] = problem
+
+        os.remove(fib_file)
+        os.remove(src_file)
+        return runtime
+
+
 class _DSIStudioQCMergeInputSpec(BaseInterfaceInputSpec):
     src_qc = File(exists=True, mandatory=True)
     fib_qc = File(exists=True, mandatory=True)
+    src_qc_warning = traits.Str(desc='why DSIStudioQC produced no src measurements')
+    fib_qc_warning = traits.Str(desc='why DSIStudioQC produced no fib measurements')
+    cs_dmri_qc = File(exists=True, desc="cs_dmri's one-row QC table (CsDmriQC)")
+    cs_dmri_qc_warning = traits.Str(desc='why CsDmriQC produced no measurements')
 
 
 class _DSIStudioQCMergeOutputSpec(TraitedSpec):
@@ -291,11 +398,36 @@ class DSIStudioMergeQC(SimpleInterface):
 
     def _run_interface(self, runtime):
         output_csv = runtime.cwd + '/merged_qc.csv'
-        src_qc = load_src_qc_file(self.inputs.src_qc)
-        fib_qc = load_fib_qc_file(self.inputs.fib_qc)
-        src_qc.update(fib_qc)
-        qc_df = pd.DataFrame(src_qc)
-        qc_df.to_csv(output_csv, index=False)
+
+        src_warning = _stage_warning(self.inputs.src_qc_warning, self.inputs.src_qc)
+        fib_warning = _stage_warning(self.inputs.fib_qc_warning, self.inputs.fib_qc)
+
+        # A stage with a warning is n/a even if its file holds something: after
+        # a crash, whatever DSI Studio wrote cannot be trusted to be complete.
+        merged = (
+            _missing_qc(SRC_QC_MEASURES) if src_warning else load_src_qc_file(self.inputs.src_qc)
+        )
+        merged.update(
+            _missing_qc(FIB_QC_MEASURES) if fib_warning else load_fib_qc_file(self.inputs.fib_qc)
+        )
+
+        messages = [
+            f'{kind} QC: {warning}'
+            for kind, warning in (('SRC', src_warning), ('FIB', fib_warning))
+            if warning
+        ]
+        for message in messages:
+            LOGGER.warning('DSI Studio QC values will be n/a. %s', message)
+
+        if isdefined(self.inputs.cs_dmri_qc):
+            _add_cs_dmri_qc(merged, self.inputs.cs_dmri_qc)
+            if isdefined(self.inputs.cs_dmri_qc_warning) and self.inputs.cs_dmri_qc_warning:
+                messages.append(self.inputs.cs_dmri_qc_warning)
+        # Always present, empty when QC succeeded, so the column set never
+        # varies. SeriesQC removes it from image_qc.tsv and reports it instead.
+        merged[QC_WARNINGS_COLUMN] = [' '.join(messages)]
+
+        pd.DataFrame(merged).to_csv(output_csv, index=False)
         self._results['qc_file'] = output_csv
         return runtime
 
@@ -327,9 +459,75 @@ class DSIStudioBTable(SimpleInterface):
         return runtime
 
 
+#: Column of merged_qc.csv that carries why a QC stage has no measurements.
+#: Empty when QC succeeded. SeriesQC turns it into an HTML report warning.
+QC_WARNINGS_COLUMN = 'qc_warnings'
+
+#: The measures load_src_qc_file returns, in order. A QC stage that failed
+#: returns the same keys with NaN values, so every run's image_qc.tsv has the
+#: same columns and the tables still line up across subjects.
+SRC_QC_MEASURES = (
+    'dimension_x',
+    'dimension_y',
+    'dimension_z',
+    'voxel_size_x',
+    'voxel_size_y',
+    'voxel_size_z',
+    'max_b',
+    'neighbor_corr',
+    'masked_neighbor_corr',
+    'dwi_contrast',
+    'num_bad_slices',
+    'num_directions',
+)
+FIB_QC_MEASURES = ('coherence_index',)
+
+
+def _add_cs_dmri_qc(merged, cs_dmri_qc):
+    """Append cs_dmri's measures to a merged DSI Studio QC row.
+
+    Both report the image dimensions, voxel size and maximum b-value under the
+    same names. DSI Studio's values are kept; cs_dmri's fill them only where
+    DSI Studio produced none.
+    """
+    row = pd.read_csv(cs_dmri_qc).to_dict(orient='records')[0]
+    for name, value in row.items():
+        if name in merged and not pd.isna(merged[name][0]):
+            continue
+        merged[name] = [value]
+
+
+def _qc_problem(lines):
+    """Say why a DSI Studio qc.txt holds no measurements, or return None.
+
+    A well-formed file has a header and one data row. Anything shorter used
+    to surface as ``IndexError: list index out of range``.
+    """
+    if len(lines) >= 2 and lines[1].strip():
+        return None
+    if not lines:
+        return 'The QC file is empty.'
+    return 'The QC file holds only a header.'
+
+
+def _missing_qc(measures, prefix=''):
+    """Return the n/a row for a QC stage that produced no measurements."""
+    return {prefix + name: [np.nan] for name in measures}
+
+
+def _stage_warning(upstream, qc_file):
+    """Explain why a QC stage has no measurements, preferring the reason DSIStudioQC gave."""
+    if isdefined(upstream) and upstream:
+        return upstream
+    with open(qc_file) as fobj:
+        return _qc_problem(fobj.readlines())
+
+
 def load_src_qc_file(fname, prefix=''):
     with open(fname) as qc_file:
         qc_data = qc_file.readlines()
+    if _qc_problem(qc_data) is not None:
+        return _missing_qc(SRC_QC_MEASURES, prefix)
     data = qc_data[1]
     parts = data.strip().split('\t')
     dwi_contrast = np.nan
@@ -341,7 +539,10 @@ def load_src_qc_file(fname, prefix=''):
     elif len(parts) == 9:
         _, dims, voxel_size, dirs, max_b, dwi_contrast, ndc, ndc_masked, bad_slices = parts
     else:
-        raise Exception('Unknown QC File format')
+        raise ValueError(
+            f'Unrecognized DSI Studio QC row in {fname}: expected 7, 8 or 9 '
+            f'tab-separated fields, got {len(parts)}: {data.strip()!r}'
+        )
 
     voxelsx, voxelsy, voxelsz = map(float, voxel_size.strip().split())
     dimx, dimy, dimz = map(float, dims.strip().split())
@@ -351,27 +552,29 @@ def load_src_qc_file(fname, prefix=''):
     n_bad_slices = float(bad_slices)
     ndc_masked = float(ndc_masked)
     dwi_contrast = float(dwi_contrast)
-    data = {
-        prefix + 'dimension_x': [dimx],
-        prefix + 'dimension_y': [dimy],
-        prefix + 'dimension_z': [dimz],
-        prefix + 'voxel_size_x': [voxelsx],
-        prefix + 'voxel_size_y': [voxelsy],
-        prefix + 'voxel_size_z': [voxelsz],
-        prefix + 'max_b': [max_b],
-        prefix + 'neighbor_corr': [dwi_corr],
-        prefix + 'masked_neighbor_corr': [ndc_masked],
-        prefix + 'dwi_contrast': [dwi_contrast],
-        prefix + 'num_bad_slices': [n_bad_slices],
-        prefix + 'num_directions': [n_dirs],
-    }
-    return data
+    values = (
+        dimx,
+        dimy,
+        dimz,
+        voxelsx,
+        voxelsy,
+        voxelsz,
+        max_b,
+        dwi_corr,
+        ndc_masked,
+        dwi_contrast,
+        n_bad_slices,
+        n_dirs,
+    )
+    return {prefix + name: [value] for name, value in zip(SRC_QC_MEASURES, values, strict=True)}
 
 
 def load_fib_qc_file(fname):
     with open(fname) as fibqc_f:
-        lines = [line.strip().split() for line in fibqc_f]
-    return {'coherence_index': [float(lines[1][-1])]}
+        lines = fibqc_f.readlines()
+    if _qc_problem(lines) is not None:
+        return _missing_qc(FIB_QC_MEASURES)
+    return {'coherence_index': [float(lines[1].strip().split()[-1])]}
 
 
 def btable_from_bvals_bvecs(bval_file, bvec_file, output_file):

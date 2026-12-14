@@ -1,6 +1,7 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
+"""Susceptibility distortion correction workflows using DRBUDDI.
+
 .. _sdc_drbuddi :
 
 Correcting Susceptibility Distortion with DRBUDDI
@@ -30,12 +31,20 @@ from ...interfaces.tortoise import (
     generate_drbuddi_boilerplate,
     sloppy_epi_working_res,
 )
+from ..dwi.registration import init_structural_to_b0_alignment_wf
 
 DEFAULT_MEMORY_MIN_GB = 0.01
 
+# Seeding DRBUDDI from a GRE fieldmap that also lists a PEPOLAR unit is disabled
+# for now: it did not perform well. The code path is kept (and unit-tested by
+# patching this flag) so the method can be revisited. While it is False, a GRE
+# fieldmap listed alongside a PEPOLAR correction goes unused, and DRBUDDI starts
+# from identity.
+GRE_SEEDS_DRBUDDI = False
+
 
 def _synth_shell_kwargs(bval, ndirs):
-    """DRBUDDI shell-synthesis kwargs, or empty when the opt-in is off.
+    """Return DRBUDDI shell-synthesis kwargs, or an empty dict when the opt-in is off.
 
     Returned as kwargs rather than passed as 0 so that a stock (unpatched)
     TORTOISE, which does not know --DRBUDDI_synth_shell_bval, is unaffected
@@ -46,57 +55,107 @@ def _synth_shell_kwargs(bval, ndirs):
     return {'synth_shell_bval': float(bval), 'synth_shell_ndirs': int(ndirs)}
 
 
+def _negate_displacement_field(in_file):
+    """Negate every vector of an ITK displacement field.
+
+    The blip-down ("-" polarity) susceptibility distortion is the opposite of
+    blip-up, so DRBUDDI's initial down field is the negation of the up field.
+    The vectors live in the same world frame, so a plain element-wise negation
+    flips the polarity; the NIFTI_INTENT_VECTOR intent is preserved (TORTOISE
+    and ANTs read it as zeros without it).
+    """
+    import os
+
+    import nibabel as nb
+    import numpy as np
+
+    img = nb.load(in_file)
+    neg = nb.Nifti1Image(
+        (np.asanyarray(img.dataobj) * -1.0).astype('float32'), img.affine, img.header
+    )
+    neg.header.set_intent('vector')
+    out_file = os.path.abspath('initial_moving_transform.nii.gz')
+    neg.to_filename(out_file)
+    return out_file
+
+
+def seeds_from_gre(unit):
+    """Check whether DRBUDDI starts from ``unit``'s GRE candidate.
+
+    This is the case for any PEPOLAR unit that a GRE fieldmap also lists, except
+    when DRBUDDI only refines TOPUP's correction, which a full GRE warp would
+    duplicate. Always False while :data:`GRE_SEEDS_DRBUDDI` is off.
+    """
+    return (
+        GRE_SEEDS_DRBUDDI
+        and unit.is_pepolar
+        and unit.gre_init_estimation is not None
+        and unit.run.stage_with('topup') is None
+    )
+
+
 def init_drbuddi_wf(
-    scan_groups,
+    unit,
     t2w_sdc,
     use_cuda=False,
     synth_shell_bval=None,
     synth_shell_ndirs=30,
+    initialize_from_field=False,
 ):
-    """
+    """Build a workflow that corrects susceptibility distortion with DRBUDDI.
+
     This workflow implements the heuristics to choose a
     :abbr:`SDC (susceptibility distortion correction)` strategy.
-
 
     .. workflow::
         :graph2use: orig
         :simple_form: yes
 
         from qsiprep.workflows.fieldmap import init_drbuddi_wf
-        scan_groups = {
-            'dwi_series': [
-                'data/tinytensor/sub-tinytensors/dwi/sub-tinytensors_dir-AP_dwi.nii.gz'],
-        'dwi_series_pedir': 'j',
-        'fieldmap_info': {
-            'suffix': 'rpe_series',
-            'rpe_series': [
-                'data/tinytensor/sub-tinytensors/dwi/sub-tinytensors_dir-PA_dwi.nii.gz'],
-            'epi': [
-                'data/tinytensor/sub-tinytensors/fmap/sub-tinytensors_dir-AP_epi.nii.gz',
-                'data/tinytensor/sub-tinytensors/fmap/sub-tinytensors_dir-PA_epi.nii.gz']},
-        'concatenated_bids_name': 'sub-tinytensors'}
-
-
+        from qsiprep.tests.preproc_factory import make_preproc_unit
+        from qsiplan.models import CorrectionMethod
+        ap = 'data/tinytensor/sub-tinytensors/dwi/sub-tinytensors_dir-AP_dwi.nii.gz'
+        pa = 'data/tinytensor/sub-tinytensors/dwi/sub-tinytensors_dir-PA_dwi.nii.gz'
         wf = init_drbuddi_wf(
-            scan_groups=scan_groups
+            make_preproc_unit(
+                [ap, pa],
+                method=CorrectionMethod.PEPOLAR,
+                pe_dirs={ap: 'j', pa: 'j-'},
+            ),
+            t2w_sdc=False,
         )
 
     Parameters
     ----------
-    scan_groups : dict of distortion groupings
-        Inputs configuration for distortion correction
-    use_cuda : :obj:`bool`
+    unit : :class:`~qsiplan.adapters.PreprocUnit`
+        The reverse-PE DWI series (and any epi fieldmaps) to correct
+    t2w_sdc : bool
+        Should a T2w image be included in the DRBUDDI run?
+    use_cuda : bool, optional
         Run ``DRBUDDI_cuda`` instead of ``DRBUDDI``. The GPU must be exposed to
         the container. Results differ from the CPU build, so this is not purely
         a speed knob. Callers pass ``gpu_enabled('drbuddi')``, which is driven by
         ``--gpu`` (with ``"use_cuda"`` in ``--diffprep-config`` as a legacy
         fallback).
-    t2w_sdc : bool
-        Should a T2w image be included in the DRBUDDI run?
+    synth_shell_bval : float or None, optional
+        b-value of a single shell that TORTOISE synthesizes as DRBUDDI's
+        registration target. None or a value <= 0 disables shell synthesis
+        (the default), which keeps compatibility with an unpatched TORTOISE.
+    synth_shell_ndirs : int, optional
+        Number of directions in the synthesized shell. Only used when
+        ``synth_shell_bval`` enables shell synthesis.
+    initialize_from_field : bool, optional
+        Seed DRBUDDI's diffeomorphic search from an external displacement field
+        (e.g. a GRE-fieldmap-derived warp) supplied on ``inputnode.initial_field``.
+        The field becomes the initial up (blip-up) transform and its negation the
+        initial down transform.
 
 
     Inputs
     ------
+    initial_field
+        (only when ``initialize_from_field``) an ITK displacement field in the
+        pre-SDC b=0 world frame that corrects the blip-up ("+" polarity) b=0.
     dwi_file : str
         Path to a motion/eddy corrected DWI file (in LPS+)
     bval_file : str
@@ -109,6 +168,10 @@ def init_drbuddi_wf(
         T1w image, brain-masked
     t2_brain
         T2w image, brain masked
+    b0_ref
+        Pre-SDC b=0 reference in the frame ``dwi_files`` are in. The T2w is
+        pre-aligned to it (antsAI rotation search) before reaching DRBUDDI,
+        whose internal rigid registration cannot recover large rotations.
 
     Outputs
     -------
@@ -121,7 +184,6 @@ def init_drbuddi_wf(
         in dwi_file
 
     """
-
     workflow = Workflow(name='drbuddi_sdc_wf')
     inputnode = pe.Node(
         niu.IdentityInterface(
@@ -133,6 +195,8 @@ def init_drbuddi_wf(
                 't1_brain',
                 't1_wm_seg',
                 't2w_unfatsat',
+                'b0_ref',
+                'initial_field',
             ]
         ),
         name='inputnode',
@@ -163,52 +227,71 @@ def init_drbuddi_wf(
         name='outputnode',
     )
 
-    fieldmap_info = scan_groups['fieldmap_info']
-    if fieldmap_info['suffix'] not in ('epi', 'rpe_series', 'dwi'):
-        raise Exception('DRBUDDI workflow requires epi, rpe_series or dwi fieldmaps')
+    if not unit.is_pepolar:
+        raise Exception('DRBUDDI workflow requires a PEPOLAR fieldmap')
+
+    # The interfaces still discriminate on this legacy string:
+    # reverse-PE *series* vs a dedicated epi b=0.
+    fieldmap_type = unit.pepolar_fieldmap_type
+    epi_fmaps = list(unit.minus_files) if unit.has_bidirectional_dwi else list(unit.extra_b0)
 
     workflow.__desc__ = generate_drbuddi_boilerplate(
-        fieldmap_type=fieldmap_info['suffix'],
+        fieldmap_type=fieldmap_type,
         t2w_sdc=t2w_sdc,
-        with_topup='topup' in config.workflow.pepolar_method.lower(),
+        with_topup=unit.run.stage_with('topup') is not None,
+        initialized=initialize_from_field,
     )
 
-    outputnode.inputs.method = (
-        f'PEB/PEPOLAR (phase-encoding based / PE-POLARity): {fieldmap_info["suffix"]}'
-    )
+    outputnode.inputs.method = f'PEB/PEPOLAR (phase-encoding based / PE-POLARity): {fieldmap_type}'
+    if initialize_from_field:
+        outputnode.inputs.method += ' (GRE-initialized)'
 
     gather_drbuddi_inputs = pe.Node(
         GatherDRBUDDIInputs(
-            dwi_series_pedir=scan_groups['dwi_series_pedir'],
-            epi_fmaps=fieldmap_info[fieldmap_info['suffix']],
+            dwi_series_pedir=unit.pe_dir,
+            epi_fmaps=epi_fmaps,
             b0_threshold=config.workflow.b0_threshold,
-            raw_image_sdc=True,
-            fieldmap_type=fieldmap_info['suffix'],
+            fieldmap_type=fieldmap_type,
+            # Model-derived metadata so the up/down blip split skips sidecar reads.
+            sidecars=unit.sidecar_overrides(),
         ),
         name='gather_drbuddi_inputs',
     )
 
     drbuddi = pe.Node(
         DRBUDDI(
-            fieldmap_type=fieldmap_info['suffix'],
+            fieldmap_type=fieldmap_type,
             num_threads=config.nipype.omp_nthreads,
             sloppy=config.execution.sloppy,
             **sloppy_epi_working_res(),
             **_synth_shell_kwargs(synth_shell_bval, synth_shell_ndirs),
             use_cuda=use_cuda,
-            # NOTE: --DRBUDDI_start_with_diffeomorphic_for_rigid_reg and
-            # --DRBUDDI_disable_initial_rigid look like natural companions to
-            # ``sloppy``, but both are commented out of TORTOISE's parser:
-            # DRBUDDI prints "Unknown command line parameter", exits 0 (which
-            # nipype reads as success), and the run dies later on missing
-            # outputs. Neither flag is safe to send.
+            # The blip-up and blip-down b=0s reach DRBUDDI in separate frames
+            # (each series is motion-corrected on its own), so its up/down
+            # rigid stays on even though the structural is pre-aligned.
         ),
         name='drbuddi',
         n_procs=config.nipype.omp_nthreads,
     )
 
+    if initialize_from_field:
+        drbuddi.inputs.keep_initial_transform_fixed = True
+        negate_initial_field = pe.Node(
+            niu.Function(
+                input_names=['in_file'],
+                output_names=['out_file'],
+                function=_negate_displacement_field,
+            ),
+            name='negate_initial_field',
+        )
+        workflow.connect([
+            (inputnode, drbuddi, [('initial_field', 'initial_fixed_transform')]),
+            (inputnode, negate_initial_field, [('initial_field', 'in_file')]),
+            (negate_initial_field, drbuddi, [('out_file', 'initial_moving_transform')]),
+        ])  # fmt:skip
+
     aggregate_drbuddi = pe.Node(
-        DRBUDDIAggregateOutputs(fieldmap_type=fieldmap_info['suffix']), name='aggregate_drbuddi'
+        DRBUDDIAggregateOutputs(fieldmap_type=fieldmap_type), name='aggregate_drbuddi'
     )
 
     workflow.connect([
@@ -225,7 +308,6 @@ def init_drbuddi_wf(
             ('blip_up_bmat', 'blip_up_bmat'),
             ('blip_down_image', 'blip_down_image'),
             ('blip_down_bmat', 'blip_down_bmat')]),
-        (inputnode, drbuddi, [('t2w_unfatsat', 'structural_image')]),
         (drbuddi, outputnode, [
             ('blip_down_b0', 'b0_down_image'),
             ('blip_up_b0', 'b0_up_image'),
@@ -261,5 +343,17 @@ def init_drbuddi_wf(
             ('b0_ref', 'b0_ref'),
         ]),
     ])  # fmt:skip
+
+    if t2w_sdc:
+        t2w_to_b0_wf = init_structural_to_b0_alignment_wf(name='t2w_to_b0_wf')
+        workflow.connect([
+            (inputnode, t2w_to_b0_wf, [
+                ('t2w_unfatsat', 'inputnode.structural_image'),
+                ('b0_ref', 'inputnode.b0_ref'),
+            ]),
+            (t2w_to_b0_wf, drbuddi, [
+                ('outputnode.structural_aligned', 'structural_image'),
+            ]),
+        ])  # fmt:skip
 
     return workflow

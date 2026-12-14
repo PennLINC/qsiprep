@@ -1,8 +1,6 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-Interfaces for handling BIDS-like neuroimaging structures
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+"""Interfaces for handling BIDS-like neuroimaging structures.
 
 Fetch some example data:
 
@@ -24,7 +22,9 @@ import re
 from json import dump, loads
 from shutil import copyfileobj
 
+import nibabel as nb
 from bids.layout import Config
+from isal.igzip import IGzipFile
 from nipype import logging
 from nipype.interfaces.base import (
     BaseInterfaceInputSpec,
@@ -38,14 +38,49 @@ from nipype.interfaces.base import (
     traits,
 )
 from nipype.utils.filemanip import copyfile, fname_presuffix
+from niworkflows.interfaces import bids as niworkflows_bids
 from niworkflows.interfaces.bids import DerivativesDataSink as BaseDerivativesDataSink
 from niworkflows.interfaces.bids import _DerivativesDataSinkInputSpec
 
 from qsiprep.data import load as load_data
 
 LOGGER = logging.getLogger('nipype.interface')
+
+
+def write_nifti_isal(fname, header, data):
+    """Write a NIfTI image as niworkflows does, compressing with ISA-L.
+
+    niworkflows' DerivativesDataSink writes every image it rewrites through
+    ``unsafe_write_nifti_header_and_data``, which compresses with zlib at level
+    9. ISA-L writes the same gzip format at nearly the same size, an order of
+    magnitude faster. As in niworkflows, the gzip header holds no file name or
+    modification time, so the output is deterministic.
+
+    Parameters
+    ----------
+    fname : str or os.PathLike
+        Output file; compressed when it ends in ``.gz``.
+    header : nibabel.Nifti1Header
+        Header to write, with the data type and offset of ``data``.
+    data : array-like
+        Image data in Fortran order.
+    """
+    compress = str(fname).endswith('.gz')
+    with open(fname, 'wb') as fobj:
+        if compress:
+            fobj = IGzipFile('', 'wb', fileobj=fobj, mtime=0)
+        header.write_to(fobj)
+        nb.volumeutils.array_to_file(
+            data, fobj, header.get_data_dtype(), offset=header.get_data_offset()
+        )
+        if compress:
+            fobj.close()
+
+
+niworkflows_bids.unsafe_write_nifti_header_and_data = write_nifti_isal
+
 BIDS_NAME = re.compile(
-    r'^(.*\/)?(?P<subject_id>sub-[a-zA-Z0-9]+)(_(?P<session_id>ses-[a-zA-Z0-9]+))?'
+    r'^(.*\/)?(?P<subject_id>sub-[a-zA-Z0-9]+)(_(?P<session_label>ses-[a-zA-Z0-9]+))?'
     '(_(?P<task_id>task-[a-zA-Z0-9]+))?(_(?P<acq_id>acq-[a-zA-Z0-9]+))?'
     '(_(?P<space_id>space-[a-zA-Z0-9]+))?'
     '(_(?P<rec_id>rec-[a-zA-Z0-9]+))?(_(?P<run_id>run-[a-zA-Z0-9]+))?'
@@ -67,7 +102,7 @@ config_entities = frozenset({e['name'] for e in merged_entities})
 def get_bids_params(fullpath):
     bids_patterns = [
         r'^(.*/)?(?P<subject_id>sub-[a-zA-Z0-9]+)',
-        '^.*_(?P<session_id>ses-[a-zA-Z0-9]+)',
+        '^.*_(?P<session_label>ses-[a-zA-Z0-9]+)',
         '^.*_(?P<task_id>task-[a-zA-Z0-9]+)',
         '^.*_(?P<acq_id>acq-[a-zA-Z0-9]+)',
         '^.*_(?P<space_id>space-[a-zA-Z0-9]+)',
@@ -77,7 +112,7 @@ def get_bids_params(fullpath):
     ]
     matches = {
         'subject_id': None,
-        'session_id': None,
+        'session_label': None,
         'task_id': None,
         'dir_id': None,
         'acq_id': None,
@@ -103,7 +138,7 @@ class BIDSInfoInputSpec(BaseInterfaceInputSpec):
 
 class BIDSInfoOutputSpec(TraitedSpec):
     subject_id = traits.Str()
-    session_id = traits.Str()
+    session_label = traits.Str()
     task_id = traits.Str()
     acq_id = traits.Str()
     rec_id = traits.Str()
@@ -111,12 +146,10 @@ class BIDSInfoOutputSpec(TraitedSpec):
 
 
 class BIDSInfo(SimpleInterface):
-    """
-    Extract metadata from a BIDS-conforming filename
+    """Extract metadata from a BIDS-conforming filename.
 
     This interface uses only the basename, not the path, to determine the
     subject, session, task, run, acquisition or reconstruction.
-
     """
 
     input_spec = BIDSInfoInputSpec
@@ -144,12 +177,13 @@ class BIDSDataGrabberOutputSpec(TraitedSpec):
 
 
 class BIDSDataGrabber(SimpleInterface):
-    """
-    Collect files from a BIDS directory structure
+    """Collect files from a BIDS directory structure.
 
+    Examples
+    --------
     >>> from qsiprep.interfaces import BIDSDataGrabber
     >>> from qsiprep.utils.bids import collect_data
-    >>> bids_src = BIDSDataGrabber(anat_only=False)
+    >>> bids_src = BIDSDataGrabber(anatomical_contrast='T1w')
     >>> bids_src.inputs.subject_data = collect_data('ds114', '01')[0]
     >>> bids_src.inputs.subject_id = 'ds114'
     >>> res = bids_src.run()
@@ -161,15 +195,11 @@ class BIDSDataGrabber(SimpleInterface):
 
     input_spec = BIDSDataGrabberInputSpec
     output_spec = BIDSDataGrabberOutputSpec
-    _require_funcs = True
 
     def __init__(self, *args, **kwargs):
-        anat_only = kwargs.pop('anat_only')
         anatomical_contrast = kwargs.pop('anatomical_contrast')
         self._anatomical_contrast = anatomical_contrast
         super().__init__(*args, **kwargs)
-        if anat_only is not None:
-            self._require_funcs = not anat_only
         self._no_anat_necessary = anatomical_contrast == 'none'
 
     def _run_interface(self, runtime):
@@ -207,11 +237,6 @@ class BIDSDataGrabber(SimpleInterface):
                 )
             else:
                 raise FileNotFoundError(message)
-
-        if self._no_anat_necessary and not bids_dict['dwi']:
-            raise FileNotFoundError(
-                f'No DWI images found for subject sub-{self.inputs.subject_id}'
-            )
 
         for imtype in ['fmap', 'roi', 'dwi']:
             if not bids_dict[imtype]:
@@ -253,6 +278,11 @@ class DerivativesMaybeDataSink(DerivativesDataSink):
 
 class _DerivativesSidecarInputSpec(BaseInterfaceInputSpec):
     sidecar_data = traits.Dict()
+    # Anything only a running node can know -- the voxel size a res-native* grid
+    # turned out to be, say. Merged over sidecar_data rather than attached to a
+    # DerivativesDataSink, because niworkflows would then write it to the same
+    # <stem>.json this node writes and one would silently overwrite the other.
+    extra_data = traits.Dict()
     source_file = File()
 
 
@@ -268,8 +298,11 @@ class DerivativesSidecar(SimpleInterface):
         json_fname = fname_presuffix(
             self.inputs.source_file, use_ext=False, suffix='.json', newpath=runtime.cwd
         )
+        sidecar_data = dict(self.inputs.sidecar_data)
+        if isdefined(self.inputs.extra_data):
+            sidecar_data.update(self.inputs.extra_data)
         with open(json_fname, 'w') as jsonf:
-            dump(self.inputs.sidecar_data, jsonf, sort_keys=True, indent=4)
+            dump(sidecar_data, jsonf, sort_keys=True, indent=4)
         self._results['derivatives_json'] = json_fname
         return runtime
 

@@ -18,11 +18,11 @@ from nipype.interfaces.base import (
     isdefined,
     traits,
 )
-from nipype.utils.filemanip import fname_presuffix
+from nipype.utils.filemanip import fname_presuffix, split_filename
 
 from ..utils.misc import safe_unit_vector
-from ..workflows.dwi.util import _get_concatenated_bids_name
 from .epi_fmap import get_distortion_grouping
+from .nilearn import concat_imgs_on_first_grid
 
 LOGGER = logging.getLogger('nipype.workflow')
 MAX_COMBINED_SCANS = 100
@@ -50,6 +50,15 @@ class MergeDWIsInputSpec(BaseInterfaceInputSpec):
         File(exists=True), mandatory=False, desc='list of carpetplot_data files'
     )
     scan_metadata = traits.Dict(desc='Dict of metadata for the to-be-combined scans')
+    original_bvec_files = InputMultiObject(
+        File(exists=True),
+        mandatory=False,
+        desc='list of original (pre-HMC) bvec files, used for the merged raw-QC gradients',
+    )
+    merged_prefix = traits.Str(
+        desc='name stem for the merged working files (the caller knows the '
+        'output name; without it the first input file names them)'
+    )
 
 
 class MergeDWIsOutputSpec(TraitedSpec):
@@ -102,10 +111,21 @@ class MergeDWIs(SimpleInterface):
             self.inputs.bids_dwi_files, to_concat, b0_means, corrections
         )
 
-        # Collect the confounds
+        # Collect the confounds. These may be comma-separated denoising confounds
+        # (merge.py) or the tab-separated per-unit motion confounds fed by the
+        # distortion-group merge, so pick the separator from the extension.
         if isdefined(self.inputs.denoising_confounds):
-            confounds = [pd.read_csv(fname) for fname in self.inputs.denoising_confounds]
+            confounds = [
+                pd.read_csv(fname, sep='\t' if str(fname).endswith('.tsv') else ',')
+                for fname in self.inputs.denoising_confounds
+            ]
             _confounds_df = pd.concat(confounds, axis=0, ignore_index=True)
+            if 'series_b0_correction' in _confounds_df:
+                # Inputs harmonized by an earlier merge: record the total scale
+                provenance_df['series_b0_correction'] = _total_b0_correction(
+                    provenance_df['series_b0_correction'],
+                    _confounds_df['series_b0_correction'],
+                )
             confounds_df = pd.concat([provenance_df, _confounds_df], axis=1, ignore_index=False)
         else:
             confounds_df = provenance_df
@@ -121,8 +141,10 @@ class MergeDWIs(SimpleInterface):
 
         # Concatenate the gradient information
         if num_dwis > 1:
-            merged_output = _get_concatenated_bids_name(
-                {'dwi_series': self.inputs.dwi_files, 'fieldmap_info': {'suffix': None}}
+            merged_output = (
+                self.inputs.merged_prefix
+                if isdefined(self.inputs.merged_prefix)
+                else split_filename(self.inputs.dwi_files[0])[1]
             )
             merged_fname = op.join(runtime.cwd, merged_output + '_merged.nii.gz')
             out_bval = fname_presuffix(
@@ -161,10 +183,36 @@ class MergeDWIs(SimpleInterface):
         combine_bvals(bvals, output_file=out_bval)
         combine_bvecs(bvecs, output_file=out_bvec)
         # Concatenate into a single file
-        merged_nii = concat_imgs(to_concat, auto_resample=True)
+        merged_nii = concat_imgs_on_first_grid(to_concat)
         # Remove any negative values introduced during interpolation (if it occurs)
         pos_merged_nii = math_img('np.clip(img, 0, None)', img=merged_nii)
         pos_merged_nii.to_filename(merged_fname)
+
+        # init_distortion_group_merge_wf (and only it) merges already-corrected units and
+        # feeds these to a b=0 masking step and the pre-correction QC. The intra-unit merges
+        # in merge.py / pre_hmc.py leave raw_concatenated_files unset, so they are untouched.
+        if isdefined(self.inputs.raw_concatenated_files) and self.inputs.raw_concatenated_files:
+            # b=0 reference of the merged series (mirrors ExtractB0s in init_dwi_finalize_wf)
+            b0_indices = np.flatnonzero(all_bvals < self.inputs.b0_threshold)
+            if b0_indices.size == 0:
+                b0_indices = np.array([0])
+            b0_imgs = index_img(pos_merged_nii, b0_indices)
+            merged_b0_ref = math_img('img.mean(3)', img=b0_imgs) if b0_imgs.ndim == 4 else b0_imgs
+            merged_b0_fname = op.join(runtime.cwd, 'merged_b0ref.nii.gz')
+            merged_b0_ref.to_filename(merged_b0_fname)
+            self._results['merged_b0_ref'] = merged_b0_fname
+
+            # Merged raw series and its original gradient directions, for the pre-correction QC
+            merged_raw_fname = op.join(runtime.cwd, 'merged_raw.nii.gz')
+            concat_imgs_on_first_grid(self.inputs.raw_concatenated_files).to_filename(
+                merged_raw_fname
+            )
+            self._results['merged_raw_dwi'] = merged_raw_fname
+            if isdefined(self.inputs.original_bvec_files):
+                self._results['merged_raw_bvec'] = combine_bvecs(
+                    self.inputs.original_bvec_files,
+                    output_file=op.join(runtime.cwd, 'merged_raw.bvec'),
+                )
 
         return runtime
 
@@ -176,18 +224,18 @@ def combine_metadata(scan_list, metadata_dict, merge_method='first'):
 
     Parameters
     ----------
-    scan_list: list
+    scan_list : list
         List of BIDS inputs in the order in which they'll be concatenated
-    medadata_dict: dict
+    metadata_dict : dict
         Mapping keys (values in ``scan_list``) to BIDS metadata dictionaries
-    merge_method: str
+    merge_method : str, optional
         How to combine the metadata when multiple scans are being concatenated.
         If "first" the metadata from the first scan is selected. Someday other
         methods like "average" may be added.
 
     Returns
     -------
-    metadata: dict
+    metadata : dict
         A BIDS metadata dictionary
 
     """
@@ -422,7 +470,10 @@ def find_image_pairs(original_bvecs, bvals, assignments):
 
 
 def angle_between(v1, v2):
-    """Returns the angle in degrees between vectors 'v1' and 'v2'::
+    """Return the angle in degrees between vectors 'v1' and 'v2'.
+
+    Examples
+    --------
     >>> angle_between((1, 0, 0), (0, 1, 0))
     90.0
     >>> angle_between((1, 0, 0), (1, 0, 0))
@@ -445,7 +496,7 @@ def average_image_pairs(
     carpetplots,
     verbose=False,
 ):
-    """Create 4D series of averaged images, gradients, and confounds"""
+    """Create 4D series of averaged images, gradients, and confounds."""
     averaged_images = []
     new_bvecs = []
     confounds = pd.concat([pd.read_csv(fname, delimiter='\t') for fname in confounds_tsvs])
@@ -453,7 +504,7 @@ def average_image_pairs(
     merged_bvals = []
 
     # Load the raw concatenated images for qc
-    raw_concatenated_img = concat_imgs(raw_concatenated_files)
+    raw_concatenated_img = concat_imgs_on_first_grid(raw_concatenated_files)
     raw_averaged_images = []
 
     confounds1_rename = {col: col + '_1' for col in confounds.columns}
@@ -526,14 +577,14 @@ def average_image_pairs(
 
 
 def get_worst(values1, values2):
-    """finds the highest magnitude value per index in values1, values2"""
+    """Find the highest magnitude value per index in values1, values2."""
     values = np.column_stack([values1, values2])
     highest_index = np.argmax(np.abs(values), axis=1)
     return values[np.arange(values.shape[0]), highest_index]
 
 
 def average_carpetplots(carpet_list, image_pairs):
-    """Averages carpetplot data for display when pe pairs are averaged.
+    """Average carpetplot data for display when pe pairs are averaged.
 
     Reminder: incoming data is a dict of
     {"carpetplot": [[one image's slice scores],
@@ -652,7 +703,7 @@ def combine_bvecs(bvecs, output_file='restacked.bvec'):
 
 
 def get_nvols(img):
-    """Returns the number of volumes in a 3/4D nifti file."""
+    """Return the number of volumes in a 3/4D nifti file."""
     shape = img.shape
     if len(shape) < 4:
         return 1
@@ -664,23 +715,23 @@ def harmonize_b0s(dwi_files, bvals, b0_threshold, do_harmonization):
 
     Parameters
     ----------
-    dwi_files: list of str
+    dwi_files : list of str
         List of paths to dwi Nifti files that will be concatenated
-    bvals: list of str
+    bvals : list of str
         List of paths to bval files corresponding to the files in ``dwi_files``
-    b0_threshold: int
+    b0_threshold : int
         maximum b values for an image to be considered a b=0
-    do_harmonization: bool
+    do_harmonization : bool
         Apply a correction to each image so that their mean b=0 images are equal
 
     Returns
     -------
-    to_concat: list of NiftiImage objects
+    to_concat : list of NiftiImage objects
         List of NiftiImage objects to be concatenated. May have been harmonized.
         Same length as the input ``dwi_files``.
-    b0_means: list of floats
+    b0_means : list of float
         The mean b=0 intensity of each dwi series. Same length as the input ``dwi_files``.
-    corrections: list of floats
+    corrections : list of float
         The correction that would be applied to each image to harmonize their b=0's.
         Same length as the input ``dwi_files``.
         If ``do_harmonization`` is False, this will be a list of ones.
@@ -691,7 +742,15 @@ def harmonize_b0s(dwi_files, bvals, b0_threshold, do_harmonization):
     b0_means = []
     for dwi_file, bval_file in zip(dwi_files, bvals, strict=False):
         dwi_nii = load_img(dwi_file)
-        _bvals = np.loadtxt(bval_file)
+        if dwi_nii.ndim == 3:
+            # A single-volume correction unit: promote to 4D so volume
+            # indexing and concatenation see a consistent shape.
+            dwi_nii = nb.Nifti1Image(
+                np.asanyarray(dwi_nii.dataobj)[..., np.newaxis],
+                dwi_nii.affine,
+                dwi_nii.header,
+            )
+        _bvals = np.atleast_1d(np.loadtxt(bval_file))
         b0_indices = np.flatnonzero(_bvals < b0_threshold)
         if b0_indices.size == 0:
             LOGGER.warning(f'No b<{b0_threshold} images found in {dwi_file}')
@@ -709,7 +768,7 @@ def harmonize_b0s(dwi_files, bvals, b0_threshold, do_harmonization):
         corrections = b0_all_mean / np.array(b0_means)
         harmonized_niis = []
         for nii_img, correction in zip(dwi_niis, corrections, strict=False):
-            if np.isnan(b0_mean) or np.isnan(correction):
+            if np.isnan(correction):
                 # XXX: No clue why b0_all_mean or b0_means could be NaNs here.
                 harmonized_niis.append(nii_img)
                 LOGGER.warning('An image has no b=0 images and cannot be harmonized')
@@ -721,6 +780,21 @@ def harmonize_b0s(dwi_files, bvals, b0_threshold, do_harmonization):
         corrections = np.ones(num_dwis)
 
     return to_concat, b0_means, corrections
+
+
+def _total_b0_correction(this_merge, earlier):
+    """Compound this merge's b=0 harmonization factor with an earlier merge's.
+
+    A NaN factor marks a series that was left unscaled because it had no b=0
+    volume, so it counts as 1 in the product.
+    """
+    this_merge = np.asarray(this_merge, dtype=float)
+    earlier = np.asarray(earlier, dtype=float)
+    if this_merge.shape != earlier.shape:
+        raise ValueError(
+            f'{this_merge.size} volumes were merged but the confounds describe {earlier.size}'
+        )
+    return np.nan_to_num(this_merge, nan=1.0) * np.nan_to_num(earlier, nan=1.0)
 
 
 def create_provenance_dataframe(
@@ -757,7 +831,7 @@ def create_provenance_dataframe(
 
 
 class _PhaseToRadInputSpec(BaseInterfaceInputSpec):
-    """Output spec for PhaseToRad interface.
+    """Input spec for PhaseToRad interface.
 
     STATEMENT OF CHANGES: This class is derived from sources licensed under the Apache-2.0 terms,
     and the code has been changed.

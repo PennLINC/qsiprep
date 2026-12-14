@@ -1,4 +1,5 @@
-"""
+"""Orchestrating the dwi-preprocessing workflow.
+
 Orchestrating the dwi-preprocessing workflow
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -12,12 +13,18 @@ from nipype.interfaces import utility as niu
 from nipype.interfaces.base import isdefined
 from nipype.pipeline import engine as pe
 from niworkflows.engine.workflows import LiterateWorkflow as Workflow
+from qsiplan.models import CorrectionMethod
 
 from ... import config
 from ...interfaces import DerivativesDataSink, DerivativesMaybeDataSink
 from ...interfaces.confounds import DMRISummary
 from ...interfaces.reports import DiffusionSummary
 from ...interfaces.utils import TestInput
+from ...utils.eddy_config import eddy_applies_gre
+from ...utils.misc import DWI2ANAT_DOF_TO_TRANSFORM
+from ...utils.sdc import eddy_applies_topup
+from ..fieldmap.base import unpile_has_gre_prior
+from ..fieldmap.drbuddi import seeds_from_gre
 from ..fieldmap.pepolar import init_extended_pepolar_report_wf
 
 # dwi workflows
@@ -25,7 +32,9 @@ from ..fieldmap.unwarp import init_fmap_unwarp_report_wf
 from .confounds import init_dwi_confs_wf
 from .diffprep import init_diffprep_hmc_wf
 from .fsl import init_fsl_hmc_wf
+from .gradwarp import describe_gradient_correction, init_gradwarp_wf
 from .hmc_sdc import init_qsiprep_hmcsdc_wf
+from .merge import SERIES_LIST_FIELDS
 from .pre_hmc import init_dwi_pre_hmc_wf
 from .registration import init_b0_to_anat_registration_wf, init_direct_b0_acpc_wf
 from .util import _create_mem_gb, _get_wf_name
@@ -33,55 +42,64 @@ from .util import _create_mem_gb, _get_wf_name
 DEFAULT_MEMORY_MIN_GB = 0.01
 
 
-def _doing_t2wreg(fieldmap_type, t2w_sdc):
-    """True when SDC is TORTOISE's T2Wreg (DIFFPREP, fieldmap-less, T2w present).
-
-    Mirrors ``use_t2wreg`` in :mod:`qsiprep.workflows.dwi.diffprep`. T2Wreg does
-    real susceptibility distortion correction but carries no fieldmap, so
-    without this predicate the ``fieldmap_type is None`` case would fall through
-    the reportlet gate and produce no SDC figure.
-    """
-    return (
-        config.workflow.hmc_model == 'tortoise'
-        and fieldmap_type in (None, 'syn')
-        and bool(t2w_sdc)
-    )
-
-
 def init_dwi_preproc_wf(
-    scan_groups,
+    unit,
     t2w_sdc,
     output_prefix,
     source_file,
-    anatomical_template,
+    do_biascorr=True,
+    denoising_desc='',
 ) -> Workflow:
-    """
-    This workflow controls the dwi preprocessing stages of qsiprep.
+    """Build a workflow that runs the dwi preprocessing stages of qsiprep.
 
     .. workflow::
         :graph2use: orig
         :simple_form: yes
 
         from qsiprep.workflows.dwi.base import init_dwi_preproc_wf
-        wf = init_dwi_preproc_wf(scan_groups={'dwi_series': ['fake.nii'],
-                                  'fieldmap_info': {'suffix': None},
-                                  'dwi_series_pedir': 'j'},
-                                 output_prefix='',
-                                 source_file='/data/bids/sub-1/dwi/sub-1_dwi.nii.gz')
+        from qsiprep.tests.preproc_factory import make_preproc_unit
+        wf = init_dwi_preproc_wf(
+            make_preproc_unit(['/data/bids/sub-1/dwi/sub-1_dwi.nii.gz']),
+            t2w_sdc=False,
+            output_prefix='',
+            source_file='/data/bids/sub-1/dwi/sub-1_dwi.nii.gz')
 
     Parameters
     ----------
-    scan_groups : list of dicts
-        List of dicts grouping files by PE-dir
+    unit : :class:`~qsiplan.adapters.PreprocUnit`
+        The DWI series to correct together and the fieldmap that corrects them
     t2w_sdc : bool
         Include T2w scans in distortion correction
     output_prefix : str
         beginning of the output file name (eg 'sub-1_buds-j')
     source_file : str
         The file name template used for derivatives
+    do_biascorr : bool, optional
+        Whether bias correction is applied to the DWI data; used for the methods
+        boilerplate and provenance. Default is True.
+    denoising_desc : str, optional
+        Methods boilerplate for the denoising of the member series, which runs
+        outside this workflow (see
+        :func:`~qsiprep.workflows.dwi.merge.init_dwi_series_denoise_wf`).
 
     Inputs
     ------
+    dwi_files
+        the unit's member series, conformed and denoised, one per file in
+        ``unit.dwi_files`` and in the same order (see
+        :func:`~qsiprep.workflows.dwi.merge.init_dwi_series_denoise_wf`)
+    bval_files
+        bvals of each series
+    bvec_files
+        conformed bvecs of each series
+    raw_dwi_files
+        the member series, conformed but not denoised
+    noise_images
+        noise image of each series
+    denoising_confounds
+        denoising confounds of each series
+    validation_reports
+        conformation report of each series
     t1_preproc
         Bias-corrected structural template image
     t1_brain
@@ -97,12 +115,15 @@ def init_dwi_preproc_wf(
         ANTs-compatible affine-and-warp transform file
     t1_2_mni_reverse_transform
         ANTs-compatible affine-and-warp transform file (inverse)
+    to_template_affine_transform
+        Full affine to the anatomical template that AC-PC alignment was
+        extracted from (consumed by the SynB0 generation workflow)
+    acpc_inv_transform
+        Inverse of the AC-PC rigid transform
     subjects_dir
         FreeSurfer SUBJECTS_DIR
     subject_id
         FreeSurfer subject ID
-    dwi_sampling_grid
-        A NIfTI1 file with the grid spacing and FoV to resample the DWIs
 
     Outputs
     -------
@@ -141,7 +162,6 @@ def init_dwi_preproc_wf(
 
     See Also
     --------
-
     * :py:func:`~qsiprep.workflows.dwi.hmc.init_dwi_hmc_wf`
     * :py:func:`~qsiprep.workflows.dwi.registration.init_dwi_t1_trans_wf`
     * :py:func:`~qsiprep.workflows.dwi.registration.init_dwi_reg_wf`
@@ -151,26 +171,7 @@ def init_dwi_preproc_wf(
     dwi_only = config.workflow.anat_modality == 'none'
     output_dir = config.execution.output_dir
 
-    # Check the inputs
-    if config.execution.layout is not None:
-        all_dwis = scan_groups['dwi_series']
-        fieldmap_info = scan_groups['fieldmap_info']
-        dwi_metadata = config.execution.layout.get_metadata(all_dwis[0])
-    else:
-        all_dwis = ['/fake/testing/path.nii.gz']
-        fieldmap_info = {'suffix': None}
-        dwi_metadata = {}
-
-    fieldmap_type = fieldmap_info['suffix']
-    doing_bidirectional_pepolar = fieldmap_type == 'rpe_series'
-    if fieldmap_type is not None:
-        fmap_key = 'phase1' if fieldmap_type == 'phase' else fieldmap_type
-
-        if fieldmap_type != 'syn':
-            fieldmap_file = fieldmap_info[fmap_key]
-            # There can be a bunch of rpe series, so don't get the info yet
-            if fmap_key not in ('rpe_series', 'epi', 'dwi'):
-                fieldmap_info['metadata'] = config.execution.layout.get_metadata(fieldmap_file)
+    all_dwis = list(unit.dwi_files)
 
     mem_gb = {'filesize': 1, 'resampled': 1, 'largemem': 1}
     dwi_nvols = 10
@@ -198,7 +199,7 @@ def init_dwi_preproc_wf(
     inputnode = pe.Node(
         niu.IdentityInterface(
             fields=[
-                'dwi_files',
+                *SERIES_LIST_FIELDS,
                 'subjects_dir',
                 'subject_id',
                 't1_preproc',
@@ -212,6 +213,8 @@ def init_dwi_preproc_wf(
                 't1_2_mni_reverse_transform',
                 't2w_files',
                 'dwi_sampling_grid',
+                'to_template_affine_transform',
+                'acpc_inv_transform',
             ]
         ),
         name='inputnode',
@@ -222,8 +225,8 @@ def init_dwi_preproc_wf(
                 'confounds',
                 'hmc_optimization_data',
                 'itk_b0_to_t1',
+                'itk_t1_to_b0',
                 'noise_images',
-                'bias_images',
                 'dwi_files',
                 'cnr_map',
                 'bval_files',
@@ -233,68 +236,69 @@ def init_dwi_preproc_wf(
                 'dwi_mask',
                 'hmc_xforms',
                 'fieldwarps',
+                'gradwarp_field',
                 'original_files',
                 'original_bvecs',
                 'raw_qc_file',
                 'coreg_score',
                 'raw_concatenated',
                 'carpetplot_data',
-                'sdc_scaling_images',
                 'fieldmap_hz',
+                # Only written out by the TORTOISE/DIFFPREP backend.
+                'ec_jacobian_images',
+                # Only written out when DRBUDDI ran: TORTOISE's LSR ratios.
+                'sdc_scaling_images',
             ]
         ),
         name='outputnode',
     )
-    workflow.__desc__ = """
+    workflow.__desc__ = f"""
 
 #### Diffusion data preprocessing
 
-"""
+{denoising_desc.lstrip()}"""
 
     pre_hmc_wf = init_dwi_pre_hmc_wf(
-        scan_groups=scan_groups,
-        preprocess_rpe_series=doing_bidirectional_pepolar,
-        orientation='LAS' if config.workflow.hmc_model == 'eddy' else 'LPS',
+        unit=unit,
+        orientation='LAS' if unit.run.hmc_stage.tool == 'eddy' else 'LPS',
         source_file=source_file,
     )
     test_pre_hmc_connect = pe.Node(TestInput(), name='test_pre_hmc_connect')
-    if config.workflow.hmc_model in ('none', '3dSHORE', 'tensor'):
-        if not config.workflow.hmc_model == 'none' and config.workflow.shoreline_iters < 1:
-            raise Exception(
-                f'--shoreline-iters must be > 0 when --hmc-model is {config.workflow.hmc_model}'
-            )
+    hmc_tool = unit.run.hmc_stage.tool
+    if hmc_tool == 'shoreline':
         hmc_wf = init_qsiprep_hmcsdc_wf(
-            scan_groups=scan_groups,
+            unit=unit,
             source_file=source_file,
-            dwi_metadata=dwi_metadata,
             t2w_sdc=t2w_sdc,
-            anatomical_template=anatomical_template,
         )
 
-    elif config.workflow.hmc_model == 'eddy':
+    elif hmc_tool == 'eddy':
         hmc_wf = init_fsl_hmc_wf(
-            scan_groups=scan_groups,
+            unit=unit,
             source_file=source_file,
-            dwi_metadata=dwi_metadata,
             t2w_sdc=t2w_sdc,
             name='hmc_sdc_wf',
         )
 
-    elif config.workflow.hmc_model == 'tortoise':
-        # The DIFFPREP backend performs its own SDC internally (DRBUDDI for
-        # reverse-PE, TORTOISE T2Wreg for the fieldmap-less-with-T2w case, or
-        # qsiprep's init_sdc_wf for GRE/phase/SyN) -- exactly as init_fsl_hmc_wf
-        # owns its SDC. So no fieldmap guard here; the branching lives inside
-        # init_diffprep_hmc_wf.
+    elif hmc_tool == 'tortoise':
+        # TORTOISE DIFFPREP performs its own SDC internally (DRBUDDI for reverse-PE,
+        # SynB0 + TOPUP after DIFFPREP, or qsiprep's init_sdc_wf for
+        # GRE/phase/SyN/unpile) -- exactly as init_fsl_hmc_wf owns its SDC. So no
+        # fieldmap guard here; the branching lives inside init_diffprep_hmc_wf.
         hmc_wf = init_diffprep_hmc_wf(
-            scan_groups=scan_groups,
+            unit=unit,
             source_file=source_file,
-            dwi_metadata=dwi_metadata,
             t2w_sdc=t2w_sdc,
             name='hmc_sdc_wf',
         )
+
+    else:
+        raise ValueError(f'Unknown HMC tool: {hmc_tool!r}')
 
     workflow.connect([
+        (inputnode, pre_hmc_wf, [
+            (field, f'inputnode.{field}') for field in SERIES_LIST_FIELDS
+        ]),
         (pre_hmc_wf, hmc_wf, [
             ('outputnode.dwi_file', 'inputnode.dwi_file'),
             ('outputnode.bval_file', 'inputnode.bval_file'),
@@ -303,27 +307,85 @@ def init_dwi_preproc_wf(
             ('outputnode.original_files', 'inputnode.original_files'),
         ]),
         (inputnode, hmc_wf, [
+            ('t1_preproc', 'inputnode.t1_preproc'),
             ('t1_brain', 'inputnode.t1_brain'),
             ('t1_mask', 'inputnode.t1_mask'),
+            ('t1_seg', 'inputnode.t1_seg'),
             ('t2w_unfatsat', 'inputnode.t2w_unfatsat'),
             ('t1_2_mni_reverse_transform', 'inputnode.t1_2_mni_reverse_transform'),
+            ('to_template_affine_transform', 'inputnode.to_template_affine_transform'),
+            ('acpc_inv_transform', 'inputnode.acpc_inv_transform'),
+            ('dwi_sampling_grid', 'inputnode.dwi_sampling_grid'),
         ]),
         (pre_hmc_wf, outputnode, [
             ('outputnode.qc_file', 'raw_qc_file'),
             ('outputnode.original_files', 'original_files'),
             ('outputnode.bvec_file', 'original_bvecs'),
-            ('outputnode.bias_images', 'bias_images'),
             ('outputnode.noise_images', 'noise_images'),
             ('outputnode.raw_concatenated', 'raw_concatenated'),
         ]),
         (pre_hmc_wf, test_pre_hmc_connect, [('outputnode.raw_concatenated', 'test1')]),
     ])  # fmt:skip
 
+    # Gradient nonlinearity correction. The field is built off the pre-HMC
+    # reference so it does not depend on the HMC backend selected above.
+    gradwarp_wf = init_gradwarp_wf(unit)
+    if gradwarp_wf is not None:
+        # The field feeds hmc_wf, so its text would print before the head motion
+        # correction it says it follows; describe it at the end of hmc_wf's.
+        hmc_wf.__postdesc__ = f'{hmc_wf.__postdesc__ or ""}\n\n{gradwarp_wf.__desc__}\n\n'
+        gradwarp_wf.__desc__ = None
+        if gradwarp_wf.needs_reference:
+            # mk_displacementMaps.cxx (what CreateNonlinearityDisplacementMap
+            # wraps) reads its reference image as a 3D NIfTI, not the 4D series
+            # pre_hmc_wf.outputnode.dwi_file is -- feeding it the merged 4D file
+            # throws at runtime. The field depends only on the sampling grid, not
+            # on image content, so any single volume on that grid is a valid
+            # reference; volume 0 is cheapest and needs no bvals/bvecs.
+            #
+            # The same volume is the 'before' image of gradwarp_wf's reportlet,
+            # so a unit that builds a field always wants one -- including when
+            # --gradient-file is a ready-made displacement field and there is no
+            # field builder to feed.
+            gradwarp_ref = pe.Node(
+                niu.Function(function=_extract_first_volume, output_names=['out_file']),
+                name='gradwarp_ref',
+            )
+            workflow.connect([
+                (pre_hmc_wf, gradwarp_ref, [('outputnode.dwi_file', 'in_file')]),
+                (gradwarp_ref, gradwarp_wf, [('out_file', 'inputnode.ref_image')]),
+            ])  # fmt:skip
+        elif gradwarp_wf.plan.warp_dim is None:
+            # A DIS3D unit builds no field at all: the scanner already corrected
+            # the geometry, and finalize's grad_dev node is fed the coefficient
+            # file rather than a field, so nothing would consume one. The empty
+            # workflow is still added to the graph, where its plan can be read.
+            workflow.add_nodes([gradwarp_wf])
+        # A DIS3D unit gets no spatial correction -- applying one would
+        # double-correct data the scanner already corrected.
+        if gradwarp_wf.plan.warp_dim is not None:
+            # This field reaches resampling.py's ComposeJacobianWeights
+            # whenever Jacobian weighting is on (see init_dwi_trans_wf).
+            # ``jacobian_provenance.jacobian_provenance_for`` recomputes this
+            # same condition (``resolve_gradwarp_plan(unit).warp_dim is not
+            # None``) from ``unit`` alone for the sidecar.
+            workflow.connect([
+                (gradwarp_wf, outputnode, [
+                    ('outputnode.gradwarp_field', 'gradwarp_field'),
+                ]),
+                # The HMC/SDC backends gradwarp the images their susceptibility
+                # estimation runs on, wherever that field is applied downstream
+                # of gradwarp (see gradwarp.connect_gradwarp_sdc_volumes).
+                (gradwarp_wf, hmc_wf, [
+                    ('outputnode.gradwarp_field', 'inputnode.gradwarp_field'),
+                ]),
+            ])  # fmt:skip
+
     if not dwi_only:
         # calculate dwi registration to T1w
         b0_coreg_wf = init_b0_to_anat_registration_wf(
             write_report=True,
-            transform_type=config.workflow.b0_to_anat_transform,
+            transform_type=DWI2ANAT_DOF_TO_TRANSFORM[config.workflow.dwi2anat_dof],
         )
     else:
         b0_coreg_wf = init_direct_b0_acpc_wf(write_report=True)
@@ -340,19 +402,30 @@ def init_dwi_preproc_wf(
         mem_gb=DEFAULT_MEMORY_MIN_GB,
     )
 
-    # Fieldmap reports should vary depending on which type of correction is performed
-    # PEPOLAR (epi, rpe series) will produce potentially much more detailed reports
-    doing_topup = (
-        fieldmap_type in ('epi', 'rpe_series')
-        and 'topup' in config.workflow.pepolar_method.lower()
-    )
-    doing_t2wreg = _doing_t2wreg(fieldmap_type, t2w_sdc)
-    if fieldmap_type not in ('epi', 'rpe_series', None) or doing_topup or doing_t2wreg:
+    # Fieldmap reports should vary depending on which type of correction the
+    # compiled run actually performs. PEPOLAR (epi, rpe series) can produce
+    # considerably more detailed reports.
+    doing_topup = unit.run.stage_with('topup') is not None
+    doing_drbuddi = unit.run.stage_with('drbuddi') is not None
+    doing_unpile = unit.run.stage_with('unpile') is not None
+    if not config.workflow.two_pass_sdc and not (
+        (doing_topup and (not eddy_applies_topup(unit) or unit.method is CorrectionMethod.SYNB0))
+        or unit.is_gre
+        or seeds_from_gre(unit)
+        or (doing_unpile and unpile_has_gre_prior(unit))
+        or (doing_unpile and unit.run.stage_with('unpile').structural_target == 'synb0')
+    ):
+        config.loggers.workflow.warning(
+            '--force one-pass-sdc changes nothing for %s: it applies to SynB0 + TOPUP, '
+            'to unpile against a SynB0, and to GRE fieldmap registration.',
+            source_file,
+        )
+    if unit.is_gre or unit.is_nipreps_syn or doing_topup or doing_unpile:
         fmap_unwarp_report_wf = init_fmap_unwarp_report_wf()
         ds_report_sdc = pe.Node(
             DerivativesDataSink(
                 datatype='figures',
-                desc='sdcT2w' if doing_t2wreg else 'sdc',
+                desc='sdc',
                 suffix='dwi',
                 source_file=source_file,
             ),
@@ -363,9 +436,6 @@ def init_dwi_preproc_wf(
 
         workflow.connect([
             (inputnode, fmap_unwarp_report_wf, [('t1_seg', 'inputnode.in_seg')]),
-            (hmc_wf, outputnode, [
-                ('outputnode.sdc_scaling_images', 'sdc_scaling_images'),
-            ]),
             (hmc_wf, fmap_unwarp_report_wf, [
                 ('outputnode.pre_sdc_template', 'inputnode.in_pre'),
                 ('outputnode.b0_template', 'inputnode.in_post'),
@@ -376,18 +446,28 @@ def init_dwi_preproc_wf(
             (fmap_unwarp_report_wf, ds_report_sdc, [('outputnode.report', 'in_file')]),
         ])  # fmt:skip
 
-    if doing_topup:
+    if eddy_applies_topup(unit) or eddy_applies_gre(unit):
         workflow.connect([(hmc_wf, outputnode, [('outputnode.fieldmap_hz', 'fieldmap_hz')])])
 
+    if hmc_tool == 'tortoise':
+        # Only init_diffprep_hmc_wf's outputnode has this field -- shoreline
+        # and eddy have no TORTOISE eddy-current Jacobian to report.
+        workflow.connect([
+            (hmc_wf, outputnode, [('outputnode.ec_jacobian_images', 'ec_jacobian_images')]),
+        ])  # fmt:skip
+
+    if doing_drbuddi:
+        # DRBUDDI's LSR ratios: TORTOISE's default signal redistribution for
+        # reverse phase-encoded data, which replaces the Jacobian weight.
+        workflow.connect([
+            (hmc_wf, outputnode, [('outputnode.sdc_scaling_images', 'sdc_scaling_images')]),
+        ])  # fmt:skip
+
     # DRBUDDI has some extra reports that we want to save. Make sure we get them!
-    if (
-        fieldmap_type in ('epi', 'rpe_series')
-        and 'drbuddi' in config.workflow.pepolar_method.lower()
-    ):
-        if os.path.exists(t2w_sdc):
-            extended_pepolar_report_wf = init_extended_pepolar_report_wf(segment_t2w=t2w_sdc)
-        else:
-            extended_pepolar_report_wf = init_extended_pepolar_report_wf()
+    if doing_drbuddi:
+        # segment_t2w is a boolean flag (the T2w image itself arrives via the
+        # inputnode); pass the availability bool straight through.
+        extended_pepolar_report_wf = init_extended_pepolar_report_wf(segment_t2w=t2w_sdc)
 
         ds_report_fa_sdc = pe.Node(
             DerivativesMaybeDataSink(
@@ -441,17 +521,31 @@ def init_dwi_preproc_wf(
 
     summary = pe.Node(
         DiffusionSummary(
-            pe_direction=scan_groups['dwi_series_pedir'],
-            hmc_model=config.workflow.hmc_model,
-            b0_to_anat_transform=config.workflow.b0_to_anat_transform,
-            hmc_transform=config.workflow.hmc_transform,
+            # '' (no PE info) -> None, which the summary renders as "MISSING".
+            pe_direction=unit.pe_dir or None,
+            hmc_model=(
+                config.workflow.shoreline_model
+                if config.workflow.hmc_method == 'shoreline'
+                else config.workflow.hmc_method
+            ),
+            dwi2anat_dof=config.workflow.dwi2anat_dof,
+            dwi_biascorrect=config.workflow.dwi_biascorrect,
+            dwi_biascorrect_applied=do_biascorr,
             denoise_method=config.workflow.denoise_method,
-            dwi_denoise_window=config.workflow.dwi_denoise_window,
+            dwidenoise_window=config.workflow.dwidenoise_window,
+            gradient_correction=describe_gradient_correction(
+                gradwarp_wf.plan if gradwarp_wf is not None else None
+            ),
         ),
         name='summary',
         mem_gb=DEFAULT_MEMORY_MIN_GB,
         run_without_submitting=True,
     )
+    if hmc_tool == 'shoreline':
+        # Only SHORELine optimizes a selectable transform. Gating on the resolved
+        # method, not the value, keeps a stale hmc_transform out of eddy and
+        # TORTOISE summaries.
+        summary.inputs.hmc_transform = config.workflow.hmc_transform
 
     workflow.connect([
         (inputnode, b0_coreg_wf, [
@@ -465,6 +559,7 @@ def init_dwi_preproc_wf(
         (b0_coreg_wf, ds_report_coreg, [('outputnode.report', 'in_file')]),
         (b0_coreg_wf, outputnode, [
             (('outputnode.itk_b0_to_t1', _get_first), 'itk_b0_to_t1'),
+            (('outputnode.itk_t1_to_b0', _get_first), 'itk_t1_to_b0'),
             ('outputnode.coreg_metric', 'coreg_score'),
         ]),
     ])  # fmt:skip
@@ -565,3 +660,33 @@ def init_dwi_preproc_wf(
 
 def _get_first(lll):
     return lll[0]
+
+
+def _extract_first_volume(in_file, newpath=None):
+    """Pull a single 3D volume off a (possibly 4D) DWI series.
+
+    ``CreateNonlinearityDisplacementMap`` reads its reference image as a 3D
+    NIfTI (``mk_displacementMaps.cxx``'s ``main`` loads it with
+    ``readImageD<ImageType3D>``, not a 4D-aware reader), so a merged 4D DWI
+    series cannot be handed to it directly. The gradwarp field only depends on
+    the sampling grid, not on image content, so any single volume works;
+    volume 0 is cheapest and needs no bvals/bvecs. Nipype ``Function`` nodes
+    run in a fresh namespace, so imports live inside the function body.
+
+    The extract goes into ``newpath``, defaulting to the working directory:
+    with nothing between the BIDS input and this node (a single series and
+    ``--denoise-method none``), ``in_file`` is the raw BIDS file, and writing
+    next to it fails on the read-only input mount every container run uses.
+    """
+    import os
+
+    import nibabel as nb
+    from nilearn.image import index_img
+    from nipype.utils.filemanip import fname_presuffix
+
+    if nb.load(in_file).ndim == 3:
+        return in_file
+
+    out_file = fname_presuffix(in_file, suffix='_vol0', newpath=newpath or os.getcwd())
+    index_img(in_file, 0).to_filename(out_file)
+    return out_file

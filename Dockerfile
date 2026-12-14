@@ -1,44 +1,4 @@
-ARG BASE_IMAGE=pennlinc/qsiprep-base:20260809
-ARG DWIDENOISE2_COMMIT=cd08ec1a0f5eb1dbc9962f80c20c2bb3428c4f93
-# MRtrix3 "dev" as at 2026-06-22, the commit dwidenoise2 is developed against
-ARG MRTRIX3_DWIDENOISE2_COMMIT=b98b54e9ae8168eeb9af23322a07011d4754456d
-
-FROM buildpack-deps:bookworm AS dwidenoise2-build
-ARG DWIDENOISE2_COMMIT
-ARG MRTRIX3_DWIDENOISE2_COMMIT
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-                    cmake \
-                    libfftw3-dev \
-                    ninja-build \
-                    pkg-config \
-                    zlib1g-dev && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
-
-WORKDIR /src/dwidenoise2
-RUN git init . && \
-    git remote add origin https://github.com/tsalo/dwidenoise2.git && \
-    git fetch --depth 1 origin ${DWIDENOISE2_COMMIT} && \
-    git checkout --detach FETCH_HEAD
-
-WORKDIR /src/mrtrix3
-RUN git clone --filter=blob:none --no-checkout https://github.com/MRtrix3/mrtrix3.git . && \
-    git checkout --detach ${MRTRIX3_DWIDENOISE2_COMMIT}
-# dwidenoise2 has no external-module build, so its sources are dropped into the MRtrix3
-# tree before configuring. The per-command noise estimation schedules must land in
-# share/mrtrix3/<command>/, where the built commands look for them relative to the
-# executable; "copy-share-data" imports them into the build tree and has to be named
-# explicitly, because building named executable targets does not run MRtrix3's ALL targets.
-RUN cp /src/dwidenoise2/cpp/cmd/dwidenoise2.cpp cpp/cmd/dwidenoise2.cpp && \
-    cp /src/dwidenoise2/cpp/cmd/dwi2noise.cpp cpp/cmd/dwi2noise.cpp && \
-    cp -r /src/dwidenoise2/cpp/core/denoise cpp/core/denoise && \
-    cp -r /src/dwidenoise2/share/dwidenoise2/. share/mrtrix3/ && \
-    cmake -B build -GNinja \
-          -DMRTRIX_BUILD_GUI=OFF \
-          -DMRTRIX_ENABLE_GPU=OFF \
-          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
-          --preset=release && \
-    cmake --build build --target dwidenoise2 dwi2noise copy-share-data
+ARG BASE_IMAGE=pennlinc/qsiprep-base:20261207
 
 FROM ghcr.io/prefix-dev/pixi:0.58.0 AS build
 RUN apt-get update && \
@@ -61,6 +21,12 @@ RUN --mount=type=cache,target=/root/.npm pixi run --as-is -e qsiprep npm install
 RUN pixi shell-hook -e qsiprep --as-is | grep -v PATH > /shell-hook.sh
 RUN pixi shell-hook -e test --as-is | grep -v PATH > /test-shell-hook.sh
 
+# Prefetch the adult templates before COPY . so code changes do not download them again.
+# Modes are set here so the chmod in the base stage leaves the files unchanged.
+COPY scripts/fetch_templates.py /app/scripts/fetch_templates.py
+RUN TQDM_DISABLE=1 pixi run --as-is -e qsiprep python scripts/fetch_templates.py --tf-dir /templateflow && \
+    chmod -R go=u /templateflow
+
 # Finally, install the package
 COPY . /app
 # Install test and production environments separately so production does not
@@ -72,32 +38,33 @@ RUN --mount=type=cache,target=/root/.cache/rattler pixi install -e qsiprep --fro
 # Pixi envs do not include pip; use uv to install into the env's Python.
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh && \
     /root/.local/bin/uv pip install --python /app/.pixi/envs/qsiprep/bin/python --no-deps --force-reinstall .
+# pixi writes conda-meta records owner-only (0600). Non-root runs (Apptainer,
+# docker --user) read eddy's record for its version, so open them up here,
+# before the environments are copied into the runtime stages.
+RUN chmod -R a+rX /app/.pixi/envs/qsiprep/conda-meta /app/.pixi/envs/test/conda-meta
 
 FROM ${BASE_IMAGE} AS base
 WORKDIR /home/qsiprep
 ENV HOME="/home/qsiprep"
 
-COPY --from=dwidenoise2-build \
-     /src/mrtrix3/build/bin/dwidenoise2 \
-     /opt/dwidenoise2/bin/dwidenoise2
-COPY --from=dwidenoise2-build \
-     /src/mrtrix3/build/bin/dwi2noise \
-     /opt/dwidenoise2/bin/dwi2noise
-COPY --from=dwidenoise2-build \
-     /src/mrtrix3/build/cpp/core/libmrtrix-core.so \
-     /opt/dwidenoise2/lib/libmrtrix-core.so
-# The bundled schedules are found relative to the executable, at ../share/mrtrix3/<command>/
-COPY --from=dwidenoise2-build \
-     /src/mrtrix3/build/share/mrtrix3 \
-     /opt/dwidenoise2/share/mrtrix3
-COPY --from=dwidenoise2-build \
-     /src/dwidenoise2/LICENSE \
-     /opt/dwidenoise2/LICENSE
-ENV PATH="/opt/dwidenoise2/bin:$PATH" \
-    LD_LIBRARY_PATH="/opt/dwidenoise2/lib:$LD_LIBRARY_PATH"
-RUN dwidenoise2 -version && \
-    test -d /opt/dwidenoise2/share/mrtrix3/dwidenoise2
+# Pin which tree each command resolves to. The default PATH order matches
+# --mrtrix-version stable; config.workflow.init() reorders it for --mrtrix-version dev.
+# dwidenoise2 exists only in the development tree, so it must fall through to it.
+# Run compiled binaries only: MRtrix3's Python scripts (dwibiascorrect among them) have
+# no interpreter here, since Python arrives with the pixi env in the stages below.
+RUN test "$(command -v mrdegibbs)"      = "/opt/mrtrix3-stable/bin/mrdegibbs" && \
+    test ! -e /opt/conda && \
+    test "$(command -v dwidenoise)"     = "/opt/mrtrix3-stable/bin/dwidenoise" && \
+    test "$(command -v dwibiascorrect)" = "/opt/mrtrix3-stable/bin/dwibiascorrect" && \
+    test "$(command -v dwidenoise2)"    = "/opt/mrtrix3-dev/bin/dwidenoise2" && \
+    /opt/mrtrix3-dev/bin/mrdegibbs -help | grep -q dimensionality && \
+    test -d /opt/mrtrix3-dev/share/mrtrix3/dwidenoise2 && \
+    test "$(/opt/mrtrix3-stable/bin/mrinfo -version | head -1 | awk '{print $3}')" = "$MRTRIX3_STABLE_VERSION" && \
+    test "$(/opt/mrtrix3-dev/bin/mrinfo -version | head -1 | awk '{print $3}')" = "$MRTRIX3_DEV_VERSION"
 
+# Not COPY --link, which would reset the owner and mode of $HOME.
+COPY --from=build /templateflow $HOME/.cache/templateflow
+ENV TEMPLATEFLOW_HOME="$HOME/.cache/templateflow"
 RUN chmod -R go=u $HOME
 WORKDIR /tmp
 
@@ -107,6 +74,20 @@ COPY --link --from=build /test-shell-hook.sh /shell-hook.sh
 RUN cat /shell-hook.sh >> $HOME/.bashrc
 ENV PATH="/app/.pixi/envs/test/bin:$PATH"
 ENV FSLDIR="/app/.pixi/envs/test"
+ENV FSL_DIR="/app/.pixi/envs/test"
+ENV LD_LIBRARY_PATH="/app/.pixi/envs/test/lib:$LD_LIBRARY_PATH"
+ENV QSIPREP_FREESURFER_PYTHON="/opt/freesurfer/bin/fspython"
+ENV QSIPREP_TORCH_PYTHON="/opt/freesurfer-torch/bin/python"
+# ANTs must come from this stage's Pixi environment, never from the base image.
+RUN test "$(command -v python)" = "/app/.pixi/envs/test/bin/python" && \
+    test "$(command -v antsRegistration)" = "/app/.pixi/envs/test/bin/antsRegistration" && \
+    test ! -e /opt/ants && \
+    /app/.pixi/envs/test/bin/python -c "import contourpy" && \
+    /opt/freesurfer/bin/fspython -c "import nibabel, scipy, surfa, tensorflow" && \
+    /opt/freesurfer-torch/bin/python -c "import nibabel, scipy, surfa, torch; assert torch.version.cuda"
+# The prefetched templates resolve without network access.
+RUN --network=none python -c "from templateflow.api import get; \
+    print(get('MNI152NLin2009cAsym', resolution=1, desc=None, suffix='T1w', extension='.nii.gz'))"
 ARG VCS_REF
 LABEL org.opencontainers.image.revision=$VCS_REF
 
@@ -116,9 +97,28 @@ COPY --link --from=build /shell-hook.sh /shell-hook.sh
 RUN cat /shell-hook.sh >> $HOME/.bashrc
 ENV PATH="/app/.pixi/envs/qsiprep/bin:$PATH"
 ENV FSLDIR="/app/.pixi/envs/qsiprep"
+ENV FSL_DIR="/app/.pixi/envs/qsiprep"
+ENV LD_LIBRARY_PATH="/app/.pixi/envs/qsiprep/lib:$LD_LIBRARY_PATH"
 ENV IS_DOCKER_8395080871=1
-# Verify the runtime image can import qsiprep without source tree mounts.
-RUN /app/.pixi/envs/qsiprep/bin/python -c "import qsiprep"
+ENV QSIPREP_FREESURFER_PYTHON="/opt/freesurfer/bin/fspython"
+ENV QSIPREP_TORCH_PYTHON="/opt/freesurfer-torch/bin/python"
+# Verify the runtime image can import qsiprep without source tree mounts, and
+# that each ML tool's interpreter has the tool's dependencies and can compile
+# its script. (FreeSurfer's mri_synthstrip exits 1 on --help/--version and
+# defers "import torch" until after that check, so byte-compile it rather than
+# running --help.)
+# Also assert that ANTs resolves from the production Pixi environment.
+RUN test "$(command -v python)" = "/app/.pixi/envs/qsiprep/bin/python" && \
+    test "$(command -v antsRegistration)" = "/app/.pixi/envs/qsiprep/bin/antsRegistration" && \
+    test ! -e /opt/ants && \
+    /app/.pixi/envs/qsiprep/bin/python -c "import contourpy, qsiprep" && \
+    /opt/freesurfer/bin/fspython -c "import nibabel, scipy, surfa, tensorflow" && \
+    /opt/freesurfer/bin/fspython -m py_compile /opt/freesurfer/bin/mri_synthseg && \
+    /opt/freesurfer-torch/bin/python -c "import nibabel, scipy, surfa, torch; assert torch.version.cuda" && \
+    /opt/freesurfer-torch/bin/python -m py_compile /opt/freesurfer/bin/mri_synthstrip
+# The prefetched templates resolve without network access.
+RUN --network=none python -c "from templateflow.api import get; \
+    print(get('MNI152NLin2009cAsym', resolution=1, desc=None, suffix='T1w', extension='.nii.gz'))"
 
 ENTRYPOINT ["/app/.pixi/envs/qsiprep/bin/qsiprep"]
 ARG BUILD_DATE

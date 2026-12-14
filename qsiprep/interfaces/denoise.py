@@ -1,18 +1,13 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-Interfaces for image denoising
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-
-"""
+"""Interfaces for image denoising."""
 
 import os
 
 import nibabel as nb
 import numpy as np
 import pandas as pd
-from nilearn.image import iter_img, load_img, threshold_img
+from nilearn.image import crop_img, iter_img, load_img, threshold_img
 from nipype import logging
 from nipype.interfaces.base import isdefined, traits
 from nipype.interfaces.mixins import reporting
@@ -55,6 +50,7 @@ class SeriesPreprocReport(reporting.ReportCapableInterface):
     input_spec = SeriesPreprocReportInputSpec
     output_spce = SeriesPreprocReportOutputSpec
     _n_cuts = 7
+    _report_labels = ('Raw Image', 'Denoised')
 
     def __init__(self, **kwargs):
         """Instantiate SeriesPreprocReportlet."""
@@ -82,9 +78,10 @@ class SeriesPreprocReport(reporting.ReportCapableInterface):
             scaled_diff = np.abs(corrected_data - orig_data).mean() / baseline
             differences.append(scaled_diff)
         title = str(self.__class__)[:-2].split('.')[-1]
-        pd.DataFrame(
-            {title + '_pre': pres, title + '_post': posts, title + '_change': differences}
-        ).to_csv(output_file, index=False)
+        columns = {title + '_pre': pres, title + '_post': posts, title + '_change': differences}
+        # Per-volume columns an interface recorded while it ran
+        columns.update(getattr(self, '_extra_confounds', {}))
+        pd.DataFrame(columns).to_csv(output_file, index=False)
         self._nmse_text = output_file
 
     def _generate_report(self):
@@ -121,7 +118,10 @@ class SeriesPreprocReport(reporting.ReportCapableInterface):
             contour_nii = load_img(self.inputs.mask)
         else:
             mask_nii = threshold_img(denoised_lowb_nii, 50)
-        cuts = cuts_from_bbox(contour_nii or mask_nii, cuts=self._n_cuts)
+
+        ref_nii = contour_nii or mask_nii
+        cuts = cuts_from_bbox(ref_nii, cuts=self._n_cuts)
+        _, crop_offset = crop_img(ref_nii, return_offset=True)
 
         # What image should be contoured?
         if field_nii is None:
@@ -144,7 +144,8 @@ class SeriesPreprocReport(reporting.ReportCapableInterface):
                 'moving-image',
                 estimate_brightness=True,
                 cuts=cuts,
-                label='Raw Image',
+                crop_offset=crop_offset,
+                label=self._report_labels[0],
                 lowb_contour=lowb_field_nii,
                 highb_contour=highb_field_nii,
                 compress=False,
@@ -155,7 +156,8 @@ class SeriesPreprocReport(reporting.ReportCapableInterface):
                 'fixed-image',
                 estimate_brightness=True,
                 cuts=cuts,
-                label='Denoised',
+                crop_offset=crop_offset,
+                label=self._report_labels[1],
                 lowb_contour=lowb_field_nii,
                 highb_contour=highb_field_nii,
                 compress=False,
@@ -166,6 +168,9 @@ class SeriesPreprocReport(reporting.ReportCapableInterface):
         self._calculate_nmse(input_dwi, denoised_nii)
 
     def _get_plotting_images(self):
-        """Implemented in subclasses to return the original image, the denoised image,
-        and optionally an image created during the denoieing step."""
+        """Return the images to plot in the report.
+
+        Implemented in subclasses to return the original image, the denoised image,
+        and optionally an image created during the denoising step.
+        """
         raise NotImplementedError()

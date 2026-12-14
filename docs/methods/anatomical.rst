@@ -1,0 +1,183 @@
+.. include:: ../links.rst
+
+.. _anatomical_methods:
+
+#####################
+Anatomical processing
+#####################
+
+:func:`qsiprep.workflows.anatomical.volume.init_anat_preproc_wf`
+
+*QSIPrep* uses the anatomical reference for three things: a brain mask, a
+tissue segmentation that the reports draw over the distortion correction
+results, and the definition of the subject's ``ACPC`` space that every
+output is written in. It also normalizes the reference to a template,
+so that atlases can be brought into the subject's space later.
+
+The reference can be the T1w or the T2w (``--anat-modality``). Whichever is
+chosen, the steps are:
+
+1. **Conform.** Every image of the reference contrast is reoriented to LPS+
+   and resampled to a common voxel size.
+2. **Merge.** If there are several images, they are N4-corrected and aligned
+   to one another, starting from an alignment of their centers of mass, since
+   sessions can place the head centimeters apart in scanner coordinates. With
+   ``--subject-anatomical-reference first-lex`` (the
+   default) they are registered to the first image in lexical order; with
+   ``unbiased`` an unbiased mid-point template is built instead. Its first
+   round registers every image to the first one and averages them after
+   resampling each once to their mean position; the second registers every
+   image to that template. The registration mask, made from the first image,
+   moves with the template. The extra cost of the unbiased template is small
+   for two images and about an order of magnitude for three or more.
+
+   The merged reference is an average made the way ANTs builds templates,
+   with ``AverageImages``: each aligned image is divided by its mean
+   intensity, the images are averaged, and the average is sharpened with a
+   Laplacian filter, which ANTs applies to counter the blur of averaging
+   resampled images. With ``first-lex`` the images are averaged where the
+   first one lies; with ``unbiased`` the reference is the first round's
+   average, at their mean position. A reference merged from several images
+   therefore has stronger edges than a single image, which is not averaged
+   and not sharpened.
+
+   The run stops with an error if an image did not land on the first: inside
+   the registration mask, every aligned image must correlate with the first
+   at 0.5 or more (aligned images of one head have scored 0.95-0.98,
+   misregistered ones 0.03-0.10).
+3. **Brain extraction** with SynthStrip :footcite:p:`synthstrip`.
+4. **Tissue segmentation** with SynthSeg :footcite:p:`synthseg1`, giving the
+   tissue-class ``dseg`` and the regional ``desc-aseg_dseg`` derivatives.
+
+   .. figure:: ../_static/segmentation.svg
+
+       The SynthSeg tissue classes drawn over the anatomical reference, as
+       shown in the report.
+
+   If T2w images are present alongside a T1w reference and the selected
+   distortion correction uses them (DRBUDDI, or unpile with
+   ``--sdc-anat-reference t2w``), several T2ws are first merged into one T2w
+   reference the way the reference contrast is in step 2, following
+   ``--subject-anatomical-reference`` and with the same check: images of one
+   contrast align with each other more closely than each of them does with
+   the T1w. The T2w reference is registered to the AC-PC-aligned T1w brain
+   with an affine ``antsRegistration``. Each T2w is then resampled into
+   ``ACPC`` in a single interpolation, through its merge transform and that
+   registration together. The resampled images are each divided by their
+   mean and averaged, without the sharpening that the merge applies to its
+   own averages. The result is written as ``desc-preproc_T2w``, with a
+   skull-desaturated copy (``desc-unfatsat_T2w``) that DRBUDDI and unpile
+   register to.
+
+   A T2w and a T1w from the same session (matched by the ``ses`` entity)
+   share the head position, and the merge has already found where the T1w
+   of that session lies. The registration starts from that T1w's transforms,
+   carried to the T2w reference by the T2w's own merge transform, so it only
+   has to remove the motion between the two scans. When no T2w shares a
+   session with a T1w it starts from an ``antsAI`` rotation search instead.
+   Every session's dMRI uses the same subject-level T2w, sessions without
+   anatomical images included.
+
+   The run stops with an error if the T2w covers less than 95% of the T1w
+   brain mask, or if its own brain mask overlaps the T1w's with a Dice
+   coefficient below 0.8.
+
+5. **AC-PC alignment.** The reference is rigidly registered to the template,
+   starting from an ``antsAI`` rotation search so that a strongly tilted head
+   is still found,
+   and the rigid transform defines ``ACPC`` space: the origin at the anterior
+   commissure and the axes aligned with the template's, but with the
+   subject's own brain shape and size. All outputs are written in this space.
+6. **Spatial normalization.** ``antsRegistration`` registers the reference to
+   the template in a multi-scale, mutual-information based, nonlinear scheme.
+   The forward and inverse transforms are written with the anatomical
+   derivatives. It runs once per standard space in ``--output-spaces``,
+   starting from the ``ACPC``-aligned reference, and is skipped when no
+   standard space is requested.
+
+   The subject's brain mask restricts this registration. The default
+   SynthStrip mask keeps CSF and dura at the brain border, whereas the
+   template's brain mask is tight around the brain, so in atrophied brains
+   the registration can pull the dura, rather than the cortex, onto the
+   template's brain edge. ``--force no-csf-synthstrip`` runs a second
+   SynthStrip with its ``--no-csf`` model and uses that tighter mask for
+   the nonlinear registration only. The AC-PC alignment, the saved
+   ``desc-brain_mask`` images and the DWI workflows keep the default mask,
+   so the flag changes the ``from-ACPC_to-<template>`` transforms and
+   nothing downstream of the masks.
+
+   .. raw:: html
+
+       <object type="image/svg+xml" data="../_static/T1MNINormalization.svg" style="width: 100%; aspect-ratio: 1108 / 470"></object>
+
+   The report's normalization figure alternates between the template and the
+   normalized T1w while the pointer is over it.
+
+The preprocessed reference defines ``ACPC`` space. With several input
+images, that space is not exactly aligned with any one of them; the
+``from-orig_to-anat`` transforms map each input into it.
+
+.. workflow::
+    :graph2use: orig
+    :simple_form: yes
+
+    from qsiprep_docs import ACPC_ANCHOR, OUTPUT_SPACES
+    from qsiprep.workflows.anatomical.volume import init_anat_preproc_wf
+
+    wf = init_anat_preproc_wf(
+        num_anat_images=1,
+        num_additional_t2ws=0,
+        has_rois=False,
+        output_spaces=OUTPUT_SPACES,
+        acpc_anchor=ACPC_ANCHOR,
+    )
+
+
+*******
+Lesions
+*******
+
+For patients with focal lesions (stroke, tumor resection), a binary lesion
+mask (1 inside the lesion) in the same space and resolution as the T1w,
+named ``sub-<label>_label-lesion_roi.nii.gz`` in ``anat/``, is used as a
+mask during spatial normalization :footcite:p:`brett2001`, so that healthy
+tissue is not warped into the lesion or the other way around.
+
+
+********
+Sessions
+********
+
+By default the anatomical images of all sessions are merged into one
+reference and one ``ACPC`` space per subject. ``--subject-anatomical-reference
+sessionwise`` processes each session with its own reference, its own space
+and its own report, which is required with ``--infant`` and appropriate
+whenever the anatomy changes between sessions.
+
+
+***********
+Infant data
+***********
+
+``--infant`` replaces the adult template with the MNIInfant cohort matching
+the participant's age (see :ref:`running` for where the age is read from).
+The cohort selection follows Nibabies. Brain extraction and segmentation are
+the same as for adults.
+
+
+*******************
+No anatomical image
+*******************
+
+With ``--anat-modality none`` there is no anatomical workflow. The b=0
+reference is registered directly to the template and only the rigid part of
+that registration is kept, which gives an AC-PC aligned b=0 that keeps the
+shape and size of the original. There is no tissue segmentation in the
+reports and no template normalization.
+
+
+**********
+References
+**********
+
+.. footbibliography::

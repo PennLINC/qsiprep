@@ -1,6 +1,7 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
+"""Calculate dwi confounds.
+
 Calculate dwi confounds
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -19,7 +20,8 @@ DEFAULT_MEMORY_MIN_GB = 0.01
 
 
 def init_dwi_confs_wf():
-    """
+    """Build a workflow that calculates confounds for a dwi series.
+
     This workflow calculates confounds for a dwi series, and aggregates them
     into a :abbr:`TSV (tab-separated value)` file, for use as nuisance
     regressors in a :abbr:`GLM (general linear model)`.
@@ -57,14 +59,12 @@ def init_dwi_confs_wf():
 
     """
     workflow = Workflow(name='dwi_confs_wf')
-    workflow.__desc__ = """\
-Several confounding time-series were calculated based on the
-preprocessed DWI: framewise displacement (FD) using the
-implementation in *Nipype* [following the definitions by @power_fd_dvars].
-The head-motion estimates calculated in the correction step were also
-placed within the corresponding confounds file. Slicewise cross correlation
-was also calculated.
-"""
+    workflow.__desc__ = (
+        '\n\nFramewise displacement (FD) was calculated from the head-motion estimates with '
+        'the implementation in *Nipype* [following the definitions by @power_fd_dvars]. FD, '
+        'the head-motion estimates and the slicewise quality measures from head motion '
+        'correction were saved as per-volume confounds. '
+    )
     inputnode = pe.Node(
         niu.IdentityInterface(
             fields=[

@@ -1,27 +1,38 @@
-"""
+"""Merging Distortion Groups.
+
 Merging Distortion Groups
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-.. autofunction:: init_dwi_hmc_wf
-.. autofunction:: init_dwi_model_hmc_wf
+.. autofunction:: init_distortion_group_merge_wf
 
 """
 
 import logging
 
 import nipype.pipeline.engine as pe
+from nipype.interfaces import ants
 from nipype.interfaces import utility as niu
 from niworkflows.engine.workflows import LiterateWorkflow as Workflow
+from qsiplan.adapters import assembly_to_sidecar
 
 from ... import config
 from ...interfaces import DerivativesDataSink
+from ...interfaces.bids import DerivativesMaybeDataSink, DerivativesSidecar
 from ...interfaces.dsi_studio import DSIStudioBTable
 from ...interfaces.dwi_merge import AveragePEPairs, MergeDWIs
-from ...interfaces.gradients import ExtractB0s
 from ...interfaces.mrtrix import MRTrixGradientTable
-from ...interfaces.nilearn import MaskWithinDWIFieldOfView, Merge
+from ...interfaces.nilearn import Merge
+from ...interfaces.noise_map import NOISE_QUANTITIES, ConcatNoiseMaps
 from ...interfaces.reports import GradientPlot, SeriesQC
-from .derivatives import init_dwi_derivatives_wf
+from ...interfaces.shoreline import MergeIterationSummaries
+from ...utils.spaces import resolution_entities
+from .derivatives import (
+    DENOISER_MAPS,
+    init_dwi_derivatives_wf,
+    writes_hmc_optimization,
+    written_denoiser_maps,
+)
+from .finalize import _grid_metadata
 from .qc import init_mask_overlap_wf, init_modelfree_qc_wf
 from .util import init_dwi_reference_wf
 
@@ -35,40 +46,90 @@ def init_distortion_group_merge_wf(
     source_file,
     output_prefix,
     name,
+    assembly=None,
+    units=(),
+    resolution=None,
+    write_shared_outputs=True,
+    space='ACPC',
+    figures_name_space=False,
 ) -> Workflow:
-    """Create an unbiased intramodal template for a subject. This aligns the b=0 references
-    from all the scans of a subject. Can be rigid, affine or nonlinear (BSplineSyN).
+    r"""Combine the finalized DWI series of several correction units into one output.
+
+    ``merging_strategy`` selects averaging or concatenation.
+
+    The inputnode has the following fields for each entry in ``inputs_list``:
+
+    ``[workflow_name]_image...``
+        One input for each volume in each input image.
+    ``[workflow_name]_bval...``
+        One input for each input image. path to the corresponding bval file
+    ``[workflow_name]_bvec...``
+        One input for each input image. path to the corresponding final bvec file
+    ``[workflow_name]_original_bvec...``
+        One input for each input image. Path to the original bvec file
+    ``[workflow_name]_original_image...``
+        One input for each input image. Path to the original dwi file
+    ``[workflow_name]_raw_concatenated_image``
+        One input for each input image. Path to the original images after concatenation
+    ``[workflow_name]_hmc_optimization_data``
+        One input for each input image. The unit's SHORELine iteration summary
+        (``outputnode.hmc_optimization_data`` of its ``dwi_preproc_wf``); only
+        consumed when the run writes the ``hmcOptimization`` derivative
+    ``[workflow_name]_confounds``
+        One input for each input image. Path to the confounds files
+    ``[workflow_name]_b0_ref``
+        One input for each input image. Path to the b=0 reference image
+    ``[workflow_name]_carpetplot_data``
+        One input for each input image. Path to the hmc carpetplot data
+    ``[workflow_name]_noise_map``, ``[workflow_name]_noise_map_meta``
+        One input for each input image. The unit's noise maps on the ACPC grid
+        and their sidecar; only consumed when a denoiser ran and the units are
+        concatenated
+    ``[workflow_name]_rank_map``, ``[workflow_name]_rank_map_meta``,
+    ``[workflow_name]_rank_density``, ``[workflow_name]_rank_density_meta``
+        The same for the unit's rank and rank density maps; only consumed when the
+        denoiser wrote them
 
     Parameters
     ----------
-    inputs_list: list of inputs
-        List if identifiers for inputs. There will be bvals, bvecs, niis and original
-        bvecs.
-    merging_strategy: str
+    merging_strategy : str
         'average': averages images that originally sampled the same q-space coordinate
         'concat': concatenates images in the 4th dimension
-
-
-    Inputs
-    ------
-    [workflow_name]_image...
-        One input for each volume in each input image.
-    [workflow_name]_bval...
-        One input for each input image. path to the corresponding bval file
-    [workflow_name]_bvec...
-        One input for each input image. path to the corresponding final bvec file
-    [workflow_name]_original_bvec...
-        One input for each input image. Path to the original bvec file
-    [workflow_name]_original_image...
-        One input for each input image. Path to the original dwi file
-    [workflow_name]_raw_concatenated_image
-        One input for each input image. Path to the original images after concatenation
-    [workflow_name]_confounds
-        One input for each input image. Path to the confounds files
-    [workflow_name]_b0_ref
-        One input for each input image. Path to the b=0 reference image
-    [workflow_name]_carpetplot_data
-        One input for each input image. Path to the hmc carpetplot data
+    inputs_list : list of str
+        List if identifiers for inputs. There will be bvals, bvecs, niis and original
+        bvecs.
+    source_file : str
+        Source file (relative to the ``dwi/`` directory) used to name the merged
+        derivatives and reports.
+    output_prefix : str
+        Prefix for the merged DWI series and the series QC file.
+    name : str
+        Name of workflow
+    assembly : :class:`~qsiplan.plan.OutputAssembly`, optional
+        The plan assembly this workflow realizes; with ``units`` (the member
+        :class:`~qsiplan.adapters.PreprocUnit`\ s) it drives the
+        merged output's provenance sidecar and the gradient plot's
+        phase-encoding colors.
+    units : tuple of :class:`~qsiplan.adapters.PreprocUnit`, optional
+        The correction units being merged. Their phase encoding directions color
+        the gradient plot, and they are recorded in the provenance sidecar when
+        ``assembly`` is given.
+    resolution : :class:`~qsiprep.utils.spaces.Resolution` or None, optional
+        The output resolution. Adds a ``res-<label>`` entity (none for
+        ``res-native``) to every sink this workflow owns, so sibling merge workflows
+        for the other resolutions do not write the same filenames.
+    write_shared_outputs : bool, optional
+        The sampling-scheme reportlet and the hmcOptimization sidecar do not vary by
+        output space, so exactly one merge workflow per output writes them. Pass
+        ``True`` for the first DWI spec and ``False`` for the rest.
+    space : str, optional
+        The ``space-`` entity of the merged series: ``ACPC``, ``anat`` or
+        ``subject`` (a subject-level dwiref; a distortion-group dwiref is never
+        merged). Outside ACPC, ``inputnode.to_acpc_transform`` carries the merged
+        mask into ACPC for its Dice with the anatomical mask.
+    figures_name_space : bool, optional
+        Add ``space-`` to the reportlets, as finalize does when a space other than
+        ACPC was requested.
 
     Outputs
     -------
@@ -76,18 +137,21 @@ def init_distortion_group_merge_wf(
         The input images merged into a single image (averaged or concatenated)
     merged_bval
         The bvals corresponding to merged_image
-    merged_bvec
-        The bvecs corresponding to merged_image
-    merged_qc
-        The Before/After QC file
-    merged_interactive_report
-        The interactive report data
+    bvecs_t1
+        The bvecs corresponding to merged_image, in ACPC space
+    t1_b0_ref
+        The b=0 reference of the merged series, in ACPC space
+    dwi_mask_t1
+        Brain mask for the merged series, in ACPC space
+    cnr_map_t1
+        Contrast-to-noise map for the merged series
     """
-
     workflow = Workflow(name=name)
+    res_entities = resolution_entities(resolution)
+    figure_entities = {**res_entities, **({'space': space} if figures_name_space else {})}
     source_file = 'dwi/' + source_file
     sanitized_inputs = [name.replace('-', '_') for name in inputs_list]
-    input_names = ['t1_brain', 't1_mask', 't1_seg']
+    input_names = ['t1_brain', 't1_mask', 't1_seg', 'dwi_sampling_grid', 'to_acpc_transform']
     for suffix in [
         '_image',
         '_bval',
@@ -99,6 +163,12 @@ def init_distortion_group_merge_wf(
         '_original_image',
         '_raw_concatenated_image',
         '_confounds',
+        '_hmc_optimization_data',
+        *(
+            f'_{denoiser_map.field}{meta}'
+            for denoiser_map in DENOISER_MAPS
+            for meta in ('', '_meta')
+        ),
     ]:
         input_names += [name + suffix for name in sanitized_inputs]
     inputnode = pe.Node(niu.IdentityInterface(fields=input_names), name='inputnode')
@@ -107,19 +177,13 @@ def init_distortion_group_merge_wf(
             fields=[
                 'merged_image',
                 'merged_bval',
-                'merged_bvec',
-                'merged_qc',
-                'merged_cnr_map',
                 'dwi_mask_t1',
                 'cnr_map_t1',
-                'merged_bval',
                 'bvecs_t1',
                 'btable_t1',
-                'local_bvecs_t1',
                 't1_b0_ref',
                 'confounds',
                 'gradient_table_t1',
-                'hmc_optimization_data',
             ]
         ),
         name='outputnode',
@@ -164,20 +228,19 @@ def init_distortion_group_merge_wf(
     if merging_strategy.lower() == 'average':
         distortion_merger = pe.Node(AveragePEPairs(), name='distortion_merger')
         workflow.connect([
-            (merge_original_bvec, distortion_merger, [('out', 'original_bvec_files')]),
             (merge_carpetplot_data, distortion_merger, [('out', 'carpetplot_data')]),
         ])  # fmt:skip
     elif merging_strategy.startswith('concat'):
-        distortion_merger = pe.Node(MergeDWIs(), name='distortion_merger')
+        distortion_merger = pe.Node(
+            MergeDWIs(merged_prefix=output_prefix), name='distortion_merger'
+        )
+    else:
+        raise ValueError(f'Unknown merging_strategy: {merging_strategy!r}')
     b0_ref_wf = init_dwi_reference_wf(
         name='merged_b0_ref',
         gen_report=True,
         source_file=source_file,
-    )
-    extract_merged_b0 = pe.Node(ExtractB0s(), name='extract_merged_b0')
-    refine_merged_mask = pe.Node(
-        MaskWithinDWIFieldOfView(),
-        name='refine_merged_mask',
+        sink_entities=figure_entities,
     )
     concat_cnr_images = pe.Node(Merge(), name='concat_cnr_images')
 
@@ -185,6 +248,7 @@ def init_distortion_group_merge_wf(
         (merge_images, distortion_merger, [('out', 'dwi_files')]),
         (merge_bval, distortion_merger, [('out', 'bval_files')]),
         (merge_bvec, distortion_merger, [('out', 'bvec_files')]),
+        (merge_original_bvec, distortion_merger, [('out', 'original_bvec_files')]),
         (merge_original_image, distortion_merger, [('out', 'bids_dwi_files')]),
         (merge_raw_concatenated_image, distortion_merger, [('out', 'raw_concatenated_files')]),
         (merge_b0_refs, distortion_merger, [('out', 'b0_refs')]),
@@ -194,7 +258,7 @@ def init_distortion_group_merge_wf(
     ])  # fmt:skip
 
     # Calculate QC on the merged raw and processed data
-    raw_qc_wf = init_modelfree_qc_wf(bvec_convention='auto', name='raw_qc_wf')
+    raw_qc_wf = init_modelfree_qc_wf(bvec_convention='auto', skull_strip=True, name='raw_qc_wf')
     processed_qc_wf = init_modelfree_qc_wf(
         bvec_convention='DIPY',  # Always LPS+ when resampled
         name='processed_qc_wf',
@@ -203,13 +267,29 @@ def init_distortion_group_merge_wf(
     series_qc = pe.Node(SeriesQC(output_file_name=output_prefix), name='series_qc')
     ds_series_qc = pe.Node(
         DerivativesDataSink(
+            # The QC describes the merged series in its space, as in finalize.py.
+            space=space,
             desc='image',
             suffix='qc',
             extension='tsv',
             source_file=source_file,
             base_directory=config.execution.output_dir,
+            **res_entities,
         ),
         name='ds_series_qc',
+        run_without_submitting=True,
+        mem_gb=DEFAULT_MEMORY_MIN_GB,
+    )
+    # Only written when DSI Studio or cs_dmri could not measure a QC stage; see SeriesQC.
+    ds_report_qc_warnings = pe.Node(
+        DerivativesMaybeDataSink(
+            datatype='figures',
+            desc='qcwarnings',
+            suffix='dwi',
+            source_file=source_file,
+            **figure_entities,
+        ),
+        name='ds_report_qc_warnings',
         run_without_submitting=True,
         mem_gb=DEFAULT_MEMORY_MIN_GB,
     )
@@ -218,20 +298,186 @@ def init_distortion_group_merge_wf(
     gtab_t1 = pe.Node(MRTrixGradientTable(), name='gtab_t1')
     btab_t1 = pe.Node(DSIStudioBTable(bvec_convention='DIPY'), name='btab_t1')
     t1_dice_calc = init_mask_overlap_wf(name='t1_dice_calc')
-    gradient_plot = pe.Node(GradientPlot(), name='gradient_plot', run_without_submitting=True)
-    ds_report_gradients = pe.Node(
-        DerivativesDataSink(
-            datatype='figures',
-            desc='samplingscheme',
-            suffix='dwi',
-            source_file=source_file,
-        ),
-        name='ds_report_gradients',
-        run_without_submitting=True,
-        mem_gb=DEFAULT_MEMORY_MIN_GB,
+    if write_shared_outputs:
+        # bvecs do not change with the output grid, so one merge workflow per
+        # output draws the sampling scheme.
+        gradient_plot = pe.Node(GradientPlot(), name='gradient_plot', run_without_submitting=True)
+        if units:
+            gradient_plot.inputs.source_pe_dirs = {
+                path: overrides['PhaseEncodingDirection']
+                for unit in units
+                for path, overrides in unit.sidecar_overrides().items()
+            }
+        ds_report_gradients = pe.Node(
+            DerivativesDataSink(
+                datatype='figures',
+                desc='samplingscheme',
+                suffix='dwi',
+                source_file=source_file,
+            ),
+            name='ds_report_gradients',
+            run_without_submitting=True,
+            mem_gb=DEFAULT_MEMORY_MIN_GB,
+        )
+        workflow.connect([
+            (outputnode, gradient_plot, [('bvecs_t1', 'final_bvec_file')]),
+            (distortion_merger, gradient_plot, [
+                ('out_bvec', 'orig_bvec_files'),
+                ('out_bval', 'orig_bval_files'),
+                ('original_images', 'source_files'),
+            ]),
+            (gradient_plot, ds_report_gradients, [('plot_file', 'in_file')]),
+        ])  # fmt:skip
+
+    dwi_derivatives_wf = init_dwi_derivatives_wf(
+        source_file=source_file,
+        resolution=resolution,
+        space=space,
+        write_hmc_optimization=write_shared_outputs,
     )
 
-    dwi_derivatives_wf = init_dwi_derivatives_wf(source_file=source_file)
+    # Averaged phase-encoding pairs mix two series per volume, so only concat gets maps
+    denoiser_maps = written_denoiser_maps()
+    if denoiser_maps and merging_strategy.startswith('concat'):
+        for denoiser_map in denoiser_maps:
+            field = denoiser_map.field
+            prefix = field.removesuffix('_map')
+            merge_maps = pe.Node(niu.Merge(len(sanitized_inputs)), name=f'merge_{prefix}_maps')
+            merge_meta = pe.Node(niu.Merge(len(sanitized_inputs)), name=f'merge_{prefix}_meta')
+            concat_maps = pe.Node(
+                ConcatNoiseMaps(kind=denoiser_map.kind),
+                name=f'concat_{prefix}_maps',
+                mem_gb=DEFAULT_MEMORY_MIN_GB,
+            )
+            for input_num, input_name in enumerate(sanitized_inputs):
+                workflow.connect([
+                    (inputnode, merge_maps, [
+                        (f'{input_name}_{field}', 'in%d' % (input_num + 1)),
+                    ]),
+                    (inputnode, merge_meta, [
+                        (f'{input_name}_{field}_meta', 'in%d' % (input_num + 1)),
+                    ]),
+                ])  # fmt:skip
+
+            workflow.connect([
+                (merge_maps, concat_maps, [('out', 'noise_maps')]),
+                (merge_meta, concat_maps, [('out', 'meta_dicts')]),
+                (distortion_merger, concat_maps, [
+                    ('merged_denoising_confounds', 'confounds_file'),
+                ]),
+                (concat_maps, dwi_derivatives_wf, [
+                    ('out_file', f'inputnode.{field}_t1'),
+                    ('meta_dict', f'inputnode.{field}_meta'),
+                ]),
+                (concat_maps, series_qc, [
+                    ('out_file', f'{field}_file'),
+                    ('meta_dict', f'{field}_meta'),
+                ]),
+            ])  # fmt:skip
+            if denoiser_map.kind == 'noise':
+                series_qc.inputs.noise_quantity = NOISE_QUANTITIES[config.workflow.denoise_method]
+    elif denoiser_maps and write_shared_outputs:
+        LOGGER.warning(
+            'No ACPC denoiser maps are written for %s: averaging phase-encoding '
+            'pairs combines two series in each volume. The native maps of each series are '
+            'still written.',
+            output_prefix,
+        )
+
+    # dwi_derivatives_wf builds a ds_optimization sink under the same condition,
+    # and that sink's in_file is mandatory: feed it or the merged output's
+    # datasink fails at run time. The per-unit finalize workflows return before
+    # their derivatives under --distortion-group-merge, so this is the only
+    # place the units' SHORELine iteration summaries get written: stacked into
+    # one table, a row's input_name saying which unit it came from.
+    if write_shared_outputs and writes_hmc_optimization():
+        merge_hmc_optimization = pe.Node(
+            niu.Merge(len(sanitized_inputs)), name='merge_hmc_optimization'
+        )
+        merge_iteration_summaries = pe.Node(
+            MergeIterationSummaries(input_names=list(inputs_list)),
+            name='merge_iteration_summaries',
+            mem_gb=DEFAULT_MEMORY_MIN_GB,
+        )
+        for input_num, input_name in enumerate(sanitized_inputs):
+            workflow.connect([
+                (inputnode, merge_hmc_optimization, [
+                    (input_name + '_hmc_optimization_data', 'in%d' % (input_num + 1)),
+                ]),
+            ])  # fmt:skip
+        workflow.connect([
+            (merge_hmc_optimization, merge_iteration_summaries, [
+                ('out', 'iteration_summary_files'),
+            ]),
+            (merge_iteration_summaries, dwi_derivatives_wf, [
+                ('iteration_summary_file', 'inputnode.hmc_optimization_data'),
+            ]),
+        ])  # fmt:skip
+
+    # Write the provenance sidecar for the merged derivative, mirroring the
+    # direct (single-run) path's unit sidecar in finalize.py.
+    if assembly is not None:
+        merged_sidecar = pe.Node(
+            DerivativesSidecar(
+                sidecar_data=assembly_to_sidecar(assembly, list(units)),
+                source_file=source_file,
+            ),
+            name='merged_sidecar',
+        )
+        # A res-native* grid is reported nowhere but here: its size is only known
+        # at run time, and finalize.py builds no grid_metadata for a unit that gets
+        # merged. Computed by the same function as the direct path, so both report
+        # the size the same way.
+        grid_metadata = pe.Node(
+            niu.Function(
+                input_names=['grid_file', 'label'],
+                output_names=['meta_dict'],
+                function=_grid_metadata,
+            ),
+            name='grid_metadata',
+            run_without_submitting=True,
+        )
+        if res_entities:
+            grid_metadata.inputs.label = resolution.label
+        workflow.connect([
+            (inputnode, grid_metadata, [('dwi_sampling_grid', 'grid_file')]),
+            (grid_metadata, merged_sidecar, [('meta_dict', 'extra_data')]),
+        ])  # fmt:skip
+        ds_merged_sidecar = pe.Node(
+            DerivativesDataSink(
+                space=space,
+                desc='preproc',
+                extension='.json',
+                source_file=source_file,
+                base_directory=config.execution.output_dir,
+                **res_entities,
+            ),
+            name='ds_merged_sidecar',
+            run_without_submitting=True,
+            mem_gb=DEFAULT_MEMORY_MIN_GB,
+        )
+        workflow.connect([
+            (merged_sidecar, ds_merged_sidecar, [('derivatives_json', 'in_file')]),
+        ])  # fmt:skip
+
+    # The anatomical mask is in ACPC, so the Dice is computed there, as in finalize.py
+    if space == 'ACPC':
+        workflow.connect([
+            (b0_ref_wf, t1_dice_calc, [('outputnode.dwi_mask', 'inputnode.dwi_mask')]),
+        ])  # fmt:skip
+    else:
+        mask_to_acpc = pe.Node(
+            ants.ApplyTransforms(interpolation='NearestNeighbor', float=True),
+            name='dwi_mask_to_acpc',
+        )
+        workflow.connect([
+            (b0_ref_wf, mask_to_acpc, [('outputnode.dwi_mask', 'input_image')]),
+            (inputnode, mask_to_acpc, [
+                ('t1_mask', 'reference_image'),
+                ('to_acpc_transform', 'transforms'),
+            ]),
+            (mask_to_acpc, t1_dice_calc, [('output_image', 'inputnode.dwi_mask')]),
+        ])  # fmt:skip
 
     workflow.connect([
         # Mask the new b=0 reference
@@ -243,15 +489,8 @@ def init_distortion_group_merge_wf(
         ]),
         (b0_ref_wf, outputnode, [
             ('outputnode.ref_image', 't1_b0_ref'),
+            ('outputnode.dwi_mask', 'dwi_mask_t1'),
         ]),
-        (distortion_merger, extract_merged_b0, [
-            ('out_dwi', 'dwi_series'),
-            ('out_bval', 'bval_file'),
-        ]),
-        (distortion_merger, refine_merged_mask, [('out_dwi', 'dwi_series')]),
-        (extract_merged_b0, refine_merged_mask, [('b0_average', 'b0_image')]),
-        (b0_ref_wf, refine_merged_mask, [('outputnode.dwi_mask', 'in_mask')]),
-        (refine_merged_mask, outputnode, [('out_mask', 'dwi_mask_t1')]),
 
         # QC connections
         (distortion_merger, raw_qc_wf, [
@@ -267,10 +506,13 @@ def init_distortion_group_merge_wf(
         (distortion_merger, series_qc, [('merged_denoising_confounds', 'confounds_file')]),
         (raw_qc_wf, series_qc, [('outputnode.qc_summary', 'pre_qc')]),
         (processed_qc_wf, series_qc, [('outputnode.qc_summary', 't1_qc')]),
-        (refine_merged_mask, t1_dice_calc, [('out_mask', 'inputnode.dwi_mask')]),
+        (b0_ref_wf, processed_qc_wf, [('outputnode.dwi_mask', 'inputnode.mask_file')]),
         (inputnode, t1_dice_calc, [('t1_mask', 'inputnode.anatomical_mask')]),
         (t1_dice_calc, series_qc, [('outputnode.dice_score', 't1_dice_score')]),
+        (b0_ref_wf, series_qc, [('outputnode.dwi_mask', 't1_mask_file')]),
+        (dwi_derivatives_wf, series_qc, [('tsnr.out_file', 't1_tsnr_file')]),
         (series_qc, ds_series_qc, [('series_qc_file', 'in_file')]),
+        (series_qc, ds_report_qc_warnings, [('qc_warnings_report', 'in_file')]),
         (distortion_merger, outputnode, [
             ('out_bval', 'merged_bval'),
             ('out_bvec', 'bvecs_t1'),
@@ -278,14 +520,7 @@ def init_distortion_group_merge_wf(
             ('merged_denoising_confounds', 'confounds'),
         ]),
 
-        # Report the merged gradients
-        (outputnode, gradient_plot, [('bvecs_t1', 'final_bvec_file')]),
-        (distortion_merger, gradient_plot, [
-            ('out_bvec', 'orig_bvec_files'),
-            ('out_bval', 'orig_bval_files'),
-            ('original_images', 'source_files'),
-        ]),
-        (gradient_plot, ds_report_gradients, [('plot_file', 'in_file')]),
+        # Gradient tables for the merged series
         (distortion_merger, gtab_t1, [
             ('out_bval', 'bval_file'),
             ('out_bvec', 'bvec_file'),
@@ -304,11 +539,9 @@ def init_distortion_group_merge_wf(
             ('cnr_map_t1', 'inputnode.cnr_map_t1'),
             ('merged_bval', 'inputnode.bvals_t1'),
             ('bvecs_t1', 'inputnode.bvecs_t1'),
-            ('local_bvecs_t1', 'inputnode.local_bvecs_t1'),
             ('t1_b0_ref', 'inputnode.t1_b0_ref'),
             ('gradient_table_t1', 'inputnode.gradient_table_t1'),
             ('btable_t1', 'inputnode.btable_t1'),
-            ('hmc_optimization_data', 'inputnode.hmc_optimization_data'),
         ]),
     ])  # fmt:skip
 

@@ -22,9 +22,53 @@
 #
 from pathlib import Path
 
-from nireports.assembler.report import Report
+from nireports.assembler.report import Report as NiReportsReport
 
 from qsiprep import config, data
+
+# nireports titles each combination of ordering entities "Reports for: <entities>.",
+# which is "Reports for: ." for figures that have none of them.
+_EMPTY_COMBINATION_TITLE = 'Reports for: .'
+_UNORDERED_TITLE = 'Reports for: merged scans.'
+
+
+class Report(NiReportsReport):
+    """A nireports Report that keeps figures lacking every ordering entity.
+
+    A section with an ``ordering`` (e.g., ``session,acquisition,run``) is split into one
+    block per combination of those entities' values.
+    nireports drops the combination in which every ordering entity is absent,
+    so once any figure carries one of the entities,
+    figures without any of them disappear from the report.
+    In QSIPrep, that happens when several runs are merged:
+    the per-run denoising and unringing figures keep their ``run`` entity,
+    while the figures of the merged series have none.
+    """
+
+    @staticmethod
+    def _process_orderings(orderings, hits):
+        entities, value_combos = NiReportsReport._process_orderings(orderings, hits)
+        if not value_combos:
+            # No figure has an ordering entity, so the section is not split at all.
+            return entities, value_combos
+
+        none_member = (None,) * len(orderings)
+        has_unordered = any(
+            tuple(hit.get_entities().get(k, None) for k in orderings) == none_member
+            for hit in hits
+        )
+        if has_unordered:
+            # Query with every kept entity absent, after the per-entity blocks.
+            value_combos.append((None,) * len(entities))
+
+        return entities, value_combos
+
+    def index(self, config):
+        super().index(config)
+        for section in self.sections:
+            for reportlet in section.reportlets:
+                if reportlet.title == _EMPTY_COMBINATION_TITLE:
+                    reportlet.title = _UNORDERED_TITLE
 
 
 def run_reports(
@@ -77,16 +121,24 @@ def generate_reports(
 
     Parameters
     ----------
-    processing_list : :obj:`list` of :obj:`tuple`
+    processing_list : list of tuple
         (subject label, list of session labels) for each processing group.
-    subject_anatomical_reference : {"sessionwise", "unbiased", "first-lex"}
+    subject_anatomical_reference : {'sessionwise', 'unbiased', 'first-lex'}
         Determines what each report covers.
         With "sessionwise" there is one report per session,
         otherwise there is one report per subject.
-    report_output_level : {"root", "subject", "session"}
+    report_output_level : {'root', 'subject', 'session'}
         Directory level at which the reports are written.
         Session-level reports are only possible for session-wise reports,
         so subject-wise reports fall back to the subject level with a warning.
+    output_dir : str or pathlib.Path
+        QSIPrep output directory, which also holds the reportlets.
+    run_uuid : str
+        Unique identifier of this run, used in the names of error files.
+    bootstrap_file : str or pathlib.Path or None, optional
+        Report specification file. If None, the packaged ``reports-spec.yml`` is used.
+    work_dir : str or None, optional
+        Working directory. Currently unused.
     """
     bootstrap_file = data.load('reports-spec.yml') if bootstrap_file is None else bootstrap_file
 
@@ -102,9 +154,9 @@ def generate_reports(
             # The report covers the subject as a whole.
             session_ids = [None]
 
-        for session_id in session_ids:
+        for session_label in session_ids:
             output_level = report_output_level
-            if output_level == 'session' and session_id is None:
+            if output_level == 'session' and session_label is None:
                 output_level = 'subject'
                 config.loggers.workflow.warning(
                     'Session-level reports were requested, '
@@ -112,21 +164,21 @@ def generate_reports(
                     'Writing out reports to subject level.'
                 )
 
-            if session_id is None:
+            if session_label is None:
                 html_report = f'sub-{subject_id}.html'
                 errorname = f'report-{run_uuid}-{subject_label}.err'
                 session_entity = {}
             else:
-                html_report = f'sub-{subject_id}_ses-{session_id}.html'
-                errorname = f'report-{run_uuid}-{subject_label}-{session_id}.err'
-                session_entity = {'session': session_id}
+                html_report = f'sub-{subject_id}_ses-{session_label}.html'
+                errorname = f'report-{run_uuid}-{subject_label}-{session_label}.err'
+                session_entity = {'session': session_label}
 
             if output_level == 'root':
                 report_dir = Path(output_dir)
             elif output_level == 'subject':
                 report_dir = Path(output_dir) / f'sub-{subject_id}'
             else:
-                report_dir = Path(output_dir) / f'sub-{subject_id}' / f'ses-{session_id}'
+                report_dir = Path(output_dir) / f'sub-{subject_id}' / f'ses-{session_label}'
 
             report_error = run_reports(
                 report_dir,

@@ -1,4 +1,5 @@
-"""
+"""HMC + SDC backend that wraps TORTOISEV4 DIFFPREP.
+
 HMC + SDC backend that wraps TORTOISEV4 DIFFPREP
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -10,16 +11,14 @@ Susceptibility distortion correction is performed with **TORTOISE-native** tools
 where possible:
 
 * reverse-PE (``epi`` / ``rpe_series``) -> DRBUDDI (:func:`init_drbuddi_wf`)
-* GRE / phase fieldmaps -> qsiprep's fieldmap machinery (:func:`init_sdc_wf`)
-* fieldmap-less with a T2w -> TORTOISE ``--epi T2Wreg`` (baked in), else SyN
-* nothing -> HMC only
+* GRE / phase fieldmaps, SyN and unpile -> qsiprep's fieldmap machinery
+  (:func:`init_sdc_wf`)
+* no fieldmap -> SynB0 + TOPUP after DIFFPREP, else HMC only
 
 This mirrors the SDC coverage of :func:`~qsiprep.workflows.dwi.fsl.init_fsl_hmc_wf`.
 """
 
-import json
-from importlib.resources import files
-
+import numpy as np
 from nipype.interfaces import ants
 from nipype.interfaces import utility as niu
 from nipype.pipeline import engine as pe
@@ -27,22 +26,35 @@ from niworkflows.engine.workflows import LiterateWorkflow as Workflow
 
 from ... import config
 from ...interfaces.gradients import ExtractB0s, SliceQC
+from ...interfaces.jacobian import OkanQuadraticJacobian
 from ...interfaces.nilearn import EnhanceB0
 from ...interfaces.shoreline import CalculateCNR
 from ...interfaces.tortoise import (
     DIFFPREP,
+    DIFFPREP_CENTER_TEXT,
     ConcatenateDIFFPREPGroups,
+    DIFFPREPDisplacementFields,
     DIFFPREPMotionParams,
     DIFFPREPSplitOutputs,
     SplitDWIsByDistortionGroup,
     SynthesizeDWIs,
     TORTOISEConvert,
+    defer_diffprep_resampling,
     generate_diffprep_boilerplate,
 )
+from ...utils.bids import find_bval
+from ...utils.diffprep_config import load_diffprep_config
 from ...utils.gpu import gpu_enabled
-from ...utils.resources import as_path
-from ..fieldmap.base import init_sdc_wf
-from ..fieldmap.drbuddi import init_drbuddi_wf
+from ...utils.sdc import eddy_applies_topup
+from ..fieldmap.base import NO_SDC_DESC, SDC_ANAT_CONNECTIONS, init_gre_seed_wf, init_sdc_wf
+from ..fieldmap.drbuddi import init_drbuddi_wf, seeds_from_gre
+from ..fieldmap.synb0 import connect_post_hmc_synb0_topup
+from .gradwarp import (
+    connect_gradwarp_coreg_reference,
+    connect_gradwarp_sdc_reference,
+    connect_gradwarp_sdc_volumes,
+    resolve_gradwarp_plan,
+)
 from .util import init_dwi_reference_wf, tortoise_convert_mem_gb
 
 # BIDS PhaseEncodingDirection axes already match what TORTOISEProcess expects
@@ -51,31 +63,14 @@ from .util import init_dwi_reference_wf, tortoise_convert_mem_gb
 _VALID_PE = {'i', 'i-', 'j', 'j-', 'k', 'k-'}
 
 
-def _listify(value):
-    """Wrap a single transform path in a list for MapNode/MultiObject inputs."""
+def _as_transform_list(value):
+    """Wrap a single transform path in a list for MapNode/MultiObject inputs.
+
+    Deliberately not named ``_listify``: ``resampling._listify`` has different
+    semantics (it asserts single-element-ness and passes ``Undefined``
+    through), and this module calls ``gradwarp`` helpers that use *that* one.
+    """
     return [value]
-
-
-def _load_diffprep_config(config_path):
-    """Load a --diffprep-config JSON, or return defaults."""
-    if config_path is None:
-        config_path = as_path(files('qsiprep.data') / 'diffprep_params.json')
-    with open(config_path) as fobj:
-        cfg = json.load(fobj)
-    cfg.setdefault('b0_id', -1)
-    cfg.setdefault('is_human_brain', True)
-    cfg.setdefault('rot_eddy_center', 'isocenter')
-    cfg.setdefault('extra_args', [])
-    # --hmc-model exposes a single "tortoise" value, so this is the only way to
-    # reach DIFFPREP's rigid-only ('motion') or 'cubic' eddy modes.
-    cfg.setdefault('correction_mode', 'quadratic')
-    # No default for "use_cuda": its absence must stay observable so a shipped
-    # default is never mistaken for user intent (see _legacy_use_cuda below).
-    # Opt-in MAPMRI shell synthesis for DRBUDDI's registration target;
-    # None/0 = off.
-    cfg.setdefault('drbuddi_synth_shell_bval', None)
-    cfg.setdefault('drbuddi_synth_shell_ndirs', 30)
-    return cfg
 
 
 def _resolve_phase_encoding(pe_dir):
@@ -91,7 +86,9 @@ def _resolve_phase_encoding(pe_dir):
 
 
 def _write_sidecar_json(nii_file, phase_encoding_direction, working_dir=None):
-    """Function-node helper. Writes a BIDS-style JSON sidecar with the same
+    """Write a BIDS-style JSON sidecar that TORTOISEProcess can read.
+
+    Function-node helper. Writes a BIDS-style JSON sidecar with the same
     basename as ``nii_file`` so TORTOISEProcess can read PhaseEncodingDirection
     from it.
 
@@ -99,6 +96,9 @@ def _write_sidecar_json(nii_file, phase_encoding_direction, working_dir=None):
     the basename is reused. Keeping the output in the node's directory lets the
     ``copyfile=True`` propagation to the ``diffprep`` node stage a valid sidecar
     even after the upstream node's cache is cleared.
+
+    Every import is local: nipype runs a Function node's source on its own,
+    so module-level imports are not visible here.
     """
     import json
     import os
@@ -117,7 +117,7 @@ def _write_sidecar_json(nii_file, phase_encoding_direction, working_dir=None):
 
 
 def _write_pe_json_node(name):
-    """A function-node that writes a PhaseEncodingDirection sidecar for TORTOISE."""
+    """Create a function-node that writes a PhaseEncodingDirection sidecar for TORTOISE."""
     return pe.Node(
         niu.Function(
             input_names=['nii_file', 'phase_encoding_direction', 'working_dir'],
@@ -128,8 +128,38 @@ def _write_pe_json_node(name):
     )
 
 
+def _diffprep_run_bvals(unit):
+    """Read the b-values of each DIFFPREP run, or ``None`` when a series has no ``.bval``.
+
+    A reverse-PE series is corrected by one DIFFPREP run per phase-encoding
+    polarity, and every other unit by a single run.
+    """
+    if unit.has_bidirectional_dwi:
+        runs = [list(unit.plus_files), list(unit.minus_files)]
+    else:
+        runs = [list(unit.dwi_files)]
+    run_bvals = []
+    for files in runs:
+        bvals = []
+        for path in files:
+            bval_file = find_bval(path)
+            if bval_file is None:
+                return None
+            bvals.append(np.loadtxt(bval_file, ndmin=1))
+        run_bvals.append(np.concatenate(bvals))
+    return run_bvals
+
+
 def _build_rpe_diffprep_stage(
-    workflow, inputnode, diffprep_kwargs, pe_axis, b0_threshold, n_procs, mem_gb
+    workflow,
+    inputnode,
+    diffprep_kwargs,
+    pe_axis,
+    b0_threshold,
+    n_procs,
+    mem_gb,
+    sidecars,
+    uncorrected,
 ):
     """Wire the per-phase-encoding-direction DIFFPREP stage for ``rpe_series``.
 
@@ -137,17 +167,17 @@ def _build_rpe_diffprep_stage(
     (denoised + b0-harmonized) series is re-split into its two PE groups, each
     single-PE group is corrected by its own DIFFPREP run, and the two corrected
     outputs are recombined in the original volume order. The returned node
-    exposes the same ``corrected_dwi_file`` / ``corrected_bmtxt_file`` /
-    ``transformations_file`` triple as a single DIFFPREP node, so everything
-    downstream (split, QC, CNR, motion params, DRBUDDI) is identical.
+    exposes the same outputs as a single DIFFPREP node, so everything
+    downstream (split, QC, CNR, motion params, DRBUDDI) is identical;
+    ``uncorrected`` says whether that includes ``uncorrected_dwi_file``.
 
     Returns
     -------
     nipype.pipeline.engine.Node
-        The ``ConcatenateDIFFPREPGroups`` node providing the recombined triple.
+        The ``ConcatenateDIFFPREPGroups`` node providing the recombined outputs.
     """
     split_groups = pe.Node(
-        SplitDWIsByDistortionGroup(pe_axis=pe_axis, b0_threshold=b0_threshold),
+        SplitDWIsByDistortionGroup(pe_axis=pe_axis, b0_threshold=b0_threshold, sidecars=sidecars),
         name='split_rpe_groups',
         mem_gb=mem_gb,
     )
@@ -192,40 +222,45 @@ def _build_rpe_diffprep_stage(
                 ('transformations_file', f'group{group_id}_transformations_file'),
             ]),
         ])  # fmt:skip
+        if uncorrected:
+            workflow.connect([
+                (diffprep, recombine, [
+                    ('uncorrected_dwi_file', f'group{group_id}_uncorrected_dwi_file'),
+                ]),
+            ])  # fmt:skip
 
     return recombine
 
 
 def init_diffprep_hmc_wf(
-    scan_groups,
+    unit,
     source_file,
     t2w_sdc,
-    dwi_metadata=None,
     name='diffprep_hmc_wf',
 ):
-    """HMC + SDC workflow that uses TORTOISEV4 DIFFPREP for motion + eddy
-    correction, and TORTOISE-native SDC (DRBUDDI / T2Wreg) or qsiprep's own
-    fieldmap machinery.
+    """Build an HMC + SDC workflow that uses TORTOISEV4 DIFFPREP.
+
+    HMC + SDC workflow that uses TORTOISEV4 DIFFPREP for motion + eddy
+    correction, and TORTOISE-native SDC (DRBUDDI) or qsiprep's own fieldmap
+    machinery.
 
     Drop-in peer of :func:`~qsiprep.workflows.dwi.fsl.init_fsl_hmc_wf` with an
-    identical inputnode/outputnode contract. The TORTOISE binary writes the
-    corrected DWI directly, so this workflow follows the same "bake the
-    correction in, emit identity per-volume affines" pattern that
-    ``init_fsl_hmc_wf`` uses for FSL eddy.
+    identical inputnode/outputnode contract. DIFFPREP's corrected series feeds
+    QC, CNR and SDC estimation; the output is resampled from the series DIFFPREP
+    read, with each volume's transform as a displacement field, unless
+    ``extra_args`` make the corrected series more than that resampling
+    (:func:`~qsiprep.interfaces.tortoise.defer_diffprep_resampling`).
 
     Parameters
     ----------
-    scan_groups : dict
-        Same scan-groups dict the other HMC backends consume.
+    unit : :class:`~qsiplan.adapters.PreprocUnit`
+        The DWI series to correct together and the fieldmap that corrects them.
     source_file : str
         Path to the source DWI file (used for report naming).
     t2w_sdc : bool
         Whether a T2w image is available for distortion correction (used for
-        DRBUDDI's multi-modal registration and for the fieldmap-less T2Wreg
-        path).
-    dwi_metadata : dict, optional
-        BIDS sidecar metadata (used for the PE direction and for SDC).
-    name : str
+        DRBUDDI's multi-modal registration).
+    name : str, optional
         Workflow name.
     """
     workflow = Workflow(name=name)
@@ -238,10 +273,16 @@ def init_diffprep_hmc_wf(
                 'bval_file',
                 'json_file',
                 'original_files',
+                't1_preproc',
                 't1_brain',
                 't1_mask',
+                't1_seg',
                 't1_2_mni_reverse_transform',
                 't2w_unfatsat',
+                'gradwarp_field',
+                'to_template_affine_transform',
+                'acpc_inv_transform',
+                'dwi_sampling_grid',
             ]
         ),
         name='inputnode',
@@ -258,6 +299,7 @@ def init_diffprep_hmc_wf(
                 'slice_quality',
                 'motion_params',
                 'ec_file',
+                'ec_jacobian_images',
                 'cnr_map',
                 'bvec_files_to_transform',
                 'dwi_files_to_transform',
@@ -281,41 +323,63 @@ def init_diffprep_hmc_wf(
         name='outputnode',
     )
 
-    fieldmap_info = scan_groups['fieldmap_info']
-    fieldmap_type = fieldmap_info['suffix']
+    # Whether a spatial gradwarp field exists for this unit. It gates two
+    # things: gradwarp-correcting SDC estimation inputs (see the note above
+    # connect_gradwarp_sdc_volumes in gradwarp.py) and gradwarp-correcting the
+    # b=0 that coregistration is estimated from (see the note above
+    # connect_gradwarp_coreg_reference).
+    #
+    # No TOPUP carve-out applies here: every SDC warp this backend produces is
+    # carried out in to_dwi_ref_warps and applied downstream of gradwarp. The
+    # SDC half covers the DRBUDDI, GRE/SyN/unpile and SynB0 + TOPUP branches.
+    gradwarp_plan = resolve_gradwarp_plan(unit)
+    has_gradwarp = gradwarp_plan is not None and gradwarp_plan.warp_dim is not None
 
     # Several nodes below hold the whole series as float32; size their memory
     # from the data rather than guessing.
-    _convert_inputs = list(scan_groups.get('dwi_series', []))
-    if fieldmap_type == 'rpe_series':
-        _convert_inputs += list(fieldmap_info.get('rpe_series', []))
-    series_mem_gb = tortoise_convert_mem_gb(_convert_inputs)
+    series_mem_gb = tortoise_convert_mem_gb(list(unit.dwi_files))
 
-    # TORTOISE-native T2Wreg replaces SyN for the fieldmap-less case when a T2w
-    # structural is available: DIFFPREP runs the ``--epi T2Wreg`` stage in the
-    # same TORTOISEProcess call and bakes the correction into its output.
-    is_fieldmapless = fieldmap_type is None or fieldmap_type == 'syn'
-    use_t2wreg = is_fieldmapless and bool(t2w_sdc)
-    epi_mode = 'T2Wreg' if use_t2wreg else 'off'
+    # A SynB0 estimation is corrected by TOPUP after DIFFPREP, from the
+    # motion-corrected b=0 and a synthetic b=0 generated from it.
+    use_synb0_topup = unit.run.stage_with('topup') is not None and not eddy_applies_topup(unit)
+    # A GRE fieldmap that lists this unit's DWI without being the applied
+    # correction seeds DRBUDDI when a reverse-PE pair was preferred to it.
+    gre_drbuddi_init = seeds_from_gre(unit)
 
     # Load any user-supplied DIFFPREP config (or our defaults)
-    diffprep_cfg = _load_diffprep_config(config.workflow.diffprep_config)
+    diffprep_cfg = load_diffprep_config(config.workflow.diffprep_config)
     # "use_cuda" counts as user intent only when the user's own config file sets
     # it -- the shipped default must not "conflict" with --gpu on every run.
     _legacy_use_cuda = diffprep_cfg.get('use_cuda') if config.workflow.diffprep_config else None
     diffprep_gpu = gpu_enabled('diffprep', config_file_value=_legacy_use_cuda)
     drbuddi_gpu = gpu_enabled('drbuddi', config_file_value=_legacy_use_cuda)
 
+    rot_eddy_center = diffprep_cfg['rot_eddy_center']
+    config.loggers.workflow.info(
+        'DIFFPREP rotation and eddy-current center (rot_eddy_center=%s): %s. QSIPrep applies '
+        "DIFFPREP's transforms about the same center, in the final resampling and the "
+        'eddy-current Jacobian.',
+        rot_eddy_center,
+        DIFFPREP_CENTER_TEXT[rot_eddy_center],
+    )
+    if rot_eddy_center == 'center_slice':
+        config.loggers.workflow.warning(
+            'rot_eddy_center "center_slice": TORTOISE\'s help describes it as the in-plane '
+            'isocenter on the central slice (0, 0, center slice), but DIFFPREP computes it as '
+            'the center voxel of the image, exactly as "center_voxel". QSIPrep follows what '
+            'DIFFPREP computes.'
+        )
+
     synth_shell_bval = diffprep_cfg.get('drbuddi_synth_shell_bval')
 
-    pe_dir = _resolve_phase_encoding((dwi_metadata or {}).get('PhaseEncodingDirection'))
+    pe_dir = _resolve_phase_encoding(unit.pe_dir or None)
 
     correction_mode = diffprep_cfg['correction_mode']
 
     # --sloppy uses ONLY --niter 0 plus rigid-only correction. Clearing
     # ``is_human_brain`` would also disable the iterative pass but is not a
-    # speed knob: it changes DIFFPREP's auto-masking and the T2Wreg structural
-    # masking. And --niter 0 alone does not bound runtime on low-b data (the
+    # speed knob: it changes DIFFPREP's auto-masking. And --niter 0 alone does
+    # not bound runtime on low-b data (the
     # always-run first pass fits a 24-parameter quadratic per volume), so the
     # correction mode is dropped to 'motion' as well.
     effective_correction_mode = correction_mode
@@ -333,7 +397,15 @@ def init_diffprep_hmc_wf(
 
     # Described after the --sloppy downgrade so the methods section reports the
     # correction that actually ran, not the one that was asked for.
-    workflow.__desc__ = generate_diffprep_boilerplate(effective_correction_mode)
+    workflow.__desc__ = generate_diffprep_boilerplate(
+        effective_correction_mode,
+        run_bvals=_diffprep_run_bvals(unit),
+        b0_id=diffprep_cfg['b0_id'],
+        is_human_brain=diffprep_cfg['is_human_brain'],
+        niter=sloppy_kwargs.get('niter'),
+        extra_args=diffprep_cfg['extra_args'],
+        rot_eddy_center=rot_eddy_center,
+    )
 
     diffprep_kwargs = dict(
         # num_threads only sets OMP_NUM_THREADS, which TORTOISEProcess ignores
@@ -353,19 +425,19 @@ def init_diffprep_hmc_wf(
         correction_mode=effective_correction_mode,
         b0_id=diffprep_cfg['b0_id'],
         is_human_brain=diffprep_cfg['is_human_brain'],
-        rot_eddy_center=diffprep_cfg['rot_eddy_center'],
+        rot_eddy_center=rot_eddy_center,
         extra_args=diffprep_cfg['extra_args'],
-        epi_mode=epi_mode,
         use_cuda=diffprep_gpu,
         **sloppy_kwargs,
     )
 
+    defer_resampling = defer_diffprep_resampling(diffprep_cfg['extra_args'])
+
     # DIFFPREP stage. A reverse-PE *series* is corrected once per phase-encoding
     # direction (DIFFPREP models a single phase axis / single b=0 reference for
     # a whole file), then recombined; every other case is a single DIFFPREP run.
-    # Both expose the identical ``corrected_dwi_file`` / ``corrected_bmtxt_file``
-    # / ``transformations_file`` triple via ``corrected_node``.
-    if fieldmap_type == 'rpe_series':
+    # Both expose the same outputs via ``corrected_node``.
+    if unit.has_bidirectional_dwi:
         corrected_node = _build_rpe_diffprep_stage(
             workflow,
             inputnode,
@@ -374,6 +446,8 @@ def init_diffprep_hmc_wf(
             b0_threshold=config.workflow.b0_threshold,
             n_procs=config.nipype.omp_nthreads,
             mem_gb=series_mem_gb,
+            sidecars=unit.sidecar_overrides(),
+            uncorrected=defer_resampling,
         )
     else:
         # Convert gzipped niftis + FSL gradients into TORTOISE format (.nii + .bmtxt).
@@ -382,7 +456,7 @@ def init_diffprep_hmc_wf(
         )
 
         # TORTOISE reads PhaseEncodingDirection from a BIDS-style JSON next to the
-        # .nii. Generate one so DIFFPREP (and T2Wreg) can pick the right phase axis.
+        # .nii. Generate one so DIFFPREP can pick the right phase axis.
         write_pe_json = _write_pe_json_node('write_pe_json')
         write_pe_json.inputs.phase_encoding_direction = pe_dir
 
@@ -404,12 +478,6 @@ def init_diffprep_hmc_wf(
             ]),
             (write_pe_json, diffprep, [('json_file', 'json_file')]),
         ])  # fmt:skip
-
-        # T2Wreg bakes SDC into the DIFFPREP call: feed the T2w structural.
-        if use_t2wreg:
-            workflow.connect([
-                (inputnode, diffprep, [('t2w_unfatsat', 'structural_image')]),
-            ])  # fmt:skip
 
         corrected_node = diffprep
 
@@ -453,6 +521,24 @@ def init_diffprep_hmc_wf(
     # own, and the map is a required downstream ApplyTransforms input.
     calculate_cnr = pe.Node(CalculateCNR(), name='calculate_cnr', mem_gb=2)
 
+    # TORTOISE eddy-current Jacobian, for Jacobian weighting. Built from
+    # effective_correction_mode (post-sloppy), not the configured
+    # correction_mode: passing the configured value would attempt quadratic
+    # recovery from motion-only transforms on every --sloppy run. 'cubic' is
+    # a valid, existing DIFFPREP mode that OkanQuadraticJacobian does not
+    # implement a determinant for. Whether this run's eddy-current component
+    # was applied, unmodulated (cubic), or simply did not occur (motion) is
+    # derived from ``effective_correction_mode`` by
+    # ``jacobian_provenance.jacobian_provenance_for`` for the sidecar, rather
+    # than recorded here.
+    ec_jacobian = pe.Node(
+        OkanQuadraticJacobian(
+            correction_mode=effective_correction_mode,
+            rot_eddy_center=rot_eddy_center,
+        ),
+        name='ec_jacobian',
+    )
+
     workflow.connect([
         (corrected_node, split_outputs, [
             ('corrected_dwi_file', 'corrected_dwi_file'),
@@ -460,18 +546,22 @@ def init_diffprep_hmc_wf(
         ]),
         (corrected_node, motion_params, [('transformations_file', 'transformations_file')]),
 
-        # Outputnode plumbing (per-volume corrected data + identity affines)
         (split_outputs, outputnode, [
-            ('dwi_files', 'dwi_files_to_transform'),
             ('bvec_files', 'bvec_files_to_transform'),
             ('bval_files', 'bval_files'),
             ('b0_indices', 'b0_indices'),
-            ('forward_transforms', 'to_dwi_ref_affines'),
         ]),
         (motion_params, outputnode, [
             ('spm_motion_file', 'motion_params'),
             ('diffprep_ec_file', 'ec_file'),
         ]),
+
+        # Eddy-current Jacobian: evaluated on the DIFFPREP input grid (the
+        # grid _moteddy.nii -- and thus extract_b0s.b0_average -- is in), not
+        # the output grid.
+        (corrected_node, ec_jacobian, [('transformations_file', 'transformations_file')]),
+        (extract_b0s, ec_jacobian, [('b0_average', 'reference_image')]),
+        (ec_jacobian, outputnode, [('ec_jacobian_images', 'ec_jacobian_images')]),
 
         # Pre-SDC enhancement (report)
         (corrected_node, extract_b0s, [('corrected_dwi_file', 'dwi_series')]),
@@ -480,7 +570,7 @@ def init_diffprep_hmc_wf(
         (enhance_pre_sdc, outputnode, [('enhanced_file', 'pre_sdc_template')]),
 
         # b0 reference for coregistration (b0_template is wired below: on the
-        # T2Wreg path it has to be the SDC-corrected b=0, not the raw one)
+        # SynB0 + TOPUP path it has to be the SDC-corrected b=0, not the raw one)
         (inputnode, b0_ref_for_coreg, [
             ('t1_brain', 'inputnode.t1_brain'),
             ('t1_mask', 'inputnode.t1_mask'),
@@ -507,11 +597,54 @@ def init_diffprep_hmc_wf(
         (calculate_cnr, outputnode, [('cnr_image', 'cnr_map')]),
     ])  # fmt:skip
 
-    # The b=0 that coregistration sees must be susceptibility-corrected. On every
-    # other path DIFFPREP's output already is (there is no in-TORTOISE SDC, so the
-    # correction is a downstream warp) -- but on the T2Wreg path the EPI stage ran
-    # and we deliberately took its *pre*-EPI image, so apply the field here.
-    if use_t2wreg:
+    # The hmc slot (to_dwi_ref_affines) takes displacement fields as well as affines.
+    # The b-vectors are DIFFPREP's rotated ones either way: ComposeTransforms leaves
+    # fields out of the affine it reorients them with.
+    if defer_resampling:
+        diffprep_warps = pe.Node(
+            DIFFPREPDisplacementFields(rot_eddy_center=rot_eddy_center),
+            name='diffprep_warps',
+            mem_gb=series_mem_gb,
+        )
+        workflow.connect([
+            (corrected_node, diffprep_warps, [
+                ('uncorrected_dwi_file', 'dwi_file'),
+                ('transformations_file', 'transformations_file'),
+            ]),
+            (diffprep_warps, outputnode, [
+                ('dwi_files', 'dwi_files_to_transform'),
+                ('forward_transforms', 'to_dwi_ref_affines'),
+            ]),
+        ])  # fmt:skip
+    else:
+        workflow.connect([
+            (split_outputs, outputnode, [
+                ('dwi_files', 'dwi_files_to_transform'),
+                ('forward_transforms', 'to_dwi_ref_affines'),
+            ]),
+        ])  # fmt:skip
+
+    # The b=0 that coregistration sees must have been through every transform
+    # that precedes coregistration in the composed chain. On the SynB0 + TOPUP
+    # path the field is estimated from DIFFPREP's output, so it is applied here,
+    # together with gradwarp when there is one; the other branches correct the
+    # reference inside init_sdc_wf or DRBUDDI.
+    #
+    # Both go into one resampling, in chain order (gradwarp, then SDC). ANTs
+    # applies a transform list last-first -- see ComposeTransforms, which
+    # reverses its native-to-target order before handing it over -- so the SDC
+    # warp is listed first and the gradwarp field second. Correcting here rather
+    # than downstream of b0_ref_for_coreg keeps b0_template_mask, which that
+    # workflow also produces, in the same geometry as the reference itself.
+    sdc_warp_port = None
+    if use_synb0_topup:
+        synb0_topup_wf = connect_post_hmc_synb0_topup(
+            workflow, unit, inputnode, (extract_b0s, 'b0_average'), source_file, has_gradwarp
+        )
+        sdc_warp_port = (synb0_topup_wf, 'outputnode.out_warp')
+
+    if sdc_warp_port is not None:
+        sdc_warp_node, sdc_warp_field = sdc_warp_port
         apply_sdc_to_b0 = pe.Node(
             ants.ApplyTransforms(interpolation='LanczosWindowedSinc', float=True),
             name='apply_sdc_to_b0',
@@ -521,9 +654,22 @@ def init_diffprep_hmc_wf(
                 ('b0_average', 'input_image'),
                 ('b0_average', 'reference_image'),
             ]),
-            (corrected_node, apply_sdc_to_b0, [(('sdc_warp', _listify), 'transforms')]),
             (apply_sdc_to_b0, b0_ref_for_coreg, [('output_image', 'inputnode.b0_template')]),
         ])  # fmt:skip
+
+        if has_gradwarp:
+            sdc_then_gradwarp = pe.Node(niu.Merge(2), name='sdc_then_gradwarp')
+            workflow.connect([
+                (sdc_warp_node, sdc_then_gradwarp, [(sdc_warp_field, 'in1')]),
+                (inputnode, sdc_then_gradwarp, [('gradwarp_field', 'in2')]),
+                (sdc_then_gradwarp, apply_sdc_to_b0, [('out', 'transforms')]),
+            ])  # fmt:skip
+        else:
+            workflow.connect([
+                (sdc_warp_node, apply_sdc_to_b0, [
+                    ((sdc_warp_field, _as_transform_list), 'transforms'),
+                ]),
+            ])  # fmt:skip
     else:
         workflow.connect([
             (extract_b0s, b0_ref_for_coreg, [('b0_average', 'inputnode.b0_template')]),
@@ -536,28 +682,36 @@ def init_diffprep_hmc_wf(
     #    series take the same path; DRBUDDI's plain tensor fit is adequate for a
     #    q-space grid, and shell synthesis is opt-in via
     #    "drbuddi_synth_shell_bval" for the cases where it is not.
-    if fieldmap_type in ('epi', 'rpe_series'):
-        if 'topup' in config.workflow.pepolar_method.lower():
-            raise Exception(
-                'TOPUP-based pepolar correction is not supported with '
-                '--hmc-model tortoise; choose --pepolar-method DRBUDDI.'
-            )
-
+    if unit.is_pepolar:
         # For rpe_series the per-direction DIFFPREP stage above already produced
         # a single recombined series in the original merged order, so
         # GatherDRBUDDIInputs re-splits it into up/down exactly as it does for
         # the FSL backend.
+        #
+        # DRBUDDI's warp is carried as to_dwi_ref_warps and applied downstream
+        # of gradwarp/HMC, not baked into DIFFPREP's own resampling, so it
+        # reaches ComposeJacobianWeights externally (recorded by
+        # jacobian_provenance.jacobian_provenance_for, not here).
         drbuddi_wf = init_drbuddi_wf(
-            scan_groups=scan_groups,
+            unit=unit,
             t2w_sdc=t2w_sdc,
             use_cuda=drbuddi_gpu,
             synth_shell_bval=synth_shell_bval,
             synth_shell_ndirs=diffprep_cfg.get('drbuddi_synth_shell_ndirs', 30),
+            initialize_from_field=gre_drbuddi_init,
         )
+
+        if has_gradwarp:
+            connect_gradwarp_sdc_volumes(
+                workflow, inputnode, split_outputs, 'dwi_files', drbuddi_wf
+            )
+        else:
+            workflow.connect([
+                (split_outputs, drbuddi_wf, [('dwi_files', 'inputnode.dwi_files')]),
+            ])  # fmt:skip
 
         workflow.connect([
             (split_outputs, drbuddi_wf, [
-                ('dwi_files', 'inputnode.dwi_files'),
                 ('bvec_files', 'inputnode.bvec_files'),
                 ('bval_files', 'inputnode.bval_files'),
             ]),
@@ -566,6 +720,7 @@ def init_diffprep_hmc_wf(
                 ('t2w_unfatsat', 'inputnode.t2w_unfatsat'),
                 ('original_files', 'inputnode.original_files'),
             ]),
+            (extract_b0s, drbuddi_wf, [('b0_average', 'inputnode.b0_ref')]),
             (drbuddi_wf, outputnode, [
                 ('outputnode.sdc_warps', 'to_dwi_ref_warps'),
                 ('outputnode.sdc_scaling_images', 'sdc_scaling_images'),
@@ -583,45 +738,62 @@ def init_diffprep_hmc_wf(
                 ('outputnode.b0_ref', 'b0_template'),
             ]),
         ])  # fmt:skip
+
+        if gre_drbuddi_init:
+            gre_seed_wf = init_gre_seed_wf(unit, has_gradwarp, source_file, use='drbuddi')
+            workflow.connect([
+                (extract_b0s, gre_seed_wf, [('b0_average', 'inputnode.b0_template')]),
+                (inputnode, gre_seed_wf, [
+                    ('t1_brain', 'inputnode.t1_brain'),
+                    ('t1_2_mni_reverse_transform', 'inputnode.t1_2_mni_reverse_transform'),
+                    ('gradwarp_field', 'inputnode.gradwarp_field'),
+                ]),
+                (gre_seed_wf, drbuddi_wf, [('outputnode.out_warp', 'inputnode.initial_field')]),
+            ])  # fmt:skip
         return workflow
 
-    # 2. Fieldmap-less with a T2w -> TORTOISE T2Wreg. The EPI stage's displacement
-    #    field is carried out as a warp (see DIFFPREP._list_outputs) rather than
-    #    baked in, so it composes with HMC and coregistration and the data is
-    #    resampled once -- the same contract as the DRBUDDI branch above. This
-    #    keeps DIFFPREP's output in the native grid and leaves coregistration and
-    #    ACPC alignment to qsiprep instead of TORTOISE's StructuralAlignment.
-    if use_t2wreg:
-        outputnode.inputs.sdc_method = 'T2Wreg'
+    # 2. SynB0 -> TOPUP after DIFFPREP, the same contract as DRBUDDI: the warp is
+    #    carried out (to_dwi_ref_warps) rather than baked in, so it composes with
+    #    HMC and coregistration and the data is resampled once; b0_ref_for_coreg is
+    #    already corrected (apply_sdc_to_b0 above).
+    if use_synb0_topup:
+        outputnode.inputs.sdc_method = 'TOPUP (SynB0)'
         workflow.connect([
             (b0_ref_for_coreg, outputnode, [('outputnode.ref_image', 'b0_template')]),
-            (corrected_node, outputnode, [
-                (('sdc_warp', _listify), 'to_dwi_ref_warps'),
-                ('b0_up_image', 'b0_up_image'),
-                ('b0_up_corrected_image', 'b0_up_corrected_image'),
-                ('structural_image', 't2w_image'),
+            (synb0_topup_wf, outputnode, [
+                (('outputnode.out_warp', _as_transform_list), 'to_dwi_ref_warps'),
             ]),
         ])  # fmt:skip
         return workflow
 
-    # 3. GRE / phase fieldmaps, or SyN fallback (no T2w) -> qsiprep's init_sdc_wf.
-    #    The warp is applied downstream (to_dwi_ref_warps), decoupled from HMC.
-    if fieldmap_type in ('fieldmap', 'syn') or (
-        fieldmap_type is not None and fieldmap_type.startswith('phase')
-    ):
-        b0_sdc_wf = init_sdc_wf(scan_groups['fieldmap_info'], dwi_metadata)
-        b0_sdc_wf.inputs.inputnode.template = config.workflow.anatomical_template
+    # 3. GRE / phase fieldmaps, or the fieldmap-less SyN and unpile corrections
+    #    -> qsiprep's init_sdc_wf. The warp is applied downstream
+    #    (to_dwi_ref_warps), decoupled from HMC.
+    if unit.is_gre or unit.is_nipreps_syn or unit.is_unpile:
+        # This warp is applied downstream (to_dwi_ref_warps), decoupled from
+        # HMC, so it reaches ComposeJacobianWeights externally (recorded by
+        # jacobian_provenance.jacobian_provenance_for, not here).
+        b0_sdc_wf = init_sdc_wf(unit, gradwarp=has_gradwarp, source_file=source_file)
+
+        if has_gradwarp:
+            connect_gradwarp_sdc_reference(
+                workflow,
+                inputnode,
+                b0_ref_for_coreg,
+                ('outputnode.ref_image', 'outputnode.ref_image_brain', 'outputnode.dwi_mask'),
+                b0_sdc_wf,
+            )
+        else:
+            workflow.connect([
+                (b0_ref_for_coreg, b0_sdc_wf, [
+                    ('outputnode.ref_image', 'inputnode.b0_ref'),
+                    ('outputnode.ref_image_brain', 'inputnode.b0_ref_brain'),
+                    ('outputnode.dwi_mask', 'inputnode.b0_mask'),
+                ]),
+            ])  # fmt:skip
 
         workflow.connect([
-            (b0_ref_for_coreg, b0_sdc_wf, [
-                ('outputnode.ref_image', 'inputnode.b0_ref'),
-                ('outputnode.ref_image_brain', 'inputnode.b0_ref_brain'),
-                ('outputnode.dwi_mask', 'inputnode.b0_mask'),
-            ]),
-            (inputnode, b0_sdc_wf, [
-                ('t1_brain', 'inputnode.t1_brain'),
-                ('t1_2_mni_reverse_transform', 'inputnode.t1_2_mni_reverse_transform'),
-            ]),
+            (inputnode, b0_sdc_wf, SDC_ANAT_CONNECTIONS),
             (b0_sdc_wf, outputnode, [
                 ('outputnode.method', 'sdc_method'),
                 ('outputnode.b0_ref', 'b0_template'),
@@ -630,10 +802,16 @@ def init_diffprep_hmc_wf(
         ])  # fmt:skip
         return workflow
 
-    # 4. No fieldmap, no T2w -> HMC only.
+    # 4. No fieldmap -> HMC only.
     outputnode.inputs.sdc_method = 'None'
-    workflow.connect([
-        (b0_ref_for_coreg, outputnode, [('outputnode.ref_image', 'b0_template')]),
-    ])  # fmt:skip
+    workflow.__postdesc__ = NO_SDC_DESC
+    if has_gradwarp:
+        connect_gradwarp_coreg_reference(
+            workflow, inputnode, b0_ref_for_coreg, 'outputnode.ref_image', outputnode
+        )
+    else:
+        workflow.connect([
+            (b0_ref_for_coreg, outputnode, [('outputnode.ref_image', 'b0_template')]),
+        ])  # fmt:skip
 
     return workflow

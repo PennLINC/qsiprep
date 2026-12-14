@@ -1,8 +1,6 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-FreeSurfer tools interfaces
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
+"""FreeSurfer tools interfaces.
 
 Fetch some example data:
 
@@ -18,7 +16,9 @@ Disable warnings:
 
 """
 
+import os
 import os.path as op
+import shutil
 
 import nibabel as nb
 from nipype.interfaces import freesurfer as fs
@@ -41,10 +41,30 @@ class FSTraitedSpecOpenMP(FSTraitedSpec):
     num_threads = traits.Int(desc='allows for specifying more threads', nohash=True)
 
 
-class StructuralReference(fs.RobustTemplate):
-    """Variation on RobustTemplate that simply copies the source if a single
-    volume is provided.
+def freesurfer_python_command(script_name, envvar='QSIPREP_FREESURFER_PYTHON'):
+    """Build the command line for a FreeSurfer Python script.
 
+    The QSIPrep containers copy FreeSurfer's bundled ``fspython`` runtime and
+    point ``QSIPREP_FREESURFER_PYTHON`` at its launcher. When the variable is
+    set, run the script with that interpreter explicitly; its
+    ``#!/usr/bin/env python`` shebang would otherwise pick up QSIPrep's Pixi
+    environment. Without the variable, the script runs as-is for compatibility
+    with conventional FreeSurfer installations.
+    """
+    fs_python = os.environ.get(envvar)
+    if not fs_python:
+        return script_name
+    script = shutil.which(script_name)
+    if script is None:
+        return script_name
+    return f'{fs_python} {script}'
+
+
+class StructuralReference(fs.RobustTemplate):
+    """Variation on RobustTemplate that simply copies the source if a single volume is provided.
+
+    Examples
+    --------
     >>> from qsiprep.utils.bids import collect_data
     >>> t1w = collect_data('ds114', '01')[0]['t1w']
     >>> template = StructuralReference()
@@ -183,6 +203,10 @@ class SynthStrip(FSCommandOpenMP):
     output_spec = _SynthStripOutputSpec
     _cmd = 'mri_synthstrip'
 
+    @property
+    def cmd(self):
+        return freesurfer_python_command(self._cmd, envvar='QSIPREP_TORCH_PYTHON')
+
     def _num_threads_update(self):
         if self.inputs.num_threads:
             self.inputs.environ.update({'OMP_NUM_THREADS': '1'})
@@ -201,25 +225,6 @@ class FixHeaderSynthStrip(SynthStrip):
             _copyxform(self.inputs.input_image, outputs['out_brain_mask'])
 
         _copyxform(self.inputs.input_image, outputs['out_brain'])
-
-        return runtime
-
-
-class MockSynthStrip(SimpleInterface):
-    input_spec = _SynthStripInputSpec
-    output_spec = _SynthStripOutputSpec
-
-    def _run_interface(self, runtime):
-        from nipype.interfaces.fsl import BET
-
-        this_bet = BET(
-            mask=True,
-            in_file=self.inputs.input_image,
-            output_type='NIFTI_GZ',
-        )
-        result = this_bet.run()
-        self._results['out_brain'] = result.outputs.out_file
-        self._results['out_brain_mask'] = result.outputs.mask_file
 
         return runtime
 
@@ -271,12 +276,19 @@ class SynthSeg(FSCommandOpenMP):
     output_spec = _SynthSegOutputSpec
     _cmd = 'mri_synthseg'
 
+    @property
+    def cmd(self):
+        return freesurfer_python_command(self._cmd)
+
     def __init__(self, **inputs):
         super().__init__(**inputs)
         self.inputs.environ.update(
             {
                 # mri_synthseg builds its network with Keras 2-only APIs (e.g., Model.output
-                # returning a tensor rather than a list), so point tf.keras at tf-keras.
+                # returning a tensor rather than a list). This keeps tf.keras on Keras 2
+                # (via tf-keras) when the interpreter's TensorFlow is >=2.16; it is a
+                # harmless no-op on the container's pinned TensorFlow 2.13, whose bundled
+                # tf.keras is already Keras 2.
                 'TF_USE_LEGACY_KERAS': '1',
                 # TensorFlow enables oneDNN by default as of 2.9. For a full-size brain at
                 # 1mm that raises mri_synthseg's peak memory from ~13GB to ~16GB, which
@@ -305,19 +317,14 @@ class MockSynthSeg(SimpleInterface):
     output_spec = _SynthSegOutputSpec
 
     def _run_interface(self, runtime):
-        from nipype.interfaces.fsl import BET
+        from .niimath import SkullStrip
 
         output_qc = op.join(runtime.cwd, 'fake_synthseg_qc.csv')
         with open(output_qc, 'w') as qcf:
             qcf.write('Test QC file\n')
 
-        # Get a brain mask
-        this_bet = BET(
-            mask=True,
-            in_file=self.inputs.input_image,
-            output_type='NIFTI_GZ',
-        )
-        result = this_bet.run()
+        # Get a brain mask (niimath's surface stripper; FSL BET is gone)
+        result = SkullStrip(in_file=self.inputs.input_image).run(cwd=runtime.cwd)
         self._results['out_post'] = result.outputs.out_file
 
         # Make a fake segmentation

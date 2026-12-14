@@ -12,7 +12,6 @@ from dipy.reconst.dti import decompose_tensor
 from dipy.sims.voxel import all_tensor_evecs
 from nilearn import image as nim
 from nipype.interfaces import ants
-from nipype.interfaces.ants.resampling import ApplyTransformsInputSpec
 from nipype.interfaces.base import (
     BaseInterfaceInputSpec,
     File,
@@ -28,7 +27,8 @@ from scipy.spatial.transform import Rotation as R
 from sklearn.metrics import r2_score
 from transforms3d.affines import decompose44
 
-from ..utils.misc import safe_unit_vector
+from ..data import load as load_data
+from ..utils.misc import invert_displacement_field, safe_unit_vector
 
 LOGGER = logging.getLogger('nipype.interface')
 tensor_index = {'xx': (0, 0), 'xy': (0, 1), 'xz': (0, 2), 'yy': (1, 1), 'yz': (1, 2), 'zz': (2, 2)}
@@ -339,52 +339,139 @@ class ExtractB0s(SimpleInterface):
         return runtime
 
 
-class ComposeTransformsInputSpec(ApplyTransformsInputSpec):
-    input_image = File(mandatory=False)
+#: Transform stages, native-to-target. ``to output space`` is the trailing
+#: transform that carries ACPC on to another frame (ACPC to anat).
+TRANSFORM_STAGES = (
+    'hmc',
+    'gradwarp',
+    'fieldwarp',
+    'to b=0 affine',
+    'to b=0 warp',
+    'b=0 to T1w',
+    'to output space',
+)
+
+
+class ComposeTransformsInputSpec(BaseInterfaceInputSpec):
     dwi_files = InputMultiObject(File(exists=True), mandatory=True, desc='list of dwi files')
     reference_image = File(exists=True, mandatory=True, desc='output grid')
     # Transforms to apply
-    hmc_affines = InputMultiObject(File(exists=True), desc='head motion correction affines')
+    hmc_affines = InputMultiObject(
+        File(exists=True), desc='head motion correction affines or displacement fields'
+    )
+    gradwarp = InputMultiObject(
+        File(exists=True),
+        mandatory=False,
+        desc='gradient nonlinearity displacement field, in native DWI space',
+    )
     fieldwarps = InputMultiObject(
         File(exists=True), mandtory=False, desc='SDC unwarping transform'
     )
-    b0_to_intramodal_template_transforms = InputMultiObject(
+    b0_to_dwiref_transforms = InputMultiObject(
         File(exists=True),
         mandtory=False,
-        desc='list of transforms to register the b=0 to the intramodal template.',
+        desc='list of transforms to register the b=0 to the dwiref.',
     )
-    intramodal_template_to_t1_affine = File(
-        exists=True, desc='affine from the intramodal template to t1'
-    )
-    intramodal_template_to_t1_warp = File(
-        exists=True, desc='warp from the intramodal template to t1'
-    )
+    dwiref_to_t1_affine = File(exists=True, desc='affine from the dwiref to t1')
     hmcsdc_dwi_ref_to_t1w_affine = File(exists=True, desc='affine from dwi ref to t1w')
-    t1_2_mni_forward_transform = InputMultiObject(
-        File(exists=True), mandatory=False, desc='composite (h5) transform to mni'
+    drop_stages = traits.List(
+        traits.Enum(*TRANSFORM_STAGES),
+        value=[],
+        usedefault=True,
+        desc='stages left out of the chain, so it ends in an earlier frame (dwiref)',
+    )
+    trailing_transform = File(
+        exists=True,
+        mandatory=False,
+        desc='a transform applied after every other stage (ACPC to anat)',
     )
     save_cmd = traits.Bool(
         True, usedefault=True, desc='write a log of command lines that were applied'
     )
-    copy_dtype = traits.Bool(False, usedefault=True, desc='copy dtype from inputs to outputs')
     num_threads = traits.Int(1, usedefault=True, nohash=True, desc='number of parallel processes')
-    transforms = File(mandatory=False)
 
 
 class ComposeTransformsOutputSpec(TraitedSpec):
-    out_warps = OutputMultiObject(File(exists=True), desc='composed all transforms to output_grid')
     out_affines = OutputMultiObject(
         File(exists=True), desc='composed affine-only transforms to output_grid'
     )
-    transform_lists = OutputMultiObject(
-        traits.List(File(exists=True)), desc='lists of transforms for each image'
+    # A plain List: OutputMultiObject would unwrap a one-volume series to a flat list
+    transform_lists = traits.List(
+        traits.List(File(exists=True)),
+        desc="each volume's ANTs-ordered transforms to output_grid",
+    )
+    sdc_warp_transforms = OutputMultiObject(
+        traits.Either(File(exists=True), traits.Enum('identity')),
+        desc='ANTs-ordered transforms that move the SDC displacement field from the '
+        'corrected DWI frame to the output (ACPC) grid, for volume 0',
+    )
+    hmc_corrected_transforms = OutputMultiObject(
+        traits.Either(File(exists=True), traits.Enum('identity')),
+        desc='ANTs-ordered transforms that move an image already in the head-motion-'
+        'corrected DWI frame (such as the SHORELine CNR map) to the output grid, '
+        'for volume 0',
     )
     log_cmdline = File(desc='a list of command lines used to apply transforms')
 
 
 class ComposeTransforms(SimpleInterface):
+    """Chain each volume's transforms to the output grid and compose its affines.
+
+    The chain is handed to ``antsApplyTransforms`` as is. A composite warp sampled on
+    the output grid gives the same image, at three times the size of the volume.
+    """
+
     input_spec = ComposeTransformsInputSpec
     output_spec = ComposeTransformsOutputSpec
+
+    #: Transform stages, native-to-target. Reversed for ANTs before use.
+    #: gradwarp sits between hmc and fieldwarp, matching TORTOISE's
+    #: FINALDATA.cxx:930-976 composite order.
+    _TRANSFORM_STAGES = TRANSFORM_STAGES
+
+    @classmethod
+    def _transform_order_names(cls):
+        return list(cls._TRANSFORM_STAGES)
+
+    @classmethod
+    def _stage_names(cls, included, drop=()):
+        """Return the stages of ``included`` that are not in ``drop``, in stage order.
+
+        ``drop`` names the stages an output space leaves out of the chain: a
+        ``dwiref`` output stops before the coregistration (and, at the
+        distortion-group level, before the subject-template stages), so its chain
+        ends in the reference frame instead of ACPC.
+        """
+        return [name for name in included if name not in set(drop)]
+
+    @classmethod
+    def _sdc_warp_stage_names(cls, included):
+        """Return the stages that move the SDC displacement field to the output grid.
+
+        The susceptibility warp *is* the ``fieldwarp`` stage, applied to the DWI
+        after ``hmc`` and ``gradwarp`` (see :attr:`_TRANSFORM_STAGES`). It
+        therefore lives in the motion- and gradwarp-corrected DWI frame, so only
+        the stages that move that frame to the output grid remain: the
+        intramodal-template stages, the b=0-to-T1w coregistration and the trailing
+        transform. ``hmc``, ``gradwarp`` and ``fieldwarp`` itself are dropped
+        (re-applying them would double-count). ``included`` is the stage names
+        actually present, in :attr:`_TRANSFORM_STAGES` order, after any
+        ``drop_stages`` were removed.
+        """
+        drop = {'hmc', 'gradwarp', 'fieldwarp'}
+        return [name for name in included if name not in drop]
+
+    @classmethod
+    def _hmc_corrected_stage_names(cls, included):
+        """Return the stages that move an image in the head-motion-corrected frame.
+
+        ``hmc`` is the stage nearest the raw data, so an image computed after it --
+        the SHORELine CNR map is built from the motion-corrected volumes -- needs
+        every other stage but not ``hmc``. Applying volume 0's ``hmc`` to it would
+        move it by that volume's head motion. ``included`` is the stage names
+        actually present, in :attr:`_TRANSFORM_STAGES` order.
+        """
+        return [name for name in included if name != 'hmc']
 
     def _run_interface(self, runtime):
         dwi_files = self.inputs.dwi_files
@@ -411,45 +498,49 @@ class ComposeTransforms(SimpleInterface):
             else:
                 LOGGER.info('No Fieldwarps will be used')
 
-        # The affine transform to the t1 can come from hmcsdc or the intramodal template
+        gradwarp = self.inputs.gradwarp
+        if isdefined(gradwarp) and len(gradwarp) == 1:
+            LOGGER.info('using a single gradwarp field for all DWI files')
+            gradwarp = gradwarp * num_dwis
+
+        # The affine transform to the t1 can come from hmcsdc or the dwiref
         coreg_to_t1 = traits.Undefined
-        if isdefined(self.inputs.intramodal_template_to_t1_affine):
+        if isdefined(self.inputs.dwiref_to_t1_affine):
             if isdefined(self.inputs.hmcsdc_dwi_ref_to_t1w_affine):
-                LOGGER.warning('Two b0 to t1 transforms are provided: using intramodal')
-            coreg_to_t1 = self.inputs.intramodal_template_to_t1_affine
+                LOGGER.warning('Two b0 to t1 transforms are provided: using the dwiref')
+            coreg_to_t1 = self.inputs.dwiref_to_t1_affine
         else:
             coreg_to_t1 = self.inputs.hmcsdc_dwi_ref_to_t1w_affine
         if isdefined(coreg_to_t1):
             coreg_to_t1 = [coreg_to_t1] * num_dwis
 
-        # Handle transforms to intramodal transforms
-        intramodal_transforms = self.inputs.b0_to_intramodal_template_transforms
-        intramodal_affine = traits.Undefined
-        intramodal_warp = traits.Undefined
-        if isdefined(intramodal_transforms):
-            intramodal_affine = [intramodal_transforms[0]] * num_dwis
-            if len(intramodal_transforms) == 2:
-                intramodal_warp = [intramodal_transforms[1]] * num_dwis
-            elif len(intramodal_transforms) > 2:
-                raise Exception('Unsupported intramodal template transform')
+        # Handle transforms to dwiref transforms
+        dwiref_transforms = self.inputs.b0_to_dwiref_transforms
+        dwiref_affine = traits.Undefined
+        dwiref_warp = traits.Undefined
+        if isdefined(dwiref_transforms):
+            dwiref_affine = [dwiref_transforms[0]] * num_dwis
+            if len(dwiref_transforms) == 2:
+                dwiref_warp = [dwiref_transforms[1]] * num_dwis
+            elif len(dwiref_transforms) > 2:
+                raise Exception('Unsupported dwiref transform')
 
-        # If an intramodal template to t1 affine is present, copy for each dwi
-        intramodal_template_to_t1_affine = self.inputs.intramodal_template_to_t1_affine
-        if isdefined(intramodal_template_to_t1_affine):
-            intramodal_template_to_t1_affine = [intramodal_template_to_t1_affine] * num_dwis
+        # The same transform after ACPC for every image, such as ACPC to anat
+        trailing = self.inputs.trailing_transform
+        if isdefined(trailing):
+            trailing = [trailing] * num_dwis
 
-        # If an intramodal template to t1 warp is present, copy for each dwi
-        intramodal_template_to_t1_warp = self.inputs.intramodal_template_to_t1_warp
-        if isdefined(intramodal_template_to_t1_warp):
-            intramodal_template_to_t1_affine = [intramodal_template_to_t1_warp] * num_dwis
-
-        transform_order = [
-            (hmc_affines, 'hmc'),
-            (fieldwarps, 'fieldwarp'),
-            (intramodal_affine, 'to b=0 affine'),
-            (intramodal_warp, 'to b=0 warp'),
-            (coreg_to_t1, 'b=0 to T1w'),
-        ]
+        by_name = {
+            'hmc': hmc_affines,
+            'gradwarp': gradwarp,
+            'fieldwarp': fieldwarps,
+            'to b=0 affine': dwiref_affine,
+            'to b=0 warp': dwiref_warp,
+            'b=0 to T1w': coreg_to_t1,
+            'to output space': trailing,
+        }
+        kept = self._stage_names(self._TRANSFORM_STAGES, self.inputs.drop_stages)
+        transform_order = [(by_name[name], name) for name in kept]
 
         for transform_list, transform_name in transform_order:
             LOGGER.info(transform_name)
@@ -457,104 +548,176 @@ class ComposeTransforms(SimpleInterface):
                 image_transforms.append(transform_list)
                 image_transform_names.append(transform_name)
 
-        # Same t1-to-mni transform for every image
-        mni_xform = self.inputs.t1_2_mni_forward_transform
-        if isdefined(mni_xform):
-            assert len(mni_xform) == 2
-            image_transforms.append([mni_xform[0]] * num_dwis)
-            image_transforms.append([mni_xform[1]] * num_dwis)
-            image_transform_names += ['mni affine', 'mni warp']
+        if not image_transforms:
+            # Nothing is left to apply (eddy, resampled into its own reference frame):
+            # an explicit identity, so every consumer still gets one file per volume.
+            identity = str(load_data('itkIdentityTransform.txt'))
+            LOGGER.info('No transform stage remains: resampling with an identity')
+            self._results['out_affines'] = [identity] * num_dwis
+            self._results['transform_lists'] = [[identity] for _ in range(num_dwis)]
+            self._results['sdc_warp_transforms'] = ['identity']
+            self._results['hmc_corrected_transforms'] = ['identity']
+            return runtime
 
         # Check that all the transform lists have the same numbers of transforms
         assert all(len(xform_list) == len(image_transforms[0]) for xform_list in image_transforms)
 
+        # The SDC-warp subset, for volume 0 only, in ANTs (reversed) order.
+        # Computed here while names and lists are still aligned in stage order.
+        sdc_names = self._sdc_warp_stage_names(image_transform_names)
+        sdc_lists = [
+            tlist
+            for tlist, name in zip(image_transforms, image_transform_names, strict=True)
+            if name in sdc_names
+        ]
+        self._results['sdc_warp_transforms'] = [tlist[0] for tlist in reversed(sdc_lists)] or [
+            'identity'
+        ]
+        hmc_corrected_names = self._hmc_corrected_stage_names(image_transform_names)
+        hmc_corrected_lists = [
+            tlist
+            for tlist, name in zip(image_transforms, image_transform_names, strict=True)
+            if name in hmc_corrected_names
+        ]
+        self._results['hmc_corrected_transforms'] = [
+            tlist[0] for tlist in reversed(hmc_corrected_lists)
+        ] or ['identity']
+
         # If there is just a coreg transform, then we have everything
         if image_transform_names == ['b=0 to T1w']:
-            self._results['out_warps'] = image_transforms[0]
             self._results['out_affines'] = image_transforms[0]
-            self._results['transform_lists'] = image_transforms
+            self._results['transform_lists'] = [[coreg] for coreg in image_transforms[0]]
             return runtime
 
         # Reverse the order for ANTs
         image_transforms = image_transforms[::-1]
 
         # List of lists, one list per input file
-        xfms_list = []
-        for image_num in range(num_dwis):
-            xfms_list.append([xfm[image_num] for xfm in image_transforms])
-
-        LOGGER.info('Composing %s transforms', ' -> '.join(image_transform_names))
-
-        # Get all inputs from the ApplyTransforms object
-        ifargs = self.inputs.get()
-
-        # Extract number of input images and transforms
-        # Get number of parallel jobs
-        num_threads = ifargs.pop('num_threads')
-        save_cmd = ifargs.pop('save_cmd')
-
-        # Remove certain keys
-        for key in [
-            'environ',
-            'ignore_exception',
-            'print_out_composite_warp_file',
-            'terminal_output',
-            'output_image',
-            'input_image',
-            'transforms',
-            'dwi_files',
-            'original_b0_indices',
-            'hmc_affines',
-            'b0_to_intramodal_template_transforms',
-            'intramodal_template_to_t1_affine',
-            'intramodal_template_to_t1_warp',
-            'fieldwarps',
-            'hmcsdc_dwi_ref_to_t1w_affine',
-            'interpolation',
-            't1_2_mni_forward_transform',
-            'copy_dtype',
-        ]:
-            ifargs.pop(key, None)
-
-        # In qsiprep the transforms have already been merged
-        assert len(xfms_list) == num_dwis
+        xfms_list = [[xfm[image_num] for xfm in image_transforms] for image_num in range(num_dwis)]
+        LOGGER.info('Chaining %s transforms', ' -> '.join(image_transform_names))
         self._results['transform_lists'] = xfms_list
 
-        # Inputs are ready to run in parallel
+        num_threads = self.inputs.num_threads
         if num_threads < 1:
             num_threads = None
 
+        worker_args = [
+            (in_file, in_xfm, self.inputs.reference_image, i, runtime.cwd)
+            for i, (in_file, in_xfm) in enumerate(zip(dwi_files, xfms_list, strict=True))
+        ]
         if num_threads == 1:
-            out_files = [
-                _compose_tfms((in_file, in_xfm, ifargs, i, runtime.cwd))
-                for i, (in_file, in_xfm) in enumerate(zip(dwi_files, xfms_list, strict=False))
-            ]
+            out_files = [_compose_tfms(args) for args in worker_args]
         else:
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=num_threads) as pool:
-                mapper = pool.map(
-                    _compose_tfms,
-                    [
-                        (in_file, in_xfm, ifargs, i, runtime.cwd)
-                        for i, (in_file, in_xfm) in enumerate(
-                            zip(dwi_files, xfms_list, strict=False)
-                        )
-                    ],
-                )
-                out_files = list(mapper)
+                out_files = list(pool.map(_compose_tfms, worker_args))
 
-        # Collect output file names, after sorting by index
-        self._results['out_warps'] = [el[0] for el in out_files]
-        self._results['out_affines'] = [el[2] for el in out_files]
+        self._results['out_affines'] = [el[0] for el in out_files]
 
-        if save_cmd:
+        if self.inputs.save_cmd:
             self._results['log_cmdline'] = os.path.join(runtime.cwd, 'command.txt')
             with open(self._results['log_cmdline'], 'w') as cmdfile:
-                print(
-                    '\n-------\n'.join(['\n-------\n'.join([el[1], el[3]]) for el in out_files]),
-                    file=cmdfile,
-                )
+                print('\n-------\n'.join(el[1] for el in out_files), file=cmdfile)
+        return runtime
+
+
+class ComposeSDCWarpInputSpec(BaseInterfaceInputSpec):
+    sdc_warps = InputMultiObject(
+        File(exists=True),
+        mandatory=True,
+        desc='the SDC (susceptibility) displacement fields for volume 0, in the order a '
+        'corrected point passes through them on its way back to the distorted data '
+        '(e.g. DRBUDDI deformation_FINV alone, or DRBUDDI refinement then TOPUP)',
+    )
+    to_template_transforms = InputMultiObject(
+        traits.Either(File(exists=True), traits.Enum('identity')),
+        mandatory=True,
+        desc='ANTs-ordered transforms carrying the corrected DWI frame to the output (ACPC) '
+        'grid (ComposeTransforms.sdc_warp_transforms)',
+    )
+    reference_image = File(exists=True, mandatory=True, desc='the output (ACPC) grid')
+
+
+class ComposeSDCWarpOutputSpec(TraitedSpec):
+    sdc_warp_to_template = File(
+        exists=True, desc='the SDC displacement field, on the output (ACPC) grid'
+    )
+
+
+class ComposeSDCWarp(SimpleInterface):
+    """Express the SDC displacement field on the output (ACPC) grid.
+
+    The susceptibility warp is estimated in the corrected DWI frame. Writing it
+    to derivatives means re-expressing it on the ACPC output grid *as a
+    transform*, so its displacement vectors are rotated into ACPC world
+    coordinates -- a scalar image resample would move the values but leave the
+    vectors pointing along the DWI axes.
+
+    With ``A`` the DWI-frame-to-ACPC transform (the inverse of
+    ``to_template_transforms``) and ``W`` the SDC warp, the field on the ACPC
+    grid is the conjugation ``A o W o A^-1``: at an ACPC point it pulls back to
+    the DWI frame, applies ``W``, and pushes forward, so a uniform DWI-frame
+    displacement ``d`` becomes ``R d`` where ``R`` is ``A``'s rotation.
+    antsApplyTransforms composes, first-applied-first, ``to_template_transforms``
+    (ACPC->DWI = ``A^-1``), then ``W``, then the inverse of
+    ``to_template_transforms`` (``A``); ``-o [field, 1]`` writes the composite as
+    a displacement field on the reference grid. Affine stages are inverted on the
+    fly; a non-linear stage (a non-default intramodal-template warp) is inverted
+    numerically first.
+
+    Several ``sdc_warps`` make ``W`` their composition, applied to a point in the
+    order given: for TOPUP+DRBUDDI, DRBUDDI's refinement carries a corrected
+    point into the TOPUP-corrected series, and TOPUP's field carries it on to
+    the distorted data.
+    """
+
+    input_spec = ComposeSDCWarpInputSpec
+    output_spec = ComposeSDCWarpOutputSpec
+
+    def _run_interface(self, runtime):
+        import SimpleITK as sitk
+
+        forward = [t for t in self.inputs.to_template_transforms if t != 'identity']
+        out_file = os.path.join(runtime.cwd, 'sdc_warp_to_template.nii.gz')
+
+        # A^-1 (forward, ACPC->DWI), then W, then A (reverse of forward, inverted).
+        sdc_warps = list(self.inputs.sdc_warps)
+        transforms = list(forward) + sdc_warps
+        invert_flags = [False] * (len(forward) + len(sdc_warps))
+        for transform in reversed(forward):
+            if transform.endswith(('.nii', '.nii.gz')):
+                # antsApplyTransforms can invert an affine on the fly but not a
+                # displacement field, so a nonlinear stage is inverted here.
+                inverse = fname_presuffix(transform, suffix='_inverse', newpath=runtime.cwd)
+                sitk.WriteImage(invert_displacement_field(transform), inverse)
+                transforms.append(inverse)
+                invert_flags.append(False)
+            else:
+                transforms.append(transform)
+                invert_flags.append(True)
+
+        xfm = ants.ApplyTransforms(
+            dimension=3,
+            # input_image is ignored because print_out_composite_warp_file is True
+            input_image=self.inputs.reference_image,
+            reference_image=self.inputs.reference_image,
+            transforms=transforms,
+            invert_transform_flags=invert_flags,
+            output_image=out_file,
+            print_out_composite_warp_file=True,
+            interpolation='LanczosWindowedSinc',
+        )
+        xfm.terminal_output = 'allatonce'
+        xfm.resource_monitor = False
+        xfm.run()
+
+        # print_out_composite_warp_file writes a float64 field; store as float32.
+        field = nb.load(out_file, mmap=False)
+        field.set_data_dtype(np.dtype('float32'))
+        field.to_filename(out_file)
+
+        self._results['sdc_warp_to_template'] = out_file
         return runtime
 
 
@@ -823,25 +986,16 @@ def write_concatenated_fsl_gradients(bval_files, bvec_files, out_prefix):
 def bvec_rotation(ortho_bvecs, transforms, output_file, runtime):
     """Rotate bvecs using antsApplyTransformsToPoints and antsTransformInfo.
 
-    Parameters:
-    -----------
-
-    ortho_bvecs: np.ndarray (n, 3)
+    Parameters
+    ----------
+    ortho_bvecs : np.ndarray of shape (n, 3)
         bvecs relative to a non-oblique output volume
-
-    transforms: list
+    transforms : list
         List of transform files that will be applied to the vectors
-
-    original_images: list
-        List of images that correspond to the original bvecs. Used to
-        rotate the bvecs to world coordinates reference frame.
-
-    output_file: str
+    output_file : str
         Path to write the new bvec file
-
-    runtime: runtime object
+    runtime : runtime object
         Nipype node runtime object
-
     """
     aattp_rotated = []
     commands = []
@@ -890,38 +1044,13 @@ def aattp_rotate_vec(orig_vec, transform, runtime):
 
 
 def _compose_tfms(args):
-    """Create a composite transform from inputs."""
-    in_file, in_xform, ifargs, index, newpath = args
-    out_file = fname_presuffix(
-        in_file, suffix='_xform-%05d' % index, newpath=newpath, use_ext=True
-    )
-
-    xfm = ants.ApplyTransforms(
-        input_image=in_file,
-        transforms=in_xform,
-        output_image=out_file,
-        print_out_composite_warp_file=True,
-        interpolation='LanczosWindowedSinc',
-        **ifargs,
-    )
-    xfm.terminal_output = 'allatonce'
-    xfm.resource_monitor = False
-    runtime = xfm.run().runtime
-    LOGGER.info(runtime.cmdline)
-
-    # Force floating point precision
-    nii = nb.load(out_file, mmap=False)
-    nii.set_data_dtype(np.dtype('float32'))
-    nii.to_filename(out_file)
-
-    # Get just the affine Transforms
+    """Compose the affine transforms of one volume's chain into a single affine."""
+    in_file, in_xform, reference_image, index, newpath = args
     affines = [transform for transform in in_xform if '.nii' not in transform]
     out_affine = fname_presuffix(
         in_file, suffix='_affine_xform-%05d.mat' % index, newpath=newpath, use_ext=False
     )
-    affine_file, affine_cmd = compose_affines(ifargs['reference_image'], affines, out_affine)
-
-    return (out_file, runtime.cmdline, affine_file, affine_cmd)
+    return compose_affines(reference_image, affines, out_affine)
 
 
 def compose_affines(reference_image, affine_list, output_file):
@@ -937,7 +1066,9 @@ def compose_affines(reference_image, affine_list, output_file):
 
 
 def create_tensor_image(mask_img, direction, prefix):
-    """set intent as NIFTI_INTENT_SYMMATRIX (1005),
+    """Create an ANTs tensor image with the tensor for ``direction`` in every mask voxel.
+
+    Set intent as NIFTI_INTENT_SYMMATRIX (1005),
     [dxx, dxy, dyy, dxz, dyz, dzz] are the components
     info from here
     https://github.com/ANTsX/ANTs/wiki/Importing-diffusion-tensor-data-from-other-software
@@ -988,7 +1119,7 @@ def reorient_tensor_image(tensor_image, warp_file, mask_img, prefix, output_fnam
     reoriented_vectors = np.zeros((reoriented_tensors.shape[0], 3))
 
     def tensor_from_vec(vec):
-        """[dxx, dxy, dyy, dxz, dyz, dzz]."""
+        """Build a 3x3 symmetric tensor from [dxx, dxy, dyy, dxz, dyz, dzz]."""
         return np.array(
             [[vec[0], vec[1], vec[3]], [vec[1], vec[2], vec[4]], [vec[3], vec[4], vec[5]]]
         )

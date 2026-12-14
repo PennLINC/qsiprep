@@ -50,9 +50,36 @@ def _diffprep_siblings(tmp_path):
     return dwi, tmp_path / 'dwi.bmtxt', tmp_path / 'dwi.json'
 
 
+@pytest.mark.parametrize(
+    ('mode', 'n_estimated'),
+    [('motion', 6), ('quadratic', 14), ('cubic', 21)],
+)
+def test_diffprep_mode_settings_match_the_boilerplate(mode, n_estimated):
+    """Each correction mode's settings estimate the parameters the methods text names.
+
+    TORTOISEProcess falls back to quadratic.mec, without an error, when the mode's
+    file is missing.
+    """
+    import re
+    from pathlib import Path
+
+    _require('TORTOISEProcess')
+    mec = (
+        Path(shutil.which('TORTOISEProcess')).resolve().parent.parent
+        / 'settings'
+        / 'mecc_settings'
+        / f'{mode}.mec'
+    )
+    flags = re.search(r'<optimization_flags>([^<]*)<', mec.read_text()).group(1)
+    assert sum(int(flag) for flag in flags.split(',')) == n_estimated
+
+
 def test_diffprep_cmdline_off(tmp_path):
-    """DIFFPREP with epi_mode='off' drives TORTOISEProcess from --step import
-    with all extra stages (including EPI) disabled."""
+    """Test the DIFFPREP command line.
+
+    DIFFPREP drives TORTOISEProcess from --step import with all extra stages
+    (including EPI) disabled.
+    """
     from qsiprep.interfaces.tortoise import DIFFPREP
 
     dwi, bmtxt, json_file = _diffprep_siblings(tmp_path)
@@ -61,7 +88,6 @@ def test_diffprep_cmdline_off(tmp_path):
         bmtxt_file=str(bmtxt),
         json_file=str(json_file),
         correction_mode='quadratic',
-        epi_mode='off',
     )
     cmd = iface.cmdline
     assert cmd.startswith('TORTOISEProcess')
@@ -78,47 +104,10 @@ def test_diffprep_cmdline_off(tmp_path):
     assert 'dwi.json' not in cmd
 
 
-def test_diffprep_cmdline_t2wreg(tmp_path):
-    """DIFFPREP with epi_mode='T2Wreg' emits --epi T2Wreg -s <structural>."""
-    from qsiprep.interfaces.tortoise import DIFFPREP
-
-    dwi, bmtxt, json_file = _diffprep_siblings(tmp_path)
-    t2w = tmp_path / 't2w.nii'
-    _write_dummy_nii(t2w, nvols=1)
-
-    iface = DIFFPREP(
-        dwi_file=str(dwi),
-        bmtxt_file=str(bmtxt),
-        json_file=str(json_file),
-        correction_mode='motion',
-        epi_mode='T2Wreg',
-        structural_image=str(t2w),
-    )
-    cmd = iface.cmdline
-    assert '-c motion' in cmd
-    assert '--epi T2Wreg' in cmd
-    assert f'-s {t2w}' in cmd
-    assert '--epi off' not in cmd
-
-
-def test_diffprep_t2wreg_requires_structural(tmp_path):
-    """epi_mode='T2Wreg' without a structural image is an error."""
-    from qsiprep.interfaces.tortoise import DIFFPREP
-
-    dwi, bmtxt, json_file = _diffprep_siblings(tmp_path)
-    iface = DIFFPREP(
-        dwi_file=str(dwi),
-        bmtxt_file=str(bmtxt),
-        json_file=str(json_file),
-        correction_mode='quadratic',
-        epi_mode='T2Wreg',
-    )
-    with pytest.raises(ValueError, match='requires a structural_image'):
-        _ = iface.cmdline
-
-
 def test_tortoise_use_cuda_swaps_the_binary(tmp_path):
-    """use_cuda picks the <cmd>_cuda build, mirroring ExtendedEddy._use_cuda.
+    """Test that use_cuda swaps in the CUDA build of the binary.
+
+    use_cuda picks the <cmd>_cuda build, mirroring ExtendedEddy._use_cuda.
 
     TORTOISE ships fixed ``_cuda`` suffixes, so unlike FSL (eddy_cuda11.0) no
     PATH scan is needed. Default must stay on CPU.
@@ -138,7 +127,10 @@ def test_tortoise_use_cuda_swaps_the_binary(tmp_path):
 
 
 def test_use_cuda_is_not_passed_on_the_command_line(tmp_path):
-    """use_cuda selects the executable; it is not a TORTOISEProcess flag."""
+    """Test that use_cuda is not passed on the command line.
+
+    use_cuda selects the executable; it is not a TORTOISEProcess flag.
+    """
     from qsiprep.interfaces.tortoise import DIFFPREP
 
     dwi, bmtxt, json_file = _diffprep_siblings(tmp_path)
@@ -156,7 +148,9 @@ def test_use_cuda_is_not_passed_on_the_command_line(tmp_path):
 
 
 def test_diffprep_config_use_cuda_default_and_override(tmp_path):
-    """``use_cuda`` gets no default: only a user-set value counts as intent.
+    """Test the default and override of ``use_cuda`` in the DIFFPREP config.
+
+    ``use_cuda`` gets no default: only a user-set value counts as intent.
 
     The shipped diffprep_params.json sets it to False, a user file may set it
     either way, and a user file without the key must leave it absent so
@@ -164,21 +158,21 @@ def test_diffprep_config_use_cuda_default_and_override(tmp_path):
     """
     import json as _json
 
-    from qsiprep.workflows.dwi.diffprep import _load_diffprep_config
+    from qsiprep.utils.diffprep_config import load_diffprep_config
 
-    assert _load_diffprep_config(None)['use_cuda'] is False
+    assert load_diffprep_config(None)['use_cuda'] is False
 
     cfg = tmp_path / 'cuda_cfg.json'
     cfg.write_text(_json.dumps({'use_cuda': True}))
-    assert _load_diffprep_config(str(cfg))['use_cuda'] is True
+    assert load_diffprep_config(str(cfg))['use_cuda'] is True
 
     cfg_absent = tmp_path / 'no_cuda_key.json'
     cfg_absent.write_text(_json.dumps({'b0_id': 0}))
-    assert 'use_cuda' not in _load_diffprep_config(str(cfg_absent))
+    assert 'use_cuda' not in load_diffprep_config(str(cfg_absent))
 
 
 def test_diffprep_wf_honours_use_cuda(tmp_path):
-    """A --diffprep-config asking for CUDA reaches the DIFFPREP node."""
+    """Test that a --diffprep-config asking for CUDA reaches the DIFFPREP node."""
     import json as _json
 
     config = _base_config()
@@ -187,29 +181,31 @@ def test_diffprep_wf_honours_use_cuda(tmp_path):
     orig = config.workflow.diffprep_config
     try:
         config.workflow.diffprep_config = str(cfg)
-        wf = _build(_scan_groups(), t2w_sdc=False, name='cuda_on')
+        wf = _build(_make_unit(), t2w_sdc=False, name='cuda_on')
         assert wf.get_node('diffprep').interface.cmd == 'TORTOISEProcess_cuda'
 
         config.workflow.diffprep_config = None
-        wf_cpu = _build(_scan_groups(), t2w_sdc=False, name='cuda_off')
+        wf_cpu = _build(_make_unit(), t2w_sdc=False, name='cuda_off')
         assert wf_cpu.get_node('diffprep').interface.cmd == 'TORTOISEProcess'
     finally:
         config.workflow.diffprep_config = orig
 
 
 def test_diffprep_correction_mode_defaults_to_quadratic():
-    """``correction_mode`` is a --diffprep-config key, defaulting to quadratic.
+    """Test that ``correction_mode`` defaults to quadratic.
 
-    The CLI exposes one ``--hmc-model tortoise`` rather than a value per mode,
+    ``correction_mode`` is a --diffprep-config key, defaulting to quadratic.
+
+    The CLI exposes one ``--hmc-method tortoise`` rather than a value per mode,
     so the config JSON is the only way to reach ``motion`` or ``cubic``.
     """
-    from qsiprep.workflows.dwi.diffprep import _load_diffprep_config
+    from qsiprep.utils.diffprep_config import load_diffprep_config
 
-    assert _load_diffprep_config(None)['correction_mode'] == 'quadratic'
+    assert load_diffprep_config(None)['correction_mode'] == 'quadratic'
 
 
 def test_diffprep_wf_honours_correction_mode(tmp_path):
-    """A correction_mode in --diffprep-config reaches the DIFFPREP node."""
+    """Test that a correction_mode in --diffprep-config reaches the DIFFPREP node."""
     import json as _json
 
     config = _base_config()
@@ -218,18 +214,20 @@ def test_diffprep_wf_honours_correction_mode(tmp_path):
     orig = config.workflow.diffprep_config
     try:
         config.workflow.diffprep_config = str(cfg)
-        wf = _build(_scan_groups(), t2w_sdc=False, name='mode_cubic')
+        wf = _build(_make_unit(), t2w_sdc=False, name='mode_cubic')
         assert wf.get_node('diffprep').inputs.correction_mode == 'cubic'
 
         config.workflow.diffprep_config = None
-        wf_default = _build(_scan_groups(), t2w_sdc=False, name='mode_default')
+        wf_default = _build(_make_unit(), t2w_sdc=False, name='mode_default')
         assert wf_default.get_node('diffprep').inputs.correction_mode == 'quadratic'
     finally:
         config.workflow.diffprep_config = orig
 
 
 def test_diffprep_boilerplate_describes_the_configured_mode(tmp_path):
-    """The methods section must describe the mode that actually ran.
+    """Test that the methods boilerplate describes the configured mode.
+
+    The methods section must describe the mode that actually ran.
 
     ``correction_mode`` is selectable through --diffprep-config, so boilerplate
     that hardcodes "quadratic eddy currents" would misreport a motion-only or
@@ -243,24 +241,22 @@ def test_diffprep_boilerplate_describes_the_configured_mode(tmp_path):
     orig = config.workflow.diffprep_config
     try:
         config.workflow.diffprep_config = str(cfg)
-        wf = _build(_scan_groups(), t2w_sdc=False, name='boiler_motion')
+        wf = _build(_make_unit(), t2w_sdc=False, name='boiler_motion')
         assert 'rigid head motion only' in wf.__desc__
         assert 'quadratic eddy' not in wf.__desc__
 
         config.workflow.diffprep_config = None
-        wf_quad = _build(_scan_groups(), t2w_sdc=False, name='boiler_quad')
-        assert 'quadratic eddy currents' in wf_quad.__desc__
+        wf_quad = _build(_make_unit(), t2w_sdc=False, name='boiler_quad')
+        assert 'linear and quadratic eddy-current distortions' in wf_quad.__desc__
+        assert 'The transform had 14 estimated parameters' in wf_quad.__desc__
     finally:
         config.workflow.diffprep_config = orig
 
 
-def _stage_diffprep_outputs(tmp_path, t2wreg):
+def _stage_diffprep_outputs(tmp_path):
     """Recreate the file tree TORTOISEProcess leaves behind in a node's cwd.
 
-    The motion+eddy step writes ``<stem>_temp_proc/<stem>_proc_moteddy.*``,
-    and when ``-s`` is
-    given the StructuralAlignment + FinalData stages additionally write
-    ``<stem>_TORTOISE_final.nii`` and its own reoriented ``.bmtxt`` in the cwd.
+    The motion+eddy step writes ``<stem>_temp_proc/<stem>_proc_moteddy.*``.
     """
     dwi, bmtxt, json_file = _diffprep_siblings(tmp_path)
     temp_proc = tmp_path / 'dwi_temp_proc'
@@ -268,127 +264,83 @@ def _stage_diffprep_outputs(tmp_path, t2wreg):
     _write_dummy_nii(temp_proc / 'dwi_proc_moteddy.nii')
     (temp_proc / 'dwi_proc_moteddy.bmtxt').write_text('0 0 0 0 0 0\n1000 0 0 0 0 0\n')
     (temp_proc / 'dwi_proc_moteddy_transformations.txt').write_text('')
-    if t2wreg:
-        # The EPI stage's displacement field plus the before/after b=0 pair.
-        _write_dummy_nii(temp_proc / 'deformation_FINV.nii.gz', nvols=3)
-        _write_dummy_nii(temp_proc / 'blip_up_b0.nii', nvols=1)
-        _write_dummy_nii(temp_proc / 'blip_up_b0_corrected.nii', nvols=1)
-        _write_dummy_nii(temp_proc / 'structural_used.nii', nvols=1)
-        # StructuralAlignment + FinalData still run (--step only sets the START
-        # step), so their output exists -- the interface must ignore it.
-        _write_dummy_nii(tmp_path / 'dwi_TORTOISE_final.nii')
-        (tmp_path / 'dwi_TORTOISE_final.bmtxt').write_text('0 0 0 0 0 0\n0 0 1000 0 0 0\n')
     return dwi, bmtxt, json_file
 
 
-def test_diffprep_outputs_off_uses_moteddy(tmp_path, monkeypatch):
-    """epi_mode='off': both the image and the bmatrix come from motion+eddy."""
+def test_diffprep_outputs_use_moteddy(tmp_path, monkeypatch):
+    """Test that both the image and the bmatrix come from motion+eddy."""
     from qsiprep.interfaces.tortoise import DIFFPREP
 
-    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path, t2wreg=False)
+    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path)
     monkeypatch.chdir(tmp_path)
 
     outputs = DIFFPREP(
         dwi_file=str(dwi),
         bmtxt_file=str(bmtxt),
         json_file=str(json_file),
-        epi_mode='off',
     )._list_outputs()
 
     assert outputs['corrected_dwi_file'].endswith('dwi_temp_proc/dwi_proc_moteddy.nii')
     assert outputs['corrected_bmtxt_file'].endswith('dwi_temp_proc/dwi_proc_moteddy.bmtxt')
+    assert outputs['uncorrected_dwi_file'].endswith('dwi_temp_proc/dwi_proc.nii')
 
 
-def test_diffprep_outputs_t2wreg_stays_in_native_space(tmp_path, monkeypatch):
-    """epi_mode='T2Wreg' must emit the PRE-EPI image plus the EPI warp.
-
-    Passing ``-s`` makes TORTOISE run StructuralAlignment and FinalData, which
-    resample the DWIs into the structural's frame -- pulling coregistration and
-    ACPC alignment forward into HMC, where qsiprep does not want them (measured on
-    real data: ~12 deg of the alignment happened inside DIFFPREP, leaving
-    qsiprep's own b0->anat step with 1.7 deg). Take the native-grid motion+eddy
-    image and hand the EPI displacement field out as a transform instead, which is
-    the contract the DRBUDDI branch already uses.
-    """
+@pytest.mark.parametrize(
+    ('written', 'uncorrected'),
+    [
+        # Outliers replaced, no s2v: DIFFPREP resampled the replaced copy
+        (['native_inclusion', 'native_repol'], 'dwi_proc_native_repol.nii'),
+        # s2v grids from scattered points, so the output falls back; nothing to check
+        (['native_inclusion', 's2v_transformations'], 'dwi_proc.nii'),
+        # An older TORTOISE: outliers replaced, but not the series it resampled
+        (['native_inclusion'], None),
+    ],
+)
+def test_diffprep_uncorrected_series_keeps_its_outlier_replacements(
+    tmp_path, monkeypatch, written, uncorrected
+):
+    """Test that the output is never resampled from volumes whose outliers were replaced."""
     from qsiprep.interfaces.tortoise import DIFFPREP
 
-    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path, t2wreg=True)
-    t2w = tmp_path / 't2w.nii'
-    _write_dummy_nii(t2w, nvols=1)
+    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path)
+    for name in written:
+        ext = '.txt' if name == 's2v_transformations' else '.nii'
+        (tmp_path / 'dwi_temp_proc' / f'dwi_proc_{name}{ext}').write_text('')
+    monkeypatch.chdir(tmp_path)
+    diffprep = DIFFPREP(dwi_file=str(dwi), bmtxt_file=str(bmtxt), json_file=str(json_file))
+
+    if uncorrected is None:
+        with pytest.raises(RuntimeError, match='did not write .*_native_repol.nii'):
+            diffprep._list_outputs()
+    else:
+        assert diffprep._list_outputs()['uncorrected_dwi_file'].endswith(uncorrected)
+
+
+def test_diffprep_emits_no_warp(tmp_path, monkeypatch):
+    """Test that DIFFPREP hands no displacement field downstream: SDC is qsiprep's."""
+    from qsiprep.interfaces.tortoise import DIFFPREP
+
+    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path)
     monkeypatch.chdir(tmp_path)
 
     outputs = DIFFPREP(
         dwi_file=str(dwi),
         bmtxt_file=str(bmtxt),
         json_file=str(json_file),
-        epi_mode='T2Wreg',
-        structural_image=str(t2w),
-    )._list_outputs()
-
-    # Native grid, and the bmatrix that goes with it.
-    assert outputs['corrected_dwi_file'].endswith('dwi_temp_proc/dwi_proc_moteddy.nii')
-    assert outputs['corrected_bmtxt_file'].endswith('dwi_temp_proc/dwi_proc_moteddy.bmtxt')
-    # The reoriented FinalData output exists but must NOT be used.
-    assert 'TORTOISE_final' not in outputs['corrected_dwi_file']
-    assert 'TORTOISE_final' not in outputs['corrected_bmtxt_file']
-    # SDC travels as a transform.
-    assert outputs['sdc_warp'].endswith('dwi_temp_proc/deformation_FINV.nii.gz')
-    # Named so nipype's remove_unnecessary_outputs keeps the SDC report inputs.
-    assert outputs['b0_up_image'].endswith('blip_up_b0.nii')
-    assert outputs['b0_up_corrected_image'].endswith('blip_up_b0_corrected.nii')
-    assert outputs['structural_image'].endswith('structural_used.nii')
-
-
-def test_diffprep_epi_off_emits_no_warp(tmp_path, monkeypatch):
-    """Without the EPI stage there is no displacement field to hand downstream."""
-    from nipype.interfaces.base import isdefined
-
-    from qsiprep.interfaces.tortoise import DIFFPREP
-
-    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path, t2wreg=False)
-    monkeypatch.chdir(tmp_path)
-
-    outputs = DIFFPREP(
-        dwi_file=str(dwi),
-        bmtxt_file=str(bmtxt),
-        json_file=str(json_file),
-        epi_mode='off',
     )._list_outputs()
 
     assert outputs['corrected_dwi_file'].endswith('dwi_proc_moteddy.nii')
-    assert not isdefined(outputs['sdc_warp'])
-
-
-def test_diffprep_t2wreg_missing_warp(tmp_path, monkeypatch):
-    """A T2Wreg run without its displacement field is an error, not a silent skip.
-
-    Falling through would produce a run with no susceptibility correction at all
-    while still reporting sdc_method='T2Wreg'.
-    """
-    from qsiprep.interfaces.tortoise import DIFFPREP
-
-    dwi, bmtxt, json_file = _stage_diffprep_outputs(tmp_path, t2wreg=True)
-    t2w = tmp_path / 't2w.nii'
-    _write_dummy_nii(t2w, nvols=1)
-    (tmp_path / 'dwi_temp_proc' / 'deformation_FINV.nii.gz').unlink()
-    monkeypatch.chdir(tmp_path)
-
-    iface = DIFFPREP(
-        dwi_file=str(dwi),
-        bmtxt_file=str(bmtxt),
-        json_file=str(json_file),
-        epi_mode='T2Wreg',
-        structural_image=str(t2w),
-    )
-    with pytest.raises(FileNotFoundError, match='displacement field'):
-        iface._list_outputs()
+    assert 'sdc_warp' not in outputs
 
 
 def test_diffprep_motion_params_basic(tmp_path):
-    """``DIFFPREPMotionParams`` slices cols 0-5 from a 24-col TORTOISE
+    """Test ``DIFFPREPMotionParams`` on a basic transformations file.
+
+    ``DIFFPREPMotionParams`` slices cols 0-5 from a 24-col TORTOISE
     transformations file, converts them from LPS to RAS+ (negating the x/y
     translation and rotation components), and writes them as a
-    whitespace-separated SPM file."""
+    whitespace-separated SPM file.
+    """
     from qsiprep.interfaces.tortoise import DIFFPREPMotionParams
 
     n_volumes = 4
@@ -409,8 +361,28 @@ def test_diffprep_motion_params_basic(tmp_path):
     np.testing.assert_allclose(spm, expected, atol=1e-5)
 
 
+def test_diffprep_motion_params_writes_the_eddy_current_columns(tmp_path):
+    """Test that the 18 non-rigid parameters become diffprep_ec_00..17, unconverted."""
+    import pandas as pd
+
+    from qsiprep.interfaces.tortoise import DIFFPREPMotionParams
+
+    full = np.random.default_rng(1).standard_normal((3, 24))
+    transforms_file = tmp_path / 'sub-1_dwi_moteddy_transformations.txt'
+    transforms_file.write_text('\n'.join(' '.join(f'{v:.6f}' for v in row) for row in full))
+
+    res = DIFFPREPMotionParams(transformations_file=str(transforms_file)).run(cwd=str(tmp_path))
+
+    ec = pd.read_csv(res.outputs.diffprep_ec_file, sep='\t')
+    assert list(ec.columns) == [f'diffprep_ec_{i:02d}' for i in range(18)]
+    np.testing.assert_allclose(ec.to_numpy(), full[:, 6:], atol=1e-5)
+
+
 def test_diffprep_motion_params_plain_whitespace(tmp_path):
-    """Some VNL serializers omit brackets and just space-separate values."""
+    """Test that motion parameters parse from plain whitespace-separated values.
+
+    Some VNL serializers omit brackets and just space-separate values.
+    """
     from qsiprep.interfaces.tortoise import DIFFPREPMotionParams
 
     full = np.arange(24, dtype=float).reshape(1, 24)
@@ -429,7 +401,7 @@ def test_diffprep_motion_params_plain_whitespace(tmp_path):
 
 
 def test_diffprep_motion_params_rejects_short_rows(tmp_path):
-    """A transforms file with fewer than 24 columns is rejected."""
+    """Test that a transforms file with fewer than 24 columns is rejected."""
     from qsiprep.interfaces.tortoise import DIFFPREPMotionParams
 
     transforms_file = tmp_path / 'short.txt'
@@ -440,7 +412,7 @@ def test_diffprep_motion_params_rejects_short_rows(tmp_path):
 
 
 def test_bmtxt_fsl_roundtrip(tmp_path):
-    """FSL gradients -> TORTOISE bmtxt -> FSL gradients must round-trip.
+    """Test that FSL gradients -> TORTOISE bmtxt -> FSL gradients round-trips.
 
     This is the assertion the DIFFPREP backend depends on: ``DIFFPREPSplitOutputs``
     recovers bvals/bvecs from TORTOISE's rotated b-matrix via
@@ -476,8 +448,11 @@ def test_bmtxt_fsl_roundtrip(tmp_path):
 
 
 def test_tortoise_convert_colocates_bmtxt(tmp_path):
-    """TORTOISEConvert renames the DWI into cwd and co-locates a same-stemmed
-    .bmtxt beside it, so TORTOISEProcess can pair them by basename."""
+    """Test that TORTOISEConvert co-locates a same-stemmed .bmtxt beside the DWI.
+
+    TORTOISEConvert renames the DWI into cwd and co-locates a same-stemmed
+    .bmtxt beside it, so TORTOISEProcess can pair them by basename.
+    """
     _require('FSLBVecsToTORTOISEBmatrix')
     from qsiprep.interfaces.tortoise import TORTOISEConvert
 
@@ -504,8 +479,11 @@ def test_tortoise_convert_colocates_bmtxt(tmp_path):
 
 
 def test_diffprep_split_outputs(tmp_path):
-    """``DIFFPREPSplitOutputs`` splits the corrected 4D DWI + bmtxt into
-    per-volume triples, finds the b=0s, and emits identity ITK affines."""
+    """Test ``DIFFPREPSplitOutputs``.
+
+    ``DIFFPREPSplitOutputs`` splits the corrected 4D DWI + bmtxt into
+    per-volume triples, finds the b=0s, and emits identity ITK affines.
+    """
     # deoblique=True routes the gradients through mrtrix's mrinfo -dwgrad.
     _require('FSLBVecsToTORTOISEBmatrix', 'TORTOISEBmatrixToFSLBVecs', 'mrinfo')
     from qsiprep.interfaces.tortoise import DIFFPREPSplitOutputs, make_bmat_file
@@ -540,7 +518,7 @@ def test_diffprep_split_outputs(tmp_path):
 
 
 def test_diffprep_split_outputs_deobliques_gradients(tmp_path):
-    """Gradients go through qsiprep's mrtrix RAS+ conversion, not raw FSL bvecs.
+    """Test that gradients go through qsiprep's mrtrix RAS+ conversion, not raw FSL bvecs.
 
     ``TORTOISEBmatrixToFSLBVecs`` emits FSL-convention (voxel-frame) bvecs, which
     depend on the image's orientation and obliquity. ``split_bvals_bvecs`` with
@@ -627,7 +605,7 @@ def _make_original_with_sidecar(tmp_path, name, pe_dir):
 
 
 def _make_4d(path, values):
-    """4D nii where volume i is a constant image of ``values[i]``."""
+    """Write a 4D nii where volume i is a constant image of ``values[i]``."""
     import nibabel as nb
 
     data = np.zeros((2, 2, 2, len(values)), dtype='float32')
@@ -637,9 +615,12 @@ def _make_4d(path, values):
 
 
 def test_split_dwis_by_distortion_group(tmp_path):
-    """SplitDWIsByDistortionGroup partitions the merged series by PE group,
+    """Test ``SplitDWIsByDistortionGroup``.
+
+    SplitDWIsByDistortionGroup partitions the merged series by PE group,
     labels the first-appearing group '+' and the second '-', and preserves
-    per-volume order within each group."""
+    per-volume order within each group.
+    """
     import nibabel as nb
 
     from qsiprep.interfaces.tortoise import SplitDWIsByDistortionGroup
@@ -683,7 +664,10 @@ def test_split_dwis_by_distortion_group(tmp_path):
 
 
 def test_split_dwis_by_distortion_group_rejects_single_group(tmp_path):
-    """A series with only one PE group is not a reverse-PE series."""
+    """Test that a series with only one PE group is rejected.
+
+    A series with only one PE group is not a reverse-PE series.
+    """
     from qsiprep.interfaces.tortoise import SplitDWIsByDistortionGroup
 
     ap = _make_original_with_sidecar(tmp_path, 'sub-01_dir-AP_dwi', 'j')
@@ -704,8 +688,11 @@ def test_split_dwis_by_distortion_group_rejects_single_group(tmp_path):
 
 
 def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
-    """ConcatenateDIFFPREPGroups reconstructs the original (merged) volume order
-    from two per-direction DIFFPREP outputs, even when groups interleave."""
+    """Test that ``ConcatenateDIFFPREPGroups`` preserves the original order.
+
+    ConcatenateDIFFPREPGroups reconstructs the original (merged) volume order
+    from two per-direction DIFFPREP outputs, even when groups interleave.
+    """
     import nibabel as nb
 
     from qsiprep.interfaces.tortoise import ConcatenateDIFFPREPGroups
@@ -714,6 +701,8 @@ def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
     g2 = tmp_path / 'g2.nii.gz'
     _make_4d(g1, [10, 11, 12])
     _make_4d(g2, [20, 21])
+    _make_4d(tmp_path / 'g1_raw.nii', [-10, -11, -12])
+    _make_4d(tmp_path / 'g2_raw.nii', [-20, -21])
 
     (tmp_path / 'g1.bmtxt').write_text('\n'.join(f'{b} 0 0 0 0 0' for b in (0, 1000, 2000)) + '\n')
     (tmp_path / 'g2.bmtxt').write_text('\n'.join(f'{b} 0 0 0 0 0' for b in (0, 1000)) + '\n')
@@ -737,6 +726,8 @@ def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
         group2_dwi_file=str(g2),
         group2_bmtxt_file=str(tmp_path / 'g2.bmtxt'),
         group2_transformations_file=str(tmp_path / 'g2_xf.txt'),
+        group1_uncorrected_dwi_file=str(tmp_path / 'g1_raw.nii'),
+        group2_uncorrected_dwi_file=str(tmp_path / 'g2_raw.nii'),
         group_assignments=assignments,
     ).run(cwd=str(run_dir))
 
@@ -745,6 +736,8 @@ def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
     np.testing.assert_array_equal(
         [out.dataobj[0, 0, 0, i] for i in range(5)], [10, 11, 20, 12, 21]
     )
+    raw = nb.load(res.outputs.uncorrected_dwi_file)
+    np.testing.assert_array_equal(raw.dataobj[0, 0, 0], [-10, -11, -20, -12, -21])
 
     bmat = np.atleast_2d(np.loadtxt(res.outputs.corrected_bmtxt_file))
     assert bmat.shape == (5, 6)
@@ -756,8 +749,11 @@ def test_concatenate_diffprep_groups_preserves_original_order(tmp_path):
 
 
 def test_concatenate_diffprep_groups_rejects_count_mismatch(tmp_path):
-    """A per-group output whose volume count disagrees with the assignments is
-    a wiring bug and must fail loudly rather than silently drop volumes."""
+    """Test that ``ConcatenateDIFFPREPGroups`` rejects a volume-count mismatch.
+
+    A per-group output whose volume count disagrees with the assignments is
+    a wiring bug and must fail loudly rather than silently drop volumes.
+    """
     from qsiprep.interfaces.tortoise import ConcatenateDIFFPREPGroups
 
     g1 = tmp_path / 'g1.nii.gz'
@@ -790,12 +786,11 @@ def t2w_gate_config():
     from qsiprep import config
 
     saved = {
-        k: getattr(config.workflow, k, None)
-        for k in ('anat_modality', 'pepolar_method', 'hmc_model')
+        k: getattr(config.workflow, k, None) for k in ('anat_modality', 'sdc_method', 'hmc_method')
     }
     config.workflow.anat_modality = 't1w'
-    config.workflow.pepolar_method = 'TOPUP'
-    config.workflow.hmc_model = 'eddy'
+    config.workflow.sdc_method = 'topup'
+    config.workflow.hmc_method = 'eddy'
     try:
         yield config
     finally:
@@ -807,51 +802,69 @@ T2W_SUBJECT = {'t2w': ['/data/sub-01_T2w.nii.gz']}
 
 
 def test_t2w_available_for_sdc_requires_anat_processing(t2w_gate_config):
-    """With --anat-modality none there is no anatomical workflow, so t2w_unfatsat
+    """Test that T2w SDC requires anatomical processing.
+
+    With --anat-modality none there is no anatomical workflow, so t2w_unfatsat
     is never produced; requesting T2w SDC then leaves the DRBUDDI structural / the
-    extended report's t2w_n4 with an empty input (the CI failure)."""
-    from qsiprep.workflows.base import _t2w_available_for_sdc
+    extended report's t2w_n4 with an empty input (the CI failure).
+    """
+    from qsiplan.methods import selection_for_config
+    from qsiplan.models import GroupingPolicy
 
-    t2w_gate_config.workflow.pepolar_method = 'DRBUDDI'
-    assert _t2w_available_for_sdc(T2W_SUBJECT) is True
-    assert _t2w_available_for_sdc({}) is False
+    from qsiprep.utils.sdc import t2w_available_for_sdc
 
-    t2w_gate_config.workflow.anat_modality = 'none'
-    assert _t2w_available_for_sdc(T2W_SUBJECT) is False
+    policy = GroupingPolicy()
+    selection = selection_for_config('eddy', 'drbuddi')
+    assert t2w_available_for_sdc(T2W_SUBJECT, selection, policy, 't1w') is True
+    assert t2w_available_for_sdc({}, selection, policy, 't1w') is False
+    assert t2w_available_for_sdc(T2W_SUBJECT, selection, policy, 'none') is False
 
 
-def test_t2w_available_for_sdc_requires_a_consuming_backend(t2w_gate_config):
-    """t2w_unfatsat only exists when the backend has a stage that consumes it.
+def test_t2w_available_for_sdc_requires_a_consuming_method(t2w_gate_config):
+    """Test that T2w SDC requires a selected method with a consuming stage.
+
+    t2w_unfatsat only exists when a selected method has a consuming stage.
 
     ``additional_t2ws`` -- the only thing that makes init_anat_preproc_wf build its
-    T2w branch -- was gated on --pepolar-method alone. The tortoise T2Wreg path
-    consumes the T2w without any PEPOLAR data and is not gated on that flag, so a
-    plain ``--hmc-model tortoise --ignore fieldmaps`` run requested T2w SDC while
-    nothing produced the image, and DIFFPREP died with
-    ``epi_mode="T2Wreg" requires a structural_image``.
+    T2w branch -- is gated on a consumer: DRBUDDI among the PEPOLAR tools, or
+    the fieldmap-less unpile fit against the T2w, which runs with every head
+    motion method.
     """
-    from qsiprep.workflows.base import _t2w_available_for_sdc, _t2w_sdc_backend_enabled
+    from qsiplan.methods import selection_for_config
+    from qsiplan.models import GroupingPolicy
+
+    from qsiprep.utils.sdc import t2w_available_for_sdc, t2w_sdc_enabled
+
+    default = GroupingPolicy()
+    unpile_t2w = GroupingPolicy(fieldmapless_method='unpile', sdc_anat_reference='t2w')
 
     # eddy + TOPUP: nothing consumes a T2w, so do not claim T2w SDC.
-    assert _t2w_sdc_backend_enabled() is False
-    assert _t2w_available_for_sdc(T2W_SUBJECT) is False
+    selection = selection_for_config('eddy', 'topup')
+    assert t2w_sdc_enabled(selection, default) is False
+    assert t2w_available_for_sdc(T2W_SUBJECT, selection, default, 't1w') is False
 
     # DRBUDDI consumes it as its multimodal --structural.
-    t2w_gate_config.workflow.pepolar_method = 'TOPUP+DRBUDDI'
-    assert _t2w_sdc_backend_enabled() is True
-    assert _t2w_available_for_sdc(T2W_SUBJECT) is True
+    selection = selection_for_config('eddy', 'topup+drbuddi')
+    assert t2w_sdc_enabled(selection, default) is True
+    assert t2w_available_for_sdc(T2W_SUBJECT, selection, default, 't1w') is True
 
-    # The regression: 'tortoise' consumes it via --epi T2Wreg regardless of
-    # --pepolar-method.
-    t2w_gate_config.workflow.pepolar_method = 'TOPUP'
-    t2w_gate_config.workflow.hmc_model = 'tortoise'
-    assert _t2w_sdc_backend_enabled() is True, 'tortoise'
-    assert _t2w_available_for_sdc(T2W_SUBJECT) is True, 'tortoise'
+    # unpile against the synthetic b=0 consumes no T2w; a T2w consumer needs DRBUDDI.
+    selection = selection_for_config('eddy', 'topup')
+    assert t2w_sdc_enabled(selection, GroupingPolicy(fieldmapless_method='unpile')) is False
+
+    # unpile against the T2w consumes it with any head motion method.
+    for hmc, sdc in (('eddy', 'topup'), ('shoreline', 'drbuddi'), ('tortoise', 'drbuddi')):
+        selection = selection_for_config(hmc, sdc)
+        assert t2w_sdc_enabled(selection, unpile_t2w) is True, hmc
+        assert t2w_available_for_sdc(T2W_SUBJECT, selection, unpile_t2w, 't1w') is True, hmc
 
 
 def test_extended_pepolar_report_t2w_n4_gets_input():
-    """The node that failed in CI: with a T2w, the report's t2w_n4 must be fed
-    from inputnode.t2w_image; without one it uses the t1w-seg branch instead."""
+    """Test that the extended PEPOLAR report's t2w_n4 gets an input.
+
+    The node that failed in CI: with a T2w, the report's t2w_n4 must be fed
+    from inputnode.t2w_image; without one it uses the t1w-seg branch instead.
+    """
     _base_config()
     from qsiprep.workflows.fieldmap.pepolar import init_extended_pepolar_report_wf
 
@@ -873,39 +886,81 @@ def _base_config():
     config.nipype.omp_nthreads = 1
     config.workflow.diffprep_config = None
     config.workflow.b0_threshold = 100
-    config.workflow.pepolar_method = 'drbuddi'
-    config.workflow.anatomical_template = 'MNI152NLin2009cAsym'
+    config.workflow.sdc_method = 'drbuddi'
+    config.workflow.shoreline_model = None
+    config.workflow.output_spaces = ['acpc:res-2mm', 'MNI152NLin2009cAsym']
     config.workflow.gpu = None  # --gpu not given, so legacy use_cuda keys apply
     config.execution.sloppy = False
     return config
 
 
-def _scan_groups(suffix=None, **extra):
-    fieldmap_info = {'suffix': suffix}
-    fieldmap_info.update(extra)
-    return {
-        'dwi_series': ['/data/sub-01_dwi.nii.gz'],
-        'fieldmap_info': fieldmap_info,
-        'dwi_series_pedir': 'j',
-    }
+def _make_unit(suffix=None, **extra):
+    """Build the PreprocUnit for a DIFFPREP test case.
+
+    ``suffix`` mirrors the old scan-group vocabulary: ``None`` fieldmap-less,
+    ``'rpe_series'`` a reverse-PE partner series, ``'epi'`` a dedicated epi
+    fieldmap, a GRE suffix (``'phasediff'``/``'fieldmap'``), or ``'unpile'``
+    for unpile against the T2w (``--sdc-fieldmapless-method unpile``).
+    """
+    from qsiplan.models import CorrectionMethod
+
+    from qsiprep.tests.preproc_factory import make_preproc_unit
+
+    dwi = '/data/sub-01_dwi.nii.gz'
+    if suffix == 'rpe_series':
+        partners = list(extra['rpe_series'])
+        return make_preproc_unit(
+            [dwi, *partners],
+            method=CorrectionMethod.PEPOLAR,
+            pe_dirs={dwi: 'j', **dict.fromkeys(partners, 'j-')},
+        )
+    if suffix == 'epi':
+        return make_preproc_unit(
+            [dwi],
+            method=CorrectionMethod.PEPOLAR,
+            pe_dir='j',
+            estimation_sources=[dwi, *extra['epi']],
+        )
+    if suffix in ('phasediff', 'fieldmap'):
+        return make_preproc_unit(
+            [dwi],
+            method=CorrectionMethod.PHASEDIFF
+            if suffix == 'phasediff'
+            else CorrectionMethod.DIRECT,
+            pe_dir='j',
+            estimation_sources=list(extra.get('sources', [])),
+        )
+    if suffix == 'unpile':
+        t2w = ['/data/sub-01_T2w.nii.gz']
+        return make_preproc_unit(
+            [dwi],
+            method=CorrectionMethod.UNPILE,
+            pe_dir='j',
+            estimation_sources=t2w,
+            anat_files=t2w,
+        )
+    # None (or the retired 'syn'): fieldmap-less.
+    return make_preproc_unit([dwi], method=None, pe_dir='j')
 
 
-def _build(scan_groups, t2w_sdc, name='dp'):
+def _build(unit, t2w_sdc, name='dp'):
     from qsiprep.workflows.dwi.diffprep import init_diffprep_hmc_wf
 
     return init_diffprep_hmc_wf(
-        scan_groups=scan_groups,
+        unit=unit,
         source_file='/data/sub-01_dwi.nii.gz',
         t2w_sdc=t2w_sdc,
-        dwi_metadata={'PhaseEncodingDirection': 'j'},
         name=name,
     )
 
 
 def test_init_diffprep_hmc_wf_contract_hmc_only():
-    """No fieldmap + no T2w -> HMC-only, sdc_method='None', full contract."""
+    """Test that no fieldmap and no T2w give HMC only.
+
+    No fieldmap + no T2w -> HMC-only, sdc_method='None', full contract.
+    """
     _base_config()
-    wf = _build(_scan_groups(None), t2w_sdc=False)
+    wf = _build(_make_unit(None), t2w_sdc=False)
 
     outputnode = wf.get_node('outputnode')
     required = {
@@ -925,17 +980,27 @@ def test_init_diffprep_hmc_wf_contract_hmc_only():
     }
     assert required.issubset(set(outputnode.inputs.copyable_trait_names()))
     assert outputnode.inputs.sdc_method == 'None'
-    assert wf.get_node('diffprep').inputs.epi_mode == 'off'
     for node in ('tortoise_convert', 'diffprep', 'split_outputs', 'b0_ref_for_coreg'):
         assert wf.get_node(node) is not None
 
 
-def test_init_diffprep_hmc_wf_t2wreg():
-    """No fieldmap + T2w -> TORTOISE T2Wreg (sdc_method='T2Wreg')."""
+def test_a_t2w_alone_does_not_select_unpile():
+    """No fieldmap plus a T2w is not unpile unless the plan asks for it."""
     _base_config()
-    wf = _build(_scan_groups(None), t2w_sdc=True)
-    assert wf.get_node('diffprep').inputs.epi_mode == 'T2Wreg'
-    assert wf.get_node('outputnode').inputs.sdc_method == 'T2Wreg'
+    wf = _build(_make_unit(None), t2w_sdc=True)
+    assert wf.get_node('sdc_wf') is None
+    assert wf.get_node('outputnode').inputs.sdc_method == 'None'
+
+
+def test_init_diffprep_hmc_wf_unpile():
+    """Test that an explicit unpile estimation runs unpile after DIFFPREP through init_sdc_wf."""
+    _base_config()
+    wf = _build(_make_unit('unpile'), t2w_sdc=True)
+    sdc_wf = wf.get_node('sdc_wf')
+    assert sdc_wf is not None
+    assert sdc_wf.get_node('unpile_sdc_wf') is not None
+    assert sdc_wf.get_node('outputnode').inputs.method == 'unpile (T2w)'
+    assert ('outputnode.method', 'sdc_method') in _connect_fields(wf, 'sdc_wf', 'outputnode')
 
 
 def _connect_fields(wf, src, dst):
@@ -943,92 +1008,138 @@ def _connect_fields(wf, src, dst):
     return [] if edge is None else list(edge['connect'])
 
 
-def test_t2wreg_sdc_travels_as_a_warp_not_baked_in():
-    """The EPI field must reach to_dwi_ref_warps so qsiprep resamples once.
+def test_init_diffprep_hmc_wf_synb0_runs_topup_after_diffprep():
+    """Test that --sdc-anat-reference synb0 runs TOPUP on DIFFPREP's output.
 
-    Taking TORTOISE's FinalData instead would bake in its StructuralAlignment,
-    performing coregistration and ACPC inside HMC. Routing the displacement field
-    to ``to_dwi_ref_warps`` puts this branch on the same footing as DRBUDDI: the
-    correction composes with HMC and coregistration in a single resampling.
+    The synthetic b=0 is generated from the motion-corrected b=0 and paired with
+    it in TOPUP; the field travels as a warp and coregistration sees the
+    corrected b=0.
+    """
+    from qsiplan.models import CorrectionMethod
+
+    from qsiprep.tests.preproc_factory import make_preproc_unit
+
+    config = _base_config()
+    try:
+        config.workflow.hmc_method = 'tortoise'
+        t1w = '/data/sub-01_T1w.nii.gz'
+        unit = make_preproc_unit(
+            ['/data/sub-01_dwi.nii.gz'],
+            method=CorrectionMethod.SYNB0,
+            estimation_sources=[t1w],
+            anat_files=[t1w],
+        )
+        # A T2w being available does not bring unpile in.
+        wf = _build(unit, t2w_sdc=True, name='dp_synb0')
+
+        assert wf.get_node('outputnode').inputs.sdc_method == 'TOPUP (SynB0)'
+        assert wf.get_node('raw_b0s') is None
+        # The motion-corrected b=0 seeds the synthesis and is TOPUP's measured image.
+        assert ('b0_average', 'inputnode.b0_template') in _connect_fields(
+            wf, 'extract_b0s', 'synb0_topup_wf'
+        )
+        topup_wf = wf.get_node('synb0_topup_wf')
+        assert ('outputnode.synthetic_b0', 'synthetic_b0') in _connect_fields(
+            topup_wf, 'synb0_wf', 'synb0_topup_inputs'
+        )
+        assert ('b0_template', 'b0_file') in _connect_fields(topup_wf, 'inputnode', 'topup_inputs')
+        # The field travels as a warp, and coregistration sees the corrected b=0.
+        assert ('outputnode.out_warp', 'to_dwi_ref_warps') in [
+            (src if isinstance(src, str) else src[0], dst)
+            for src, dst in _connect_fields(wf, 'synb0_topup_wf', 'outputnode')
+        ]
+        assert 'transforms' in [
+            dst for _, dst in _connect_fields(wf, 'synb0_topup_wf', 'apply_sdc_to_b0')
+        ]
+        assert ('output_image', 'inputnode.b0_template') in _connect_fields(
+            wf, 'apply_sdc_to_b0', 'b0_ref_for_coreg'
+        )
+        # The generation and field QC are datasunk.
+        assert wf.get_node('ds_report_synb0_acquired') is not None
+        assert wf.get_node('ds_report_synb0_unet') is not None
+        assert wf.get_node('ds_synb0_field_qc') is not None
+    finally:
+        config.workflow.hmc_method = 'eddy'
+
+
+def test_unpile_sdc_travels_as_a_warp_not_baked_in():
+    """Test that unpile's SDC travels as a warp rather than being baked in.
+
+    The field must reach to_dwi_ref_warps so qsiprep resamples once, and the
+    coregistration reference is the b=0 init_sdc_wf unwarped.
     """
     _base_config()
-    wf = _build(_scan_groups(None), t2w_sdc=True, name='t2wreg_warp')
+    wf = _build(_make_unit('unpile'), t2w_sdc=True, name='unpile_warp')
 
-    out_fields = [dst for _, dst in _connect_fields(wf, 'diffprep', 'outputnode')]
+    out_fields = [dst for _, dst in _connect_fields(wf, 'sdc_wf', 'outputnode')]
     assert 'to_dwi_ref_warps' in out_fields
-    # The report needs the before/after pair and the structural actually used.
-    for field in ('b0_up_image', 'b0_up_corrected_image', 't2w_image'):
-        assert field in out_fields, field
+    assert ('outputnode.b0_ref', 'b0_template') in _connect_fields(wf, 'sdc_wf', 'outputnode')
+    assert ('outputnode.ref_image', 'inputnode.b0_ref') in _connect_fields(
+        wf, 'b0_ref_for_coreg', 'sdc_wf'
+    )
+    # The distorted reference must NOT also feed coregistration directly.
+    assert ('outputnode.ref_image', 'b0_template') not in _connect_fields(
+        wf, 'b0_ref_for_coreg', 'outputnode'
+    )
 
 
-def test_t2wreg_coregistration_uses_the_corrected_b0():
-    """Coregistration must see the undistorted b=0.
+def test_hmc_only_coregistration_uses_the_b0_directly():
+    """Test that HMC-only coregistration uses the b=0 directly.
 
-    DIFFPREP's output is pre-EPI on this path, so the warp has to be applied to
-    the b=0 before it becomes the coregistration reference -- otherwise the
-    dwi->anat registration is computed on distorted data.
+    Without a susceptibility correction there is nothing to unwarp first.
     """
     _base_config()
-    wf = _build(_scan_groups(None), t2w_sdc=True, name='t2wreg_coreg')
-
-    apply_sdc = wf.get_node('apply_sdc_to_b0')
-    assert apply_sdc is not None, 'expected the b=0 to be unwarped before coregistration'
-    assert ('b0_average', 'input_image') in _connect_fields(wf, 'extract_b0s', 'apply_sdc_to_b0')
-    assert 'transforms' in [dst for _, dst in _connect_fields(wf, 'diffprep', 'apply_sdc_to_b0')]
-    assert ('output_image', 'inputnode.b0_template') in _connect_fields(
-        wf, 'apply_sdc_to_b0', 'b0_ref_for_coreg'
-    )
-    # The raw b=0 must NOT also feed the reference, or the corrected one is moot.
-    assert ('b0_average', 'inputnode.b0_template') not in _connect_fields(
-        wf, 'extract_b0s', 'b0_ref_for_coreg'
-    )
-
-
-def test_non_t2wreg_coregistration_uses_the_b0_directly():
-    """Without an in-TORTOISE EPI stage there is nothing to unwarp first."""
-    _base_config()
-    wf = _build(_scan_groups(None), t2w_sdc=False, name='no_t2wreg_coreg')
+    wf = _build(_make_unit(None), t2w_sdc=False, name='no_sdc_coreg')
     assert wf.get_node('apply_sdc_to_b0') is None
     assert ('b0_average', 'inputnode.b0_template') in _connect_fields(
         wf, 'extract_b0s', 'b0_ref_for_coreg'
     )
 
 
-def test_init_diffprep_hmc_wf_syn_without_t2w():
-    """Fieldmap-less SyN request with no T2w falls back to init_sdc_wf, and the
-    DIFFPREP call leaves TORTOISE's own EPI stage off."""
+def test_init_diffprep_hmc_wf_fieldmapless_without_t2w():
+    """Test that fieldmap-less processing without a T2w is HMC only.
+
+    Fieldmap-less with no T2w is HMC only: no SDC node, TORTOISE's EPI stage off.
+    """
     _base_config()
-    wf = _build(_scan_groups('syn'), t2w_sdc=False)
-    assert wf.get_node('diffprep').inputs.epi_mode == 'off'
-    assert wf.get_node('sdc_wf') is not None
+    wf = _build(_make_unit(None), t2w_sdc=False)
+    assert wf.get_node('sdc_wf') is None
 
 
 def test_cnr_model_label_is_bids_valid():
-    """The ``model`` entity names the signal model and must be alphanumeric.
+    """Test that the CNR ``model`` label is BIDS-valid.
+
+    The ``model`` entity names the signal model and must be alphanumeric.
 
     DIFFPREP emits no CNR of its own, so the ``tortoise`` backend reports the
     MAPMRI model the CNR is actually derived from rather than its own name.
-    Every other backend must be left exactly as it was.
+    SHORELine reports its --shoreline-model, and eddy its own name.
     """
     import re
 
     from qsiprep.workflows.dwi.derivatives import _cnr_model_label
 
-    for unchanged in ('3dSHORE', 'eddy', 'tensor', 'none'):
-        assert _cnr_model_label(unchanged) == unchanged
-
+    shoreline_models = ('3dshore', 'tensor', 'none')
+    for shoreline_model in shoreline_models:
+        assert _cnr_model_label('shoreline', shoreline_model) == shoreline_model
+    assert _cnr_model_label('eddy') == 'eddy'
     assert _cnr_model_label('tortoise') == 'MAPMRI'
 
     entity = re.compile(r'^[a-zA-Z0-9]+$')
-    for model in ('3dSHORE', 'eddy', 'tensor', 'none', 'tortoise'):
-        assert entity.match(_cnr_model_label(model)), model
+    labels = [_cnr_model_label('shoreline', model) for model in shoreline_models]
+    labels += [_cnr_model_label('eddy'), _cnr_model_label('tortoise')]
+    for label in labels:
+        assert entity.match(label), label
 
 
 def test_cnr_description_flags_in_sample_bias():
-    """The diffprep CNR is an in-sample fit; the sidecar must say so."""
+    """Test that the CNR description flags its in-sample bias.
+
+    The diffprep CNR is an in-sample fit; the sidecar must say so.
+    """
     from qsiprep.workflows.dwi.derivatives import _cnr_description
 
-    baseline = _cnr_description('3dSHORE')
+    baseline = _cnr_description('shoreline')
     assert baseline == 'Contrast-to-noise ratio map for the HMC step.'
 
     diffprep_desc = _cnr_description('tortoise')
@@ -1038,9 +1149,12 @@ def test_cnr_description_flags_in_sample_bias():
 
 
 def test_init_diffprep_hmc_wf_cnr_is_computed_not_placeholder():
-    """cnr_map must come from CalculateCNR on the MAPMRI synthesis, not zeros."""
+    """Test that cnr_map is computed, not a placeholder.
+
+    cnr_map must come from CalculateCNR on the MAPMRI synthesis, not zeros.
+    """
     _base_config()
-    wf = _build(_scan_groups(None), t2w_sdc=False, name='dp_cnr')
+    wf = _build(_make_unit(None), t2w_sdc=False, name='dp_cnr')
 
     node = wf.get_node('calculate_cnr')
     assert node is not None
@@ -1055,19 +1169,18 @@ def test_init_diffprep_hmc_wf_cnr_is_computed_not_placeholder():
 
 
 def test_init_diffprep_hmc_wf_honours_sloppy():
-    """--sloppy must take TORTOISE's expensive second pass out, via --niter 0.
+    """Test that --sloppy takes TORTOISE's expensive second pass out, via --niter 0.
 
     Without it a DIFFPREP node can burn >1h on CI-sized data (emitting no output
     while it does, which trips no_output_timeout).
 
     It must do so with ``--niter 0`` and NOT by clearing ``is_human_brain``:
     that flag reaches the same ``iterative`` gate but also makes DIFFPREP's
-    auto-masking look for a ``<stem>_noise.nii`` and changes structural-target
-    masking on the T2Wreg path.
+    auto-masking look for a ``<stem>_noise.nii``.
     """
     config = _base_config()
 
-    wf = _build(_scan_groups(None), t2w_sdc=False, name='dp_notsloppy')
+    wf = _build(_make_unit(None), t2w_sdc=False, name='dp_notsloppy')
     node = wf.get_node('diffprep')
     assert node.inputs.is_human_brain is True
     assert not isdefined(node.inputs.niter)
@@ -1076,7 +1189,7 @@ def test_init_diffprep_hmc_wf_honours_sloppy():
 
     config.execution.sloppy = True
     try:
-        wf = _build(_scan_groups(None), t2w_sdc=False, name='dp_sloppy')
+        wf = _build(_make_unit(None), t2w_sdc=False, name='dp_sloppy')
         node = wf.get_node('diffprep')
         assert node.inputs.niter == 0
         # --niter 0 only bites on high-b data, so the always-run first pass is
@@ -1089,7 +1202,7 @@ def test_init_diffprep_hmc_wf_honours_sloppy():
 
 
 def test_init_diffprep_hmc_wf_rpe_series_runs_per_direction(tmp_path):
-    """rpe_series must run DIFFPREP once per phase-encoding direction.
+    """Test that rpe_series runs DIFFPREP once per phase-encoding direction.
 
     A single DIFFPREP run models one phase axis / one b=0 reference for the
     whole file, so the concatenated opposing-PE series would be silently
@@ -1103,7 +1216,7 @@ def test_init_diffprep_hmc_wf_rpe_series_runs_per_direction(tmp_path):
     rpe = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
     _write_dummy_nii(rpe, nvols=2)
     wf = _build(
-        _scan_groups('rpe_series', rpe_series=[str(rpe)]),
+        _make_unit('rpe_series', rpe_series=[str(rpe)]),
         t2w_sdc=False,
         name='dp_rpe',
     )
@@ -1132,7 +1245,7 @@ def test_init_diffprep_hmc_wf_rpe_series_runs_per_direction(tmp_path):
 
 
 def test_init_diffprep_hmc_wf_rpe_series_pe_axis(tmp_path):
-    """The split node is told the phase-encoding axis of the series.
+    """Test that the split node is told the phase-encoding axis of the series.
 
     DIFFPREP is sign-agnostic on the axis, but the split still labels the
     first-appearing group '+' and the second '-' so provenance is explicit.
@@ -1141,7 +1254,7 @@ def test_init_diffprep_hmc_wf_rpe_series_pe_axis(tmp_path):
     rpe = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
     _write_dummy_nii(rpe, nvols=2)
     wf = _build(
-        _scan_groups('rpe_series', rpe_series=[str(rpe)]),
+        _make_unit('rpe_series', rpe_series=[str(rpe)]),
         t2w_sdc=False,
         name='dp_rpe_axis',
     )
@@ -1149,21 +1262,14 @@ def test_init_diffprep_hmc_wf_rpe_series_pe_axis(tmp_path):
     assert split.inputs.pe_axis == 'j'
 
 
-def test_drbuddi_never_sends_parser_disabled_flags(tmp_path):
-    """Two DRBUDDI options are disabled in TORTOISE's parser; never send them.
+def test_drbuddi_keeps_its_up_down_rigid(tmp_path):
+    """Test that the workflow never disables DRBUDDI's blip-down to blip-up registration.
 
-    ``--DRBUDDI_start_with_diffeomorphic_for_rigid_reg`` and
-    ``--DRBUDDI_disable_initial_rigid`` are both commented out of
-    DRBUDDI_parserBase.cxx, along with their getters, so neither can change the
-    registration. Worse, DRBUDDI rejects an unrecognised parameter by printing
-    "Unknown command line parameter" and then exiting 0 -- nipype records that
-    as success and the run dies afterwards collecting the
-    bdown_to_bup_rigidtrans.hdf5 that was never written.
-
-    ``sloppy`` must therefore cheapen DRBUDDI through --DRBUDDI_stage alone.
-    (``--DRBUDDI_disable_initial_rigid`` would also suppress
-    ``bdown_to_bup_rigid_trans_h5``, which DRBUDDIAggregateOutputs dereferences
-    unguarded on the rpe_series FA branch.)
+    ``--DRBUDDI_disable_initial_rigid`` skips the rigid + diffeomorphic + rigid
+    registration of the blip-down b=0 to the blip-up b=0. qsiprep motion-corrects
+    each phase-encoding series on its own, so the two b=0s reach DRBUDDI in
+    different frames and that registration has to stay on, sloppy or not.
+    ``sloppy`` cheapens DRBUDDI through --DRBUDDI_stage alone.
     """
     from qsiprep.interfaces.tortoise import DRBUDDI
 
@@ -1180,49 +1286,135 @@ def test_drbuddi_never_sends_parser_disabled_flags(tmp_path):
         'blip_down_image': str(down),
         'blip_up_json': str(up_json),
     }
-    disabled = (
-        '--DRBUDDI_start_with_diffeomorphic_for_rigid_reg',
-        '--DRBUDDI_disable_initial_rigid',
-    )
-
     for sloppy in (True, False):
         cmd = DRBUDDI(sloppy=sloppy, **common).cmdline
-        for flag in disabled:
-            assert flag not in cmd, f'{flag} is rejected by DRBUDDI (sloppy={sloppy})'
+        assert '--DRBUDDI_disable_initial_rigid' not in cmd
 
-    # sloppy still has to do its job, just through the stage schedule
-    assert '--DRBUDDI_stage' in DRBUDDI(sloppy=True, **common).cmdline
+    assert DRBUDDI(sloppy=True, **common).cmdline.count('--DRBUDDI_stage') == 4
     assert '--DRBUDDI_stage' not in DRBUDDI(sloppy=False, **common).cmdline
 
-    # ...and the workflow must not set either trait, under sloppy or not
     rpe = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
     _write_dummy_nii(rpe)
-    groups = _scan_groups('rpe_series', rpe_series=[str(rpe)])
+    groups = _make_unit('rpe_series', rpe_series=[str(rpe)])
     config = _base_config()
     try:
         for sloppy in (True, False):
             config.execution.sloppy = sloppy
-            wf = _build(groups, t2w_sdc=False, name=f'no_disabled_flags_{sloppy}')
+            wf = _build(groups, t2w_sdc=False, name=f'up_down_rigid_{sloppy}')
             node = wf.get_node('drbuddi_sdc_wf.drbuddi')
-            assert not isdefined(node.inputs.start_with_diffeomorphic_for_rigid_reg)
             assert not isdefined(node.inputs.disable_initial_rigid)
     finally:
         config.execution.sloppy = False
 
 
-def test_init_diffprep_hmc_wf_topup_rejected():
-    """DIFFPREP cannot use eddy-internal TOPUP; ask for DRBUDDI instead."""
+def test_sloppy_stage_schedules_are_the_defaults_on_the_sloppy_grid():
+    """Test that the sloppy schedules keep TORTOISE's default physical sizes on the sloppy grid.
+
+    Image smoothing is a standard deviation in voxels of the ~1 mm working grid.
+    field_smoothing is a variance in voxels of each stage's downsampled grid, so
+    after the pyramid factor is rescaled it has to follow that stage's voxel size
+    squared, not the grid spacing.
+    """
+    import math
+    import re
+
+    from qsiprep.interfaces.tortoise import SLOPPY_DRBUDDI, SLOPPY_EPI_WORKING_RES
+
+    def stages(schedule):
+        return [
+            tuple(float(v) for v in m)
+            for m in re.findall(
+                r'cfs=\\\{(\d+):(\d+):([\d.]+)\\\},field_smoothing=\\\{([\d.]+):([\d.]+)\\\}',
+                schedule,
+            )
+        ]
+
+    def check(sloppy, defaults):
+        assert len(sloppy) == len(defaults)
+        for (niter, f2, s2, u2, t2), (n0, f, s, u, t) in zip(sloppy, defaults, strict=True):
+            assert niter < n0
+            assert f2 >= 1
+            assert s2 * SLOPPY_EPI_WORKING_RES == pytest.approx(s, abs=0.05)
+            stage_mm, default_mm = f2 * SLOPPY_EPI_WORKING_RES, f
+            assert math.sqrt(u2) * stage_mm == pytest.approx(math.sqrt(u) * default_mm, rel=0.02)
+            assert math.sqrt(t2) * stage_mm == pytest.approx(math.sqrt(t) * default_mm, rel=0.05)
+
+    drbuddi_defaults = [(500, 6, 4, 9, 0), (500, 4, 3, 8, 0), (500, 2, 2, 7, 0), (500, 1, 1, 7, 0)]
+    assert SLOPPY_DRBUDDI.count('--DRBUDDI_stage') == 4
+    check(stages(SLOPPY_DRBUDDI), drbuddi_defaults)
+    # the structural joins through its own metric, as in DRBUDDI's defaults
+    assert SLOPPY_DRBUDDI.count('CCJacS') == 3
+    assert SLOPPY_DRBUDDI.count('CCSK') == 1
+
+
+def test_sloppy_drbuddi_metrics_resolve_without_fa(tmp_path):
+    """Test that every structural metric in the sloppy schedule finds its str_id.
+
+    DRBUDDI drops the FA metric (CC) when it has no FA images, which is always
+    the case for an epi fieldmap's b=0s. It then looks up each remaining
+    metric's options by its new position in the parsed ``metrics={...}`` list,
+    so a CC ahead of CCJacS hands CCJacS the string "CC" and the str_id parse
+    throws std::out_of_range.
+    """
+    import re
+
+    from qsiprep.interfaces.tortoise import DRBUDDI
+
+    up = tmp_path / 'up.nii'
+    down = tmp_path / 'down.nii'
+    _write_dummy_nii(up, nvols=1)
+    _write_dummy_nii(down, nvols=1)
+    up_json = tmp_path / 'up.json'
+    up_json.write_text('{"PhaseEncodingDirection": "j"}')
+
+    def stage_metrics(fieldmap_type):
+        cmd = DRBUDDI(
+            fieldmap_type=fieldmap_type,
+            sloppy=True,
+            blip_up_image=str(up),
+            blip_down_image=str(down),
+            blip_up_json=str(up_json),
+        ).cmdline
+        return [
+            m.replace('\\', '').split(':')
+            for m in re.findall(r'metrics=\\\{(.*?)\\\},restrict', cmd)
+        ]
+
+    epi = stage_metrics('epi')
+    assert len(epi) == 4
+    for metrics in epi:
+        # DRBUDDI_Diffeo::SetImagesForMetrics: CC is erased without FA, then the
+        # parser's metric strings are indexed by the post-erase position.
+        kept = [m for m in metrics if m != 'CC']
+        for pos, metric in enumerate(kept):
+            if metric.startswith(('CCJacS', 'CCSK')):
+                assert 'str_id=' in metrics[pos]
+        assert metrics[0] == 'MSJac'
+        assert any(m.startswith(('CCJacS', 'CCSK')) for m in metrics)
+
+    # A reverse-PE series gives DRBUDDI FA images, so CC stays in.
+    assert all('CC' in metrics for metrics in stage_metrics('rpe_series'))
+
+
+def test_init_diffprep_hmc_wf_pepolar_always_uses_drbuddi(tmp_path):
+    """Test that TORTOISE corrects PEPOLAR with DRBUDDI regardless of --sdc-method.
+
+    The builder no longer rejects TOPUP itself; backend feasibility is owned by
+    the grouping validation / config layer, not the workflow builders.
+    """
+    epi = tmp_path / 'sub-01_epi.nii.gz'
+    _write_dummy_nii(epi)
     config = _base_config()
-    config.workflow.pepolar_method = 'TOPUP'
+    config.workflow.sdc_method = 'topup'
     try:
-        with pytest.raises(Exception, match='TOPUP'):
-            _build(_scan_groups('epi', epi=['/data/sub-01_epi.nii.gz']), False)
+        wf = _build(_make_unit('epi', epi=[str(epi)]), False)
+        assert wf.get_node('drbuddi_sdc_wf') is not None
     finally:
-        config.workflow.pepolar_method = 'drbuddi'
+        config.workflow.sdc_method = 'drbuddi'
 
 
 def test_sloppy_epi_working_res_only_under_sloppy():
-    """The working-grid override is emitted for --sloppy and nowhere else.
+    """Test that the working-grid override is emitted for --sloppy and nowhere else.
 
     A stock (unpatched) TORTOISE rejects --epi_working_res, so a normal run must
     not emit it. 2.5mm is a deliberate speed choice for smoke tests, not a
@@ -1242,7 +1434,7 @@ def test_sloppy_epi_working_res_only_under_sloppy():
 
 
 def test_drbuddi_epi_working_res_on_the_command_line(tmp_path):
-    """The trait renders as --epi_working_res, and is absent when unset."""
+    """Test that the trait renders as --epi_working_res, and is absent when unset."""
     from qsiprep.interfaces.tortoise import DRBUDDI
 
     for name in ('up.nii', 'up.bmtxt', 'up.json', 'down.nii'):
@@ -1259,14 +1451,14 @@ def test_drbuddi_epi_working_res_on_the_command_line(tmp_path):
 
 
 def test_sloppy_reaches_the_drbuddi_node(tmp_path):
-    """--sloppy propagates all the way to the DRBUDDI node's command line."""
+    """Test that --sloppy propagates all the way to the DRBUDDI node's command line."""
     from qsiprep.interfaces.tortoise import SLOPPY_EPI_WORKING_RES
 
     # GatherDRBUDDIInputs takes epi_fmaps as a File trait, so the reverse-PE
     # series has to exist on disk for the workflow to build.
     rpe = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
     _write_dummy_nii(rpe)
-    groups = _scan_groups('rpe_series', rpe_series=[str(rpe)])
+    groups = _make_unit('rpe_series', rpe_series=[str(rpe)])
 
     config = _base_config()
     try:
@@ -1283,36 +1475,53 @@ def test_sloppy_reaches_the_drbuddi_node(tmp_path):
         config.execution.sloppy = False
 
 
-def test_t2wreg_is_recognised_as_sdc_for_reporting():
-    """The reportlet gate must recognise T2Wreg, which carries no fieldmap.
+def test_unpile_is_recognised_as_sdc_for_reporting():
+    """Test that the reportlet gate recognises unpile, which carries no fieldmap.
 
-    Before this, ``fieldmap_type is None`` fell through both gates in
-    ``init_dwi_preproc_wf`` and T2Wreg silently produced no SDC figure, while the
-    identical correction tagged ``syn`` did produce one.
+    ``init_dwi_preproc_wf`` writes the SDC figure for every unit with an unpile
+    stage, whatever the head motion method.
     """
-    from qsiprep.workflows.dwi.base import _doing_t2wreg
+    from qsiplan.models import CorrectionMethod
+
+    from qsiprep.tests.preproc_factory import make_preproc_unit
+    from qsiprep.workflows.fieldmap.base import unpile_target
 
     config = _base_config()
     try:
-        config.workflow.hmc_model = 'tortoise'
-        assert _doing_t2wreg(None, '/path/to/T2w.nii.gz') is True
-        assert _doing_t2wreg('syn', '/path/to/T2w.nii.gz') is True
+        for hmc in ('tortoise', 'eddy', 'shoreline'):
+            config.workflow.hmc_method = hmc
+            assert unpile_target(_make_unit('unpile')) == 't2w', hmc
 
-        # No T2w -> no T2Wreg -> nothing to show.
-        assert _doing_t2wreg(None, '') is False
-        # Reverse-PE goes through DRBUDDI's own extended reports instead.
-        assert _doing_t2wreg('rpe_series', '/path/to/T2w.nii.gz') is False
-        assert _doing_t2wreg('epi', '/path/to/T2w.nii.gz') is False
+        # A T2w on disk alone does not select unpile.
+        t2w = ['/data/sub-01_T2w.nii.gz']
+        fieldmapless = make_preproc_unit(['/data/sub-01_dwi.nii.gz'], anat_files=t2w)
+        assert unpile_target(fieldmapless) is None
+        assert unpile_target(_make_unit(None)) is None
+        # A measured fieldmap goes through its own SDC reports instead.
+        rpe = _make_unit('rpe_series', rpe_series=['/data/sub-01_dir-PA_dwi.nii.gz'])
+        assert unpile_target(rpe) is None
+        epi = _make_unit('epi', epi=['/data/sub-01_epi.nii.gz'])
+        assert unpile_target(epi) is None
 
-        # Other backends do not run T2Wreg at all.
-        config.workflow.hmc_model = 'eddy'
-        assert _doing_t2wreg(None, '/path/to/T2w.nii.gz') is False
+        # A SynB0 unit is corrected by TOPUP after DIFFPREP, not unpile; the
+        # reportlet gate counts the TOPUP stage instead.
+        synb0 = make_preproc_unit(
+            ['/data/sub-01_dwi.nii.gz'],
+            method=CorrectionMethod.SYNB0,
+            estimation_sources=['/data/sub-01_T1w.nii.gz'],
+            anat_files=['/data/sub-01_T1w.nii.gz'],
+        )
+        assert unpile_target(synb0) is None
+        assert synb0.run.stage_with('topup') is not None
     finally:
-        config.workflow.hmc_model = 'eddy'
+        config.workflow.hmc_method = 'eddy'
 
 
-def test_t2wreg_reportlet_desc_is_registered_in_the_report_spec():
-    """A desc absent from reports-spec.yml is written to disk but never shown."""
+def test_sdc_reportlet_desc_is_registered_in_the_report_spec():
+    """Test that the SDC reportlet desc every fieldmap-less correction writes is in the spec.
+
+    A desc absent from reports-spec.yml is written to disk but never shown.
+    """
     import yaml
 
     from qsiprep.data import load as load_data
@@ -1327,11 +1536,12 @@ def test_t2wreg_reportlet_desc_is_registered_in_the_report_spec():
             desc = bids.get('desc')
             # some entries carry a list of descs
             descs.update(desc if isinstance(desc, list) else [desc])
-    assert 'sdcT2w' in descs
+    assert 'sdc' in descs
+    assert 'sdcT2w' not in descs
 
 
 def test_non_shelled_rpe_series_uses_the_stock_drbuddi_path(tmp_path):
-    """Non-shelled reverse-PE series no longer auto-synthesize.
+    """Test that non-shelled reverse-PE series no longer auto-synthesize.
 
     The old behaviour routed CS-DSI data to a qsiprep-side predicted-shell
     workflow, on the theory that DRBUDDI cannot tensor-fit a usable [b0, FA] from
@@ -1345,7 +1555,7 @@ def test_non_shelled_rpe_series_uses_the_stock_drbuddi_path(tmp_path):
 
     _base_config()
     wf = _build(
-        _scan_groups('rpe_series', rpe_series=[str(rpe)]),
+        _make_unit('rpe_series', rpe_series=[str(rpe)]),
         t2w_sdc=False,
         name='dp_nonshelled',
     )
@@ -1359,7 +1569,7 @@ def test_non_shelled_rpe_series_uses_the_stock_drbuddi_path(tmp_path):
 
 
 def test_drbuddi_synth_shell_is_opt_in(tmp_path):
-    """The synthesis flags reach DRBUDDI only when explicitly configured.
+    """Test that the synthesis flags reach DRBUDDI only when explicitly configured.
 
     A stock (unpatched) TORTOISE rejects --DRBUDDI_synth_shell_bval, so absence
     must mean the flag is never emitted -- not emitted as 0.
@@ -1368,7 +1578,7 @@ def test_drbuddi_synth_shell_is_opt_in(tmp_path):
 
     rpe = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
     _write_dummy_nii(rpe)
-    groups = _scan_groups('rpe_series', rpe_series=[str(rpe)])
+    groups = _make_unit('rpe_series', rpe_series=[str(rpe)])
 
     config = _base_config()
     try:
@@ -1393,7 +1603,7 @@ def test_drbuddi_synth_shell_is_opt_in(tmp_path):
 
 
 def test_drbuddi_synth_shell_cmdline(tmp_path):
-    """The traits render as the TORTOISE flags."""
+    """Test that the synthesis traits render as the TORTOISE flags."""
     from qsiprep.interfaces.tortoise import DRBUDDI
 
     for name in ('up.nii', 'up.bmtxt', 'up.json', 'down.nii'):
@@ -1412,7 +1622,7 @@ def test_drbuddi_synth_shell_cmdline(tmp_path):
 
 
 def test_diffprep_node_declares_its_threads():
-    """DIFFPREP should declare its threads, consistent with the other TORTOISE nodes.
+    """Test that DIFFPREP declares its threads, consistent with the other TORTOISE nodes.
 
     Caveat, measured rather than assumed: OMP_NUM_THREADS does NOT actually bound
     TORTOISEProcess (~1893% CPU at OMP_NUM_THREADS=4 versus ~2071% unconstrained
@@ -1422,7 +1632,7 @@ def test_diffprep_node_declares_its_threads():
     """
     config = _base_config()
     config.nipype.omp_nthreads = 7
-    wf = _build(_scan_groups(None), t2w_sdc=False, name='threads_declared')
+    wf = _build(_make_unit(None), t2w_sdc=False, name='threads_declared')
     node = wf.get_node('diffprep')
     assert node.inputs.num_threads == 7
     # nipype's own accounting must match what the tool is allowed to use
@@ -1430,14 +1640,20 @@ def test_diffprep_node_declares_its_threads():
 
 
 def test_diffprep_interface_exports_omp_num_threads_to_the_subprocess():
-    """The env var goes on inputs.environ (passed to the child), not os.environ."""
+    """Test that OMP_NUM_THREADS is exported to the subprocess.
+
+    The env var goes on inputs.environ (passed to the child), not os.environ.
+    """
     from qsiprep.interfaces.tortoise import DIFFPREP
 
     assert DIFFPREP(num_threads=5).inputs.environ.get('OMP_NUM_THREADS') == '5'
 
 
 def test_rpe_series_diffprep_nodes_also_declare_threads(tmp_path):
-    """The per-PE-direction DIFFPREP nodes share diffprep_kwargs, so they inherit it."""
+    """Test that the per-PE-direction DIFFPREP nodes also declare threads.
+
+    The per-PE-direction DIFFPREP nodes share diffprep_kwargs, so they inherit it.
+    """
     import nibabel as nb
     import numpy as np
 
@@ -1446,7 +1662,7 @@ def test_rpe_series_diffprep_nodes_also_declare_threads(tmp_path):
     # the rpe path needs the partner series to exist
     partner = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
     nb.Nifti1Image(np.zeros((4, 4, 4, 6), dtype='float32'), np.eye(4)).to_filename(str(partner))
-    rpe = _scan_groups('rpe_series', rpe_series=[str(partner)])
+    rpe = _make_unit('rpe_series', rpe_series=[str(partner)])
 
     wf = _build(rpe, t2w_sdc=False, name='rpe_threads')
     group_nodes = [n for n in wf._get_all_nodes() if n.name.startswith('diffprep_g')]
@@ -1456,15 +1672,221 @@ def test_rpe_series_diffprep_nodes_also_declare_threads(tmp_path):
 
 
 def test_diffprep_passes_ncores_to_tortoise():
-    """--ncores is the only knob that actually bounds TORTOISEProcess.
+    """Test that DIFFPREP passes --ncores to TORTOISE.
+
+    --ncores is the only knob that actually bounds TORTOISEProcess.
 
     num_threads only sets OMP_NUM_THREADS, which TORTOISE overrides via
     omp_set_num_threads().
     """
     config = _base_config()
     config.nipype.omp_nthreads = 8
-    wf = _build(_scan_groups(None), t2w_sdc=False, name='ncores_wired')
+    wf = _build(_make_unit(None), t2w_sdc=False, name='ncores_wired')
     node = wf.get_node('diffprep')
     assert node.inputs.ncores == 8
     # nipype's accounting and the process's real budget must agree
     assert node.n_procs == 8
+
+
+def _okan_series(tmp_path):
+    """Write a smooth two-volume series on an oblique, LPS-stored grid and its transforms.
+
+    Volume 0 is DIFFPREP's reference (identity); volume 1 is moved and has linear and
+    quadratic eddy-current terms along the phase axis (y).
+    """
+    import nibabel as nb
+    from nibabel.affines import from_matvec
+    from nibabel.eulerangles import euler2mat
+
+    shape = (20, 24, 16)
+    affine = from_matvec(euler2mat(0.15, 0.0, 0.1) @ np.diag([-2.0, -2.0, 2.5]), [21, 25, -18])
+    index = np.indices(shape, dtype=float)
+    volume = 100 + 50 * np.sin(index[0] / 3) * np.cos(index[1] / 4) + 2 * index[2]
+    series = tmp_path / 'series.nii'
+    nb.Nifti1Image(np.stack([volume, volume], -1).astype('float32'), affine).to_filename(series)
+
+    identity = np.zeros(24)
+    identity[7] = 1
+    moved = identity.copy()
+    moved[:6] = [1.5, -1.0, 0.8, 0.04, -0.03, 0.05]
+    moved[6:14] = [0.01, 1.06, -0.02, 2e-4, -1e-4, 1.5e-4, 3e-4, -2e-4]
+    rows = [identity, moved]
+    transforms = tmp_path / 'series_moteddy_transformations.txt'
+    np.savetxt(transforms, rows)
+    return series, transforms, rows
+
+
+@pytest.mark.parametrize('axis', [0, 1, 2])
+def test_a_one_voxel_translation_samples_the_next_voxel(tmp_path, axis):
+    """Test the fields' axes and signs against a result known without QSIPrep's code.
+
+    DIFFPREP's frame has the grid's own voxel axes, in millimeters, so a transform that only
+    translates by one voxel spacing along an axis samples, at each voxel, the next voxel
+    along that axis. Applied with ANTs on an oblique grid stored LPS, the field must give
+    exactly that shift: whole voxels need no interpolation.
+    """
+    if shutil.which('antsApplyTransforms') is None:
+        pytest.skip('antsApplyTransforms required for this test')
+    import nibabel as nb
+    from nipype.interfaces import ants
+
+    from qsiprep.interfaces.tortoise import DIFFPREPDisplacementFields
+
+    series, _, rows = _okan_series(tmp_path)
+    img = nb.load(series)
+    row = np.array(rows[0])
+    row[axis] = np.linalg.norm(img.affine[:3, axis])
+    transforms = tmp_path / 'shift_moteddy_transformations.txt'
+    np.savetxt(transforms, [row, row])
+    fields = DIFFPREPDisplacementFields(
+        dwi_file=str(series), transformations_file=str(transforms)
+    ).run(cwd=str(tmp_path))
+    out = ants.ApplyTransforms(
+        dimension=3,
+        input_image=fields.outputs.dwi_files[0],
+        reference_image=fields.outputs.dwi_files[0],
+        transforms=[fields.outputs.forward_transforms[0]],
+        interpolation='Linear',
+        output_image=str(tmp_path / 'shifted.nii.gz'),
+    ).run(cwd=str(tmp_path))
+
+    source = img.get_fdata()[..., 0]
+    shifted = nb.load(out.outputs.output_image).get_fdata()
+    n = source.shape[axis]
+    np.testing.assert_allclose(
+        np.take(shifted, range(n - 1), axis=axis),
+        np.take(source, range(1, n), axis=axis),
+        atol=1e-3,
+    )
+
+
+def test_diffprep_displacement_fields(tmp_path):
+    """Test that each field points from a voxel to where DIFFPREP samples it, in ITK's LPS."""
+    import nibabel as nb
+
+    from qsiprep.interfaces.tortoise import DIFFPREPDisplacementFields
+    from qsiprep.utils.jacobian import _okan_source_index
+
+    series, transforms, rows = _okan_series(tmp_path)
+    res = DIFFPREPDisplacementFields(
+        dwi_file=str(series), transformations_file=str(transforms)
+    ).run(cwd=str(tmp_path))
+
+    img = nb.load(series)
+    assert len(res.outputs.dwi_files) == len(res.outputs.forward_transforms) == 2
+    for vol, (dwi_file, field_file) in enumerate(
+        zip(res.outputs.dwi_files, res.outputs.forward_transforms, strict=True)
+    ):
+        np.testing.assert_array_equal(nb.load(dwi_file).dataobj, img.dataobj[..., vol])
+        field = nb.load(field_file)
+        assert field.shape == img.shape[:3] + (1, 3)
+        assert field.header.get_intent()[0] == 'vector'
+
+        index = np.indices(img.shape[:3], dtype=float).reshape(3, -1)
+        ras = np.asanyarray(field.dataobj).reshape(-1, 3).T * [[-1], [-1], [1]]
+        source = index + np.linalg.solve(img.affine[:3, :3], ras)
+        expected = _okan_source_index(rows[vol], img.shape[:3], img.affine).reshape(3, -1)
+        np.testing.assert_allclose(source, expected, atol=1e-4)
+
+    np.savetxt(transforms, rows[:1])
+    iface = DIFFPREPDisplacementFields(dwi_file=str(series), transformations_file=str(transforms))
+    with pytest.raises(ValueError, match='1 DIFFPREP transforms for the 2 volumes'):
+        iface.run(cwd=str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ('extra_args', 'deferred'),
+    [
+        ([], True),
+        (['--niter', '3'], True),
+        (['--gibbs 1'], True),
+        (['--repol', '1'], True),
+        (['--s2v 1'], False),
+        # TORTOISE scales only its own final output for drift, not DIFFPREP's
+        (['--big_delta 0.03 --drift linear'], True),
+        (['--denoising', 'for_reg'], False),
+    ],
+)
+def test_defer_diffprep_resampling(extra_args, deferred):
+    from qsiprep.interfaces.tortoise import defer_diffprep_resampling
+
+    assert defer_diffprep_resampling(extra_args) is deferred
+
+
+@pytest.mark.parametrize(
+    ('settings', 'message'),
+    [
+        ({'extra_args': ['--rot_eddy_center', 'center_voxel']}, 'Set the "rot_eddy_center" key'),
+        ({'extra_args': ['--repol 1 --rot_eddy_center isocenter']}, 'Set the "rot_eddy_center"'),
+        ({'rot_eddy_center': 'centre_voxel'}, "it must be one of 'isocenter'"),
+    ],
+)
+def test_diffprep_config_refuses_a_center_qsiprep_cannot_follow(tmp_path, settings, message):
+    """Test that the center is set only by its key, to a value QSIPrep can reproduce."""
+    import json as _json
+
+    from qsiprep.utils.diffprep_config import load_diffprep_config
+
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(_json.dumps(settings))
+    with pytest.raises(ValueError, match=message):
+        load_diffprep_config(str(cfg))
+
+
+@pytest.mark.parametrize('center', ['isocenter', 'center_voxel', 'center_slice'])
+def test_diffprep_center_reaches_every_consumer(tmp_path, center):
+    """Test that DIFFPREP, its displacement fields and its Jacobian share one center."""
+    import json as _json
+
+    from qsiprep.interfaces.tortoise import DIFFPREP_CENTER_TEXT
+
+    config = _base_config()
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(_json.dumps({'rot_eddy_center': center}))
+    config.workflow.diffprep_config = str(cfg)
+    try:
+        wf = _build(_make_unit(), t2w_sdc=False, name='dp_center')
+    finally:
+        config.workflow.diffprep_config = None
+
+    for node in ('diffprep', 'ec_jacobian', 'diffprep_warps'):
+        assert wf.get_node(node).inputs.rot_eddy_center == center, node
+    assert f'centered on {DIFFPREP_CENTER_TEXT[center]}.' in wf.__desc__
+
+
+@pytest.mark.parametrize('rpe', [False, True])
+@pytest.mark.parametrize('extra_args', [[], ['--s2v', '1']])
+def test_diffprep_output_is_resampled_from_its_input(tmp_path, extra_args, rpe):
+    """Test that the outputs are resampled from DIFFPREP's input unless extra_args prevent it."""
+    import json as _json
+
+    config = _base_config()
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(_json.dumps({'extra_args': extra_args}))
+    config.workflow.diffprep_config = str(cfg)
+    unit = _make_unit()
+    if rpe:
+        rpe_file = tmp_path / 'sub-01_dir-PA_dwi.nii.gz'
+        _write_dummy_nii(rpe_file, nvols=2)
+        unit = _make_unit('rpe_series', rpe_series=[str(rpe_file)])
+    try:
+        wf = _build(unit, t2w_sdc=False, name='dp_fields')
+    finally:
+        config.workflow.diffprep_config = None
+
+    deferred = not extra_args
+    source = wf.get_node('diffprep_warps' if deferred else 'split_outputs')
+    edge = wf._graph.get_edge_data(source, wf.get_node('outputnode'))
+    assert ('dwi_files', 'dwi_files_to_transform') in edge['connect']
+    assert ('forward_transforms', 'to_dwi_ref_affines') in edge['connect']
+    assert (wf.get_node('diffprep_warps') is not None) == deferred
+    if rpe:
+        # The groups' uncorrected series are recombined only for the fields
+        recombine = wf.get_node('recombine_rpe_groups')
+        for group_id in (1, 2):
+            edge = wf._graph.get_edge_data(wf.get_node(f'diffprep_g{group_id}'), recombine)
+            connection = ('uncorrected_dwi_file', f'group{group_id}_uncorrected_dwi_file')
+            assert (connection in edge['connect']) == deferred
+        if deferred:
+            edge = wf._graph.get_edge_data(recombine, source)
+            assert ('uncorrected_dwi_file', 'dwi_file') in edge['connect']

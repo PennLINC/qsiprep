@@ -1,11 +1,6 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-ITK files handling
-~~~~~~~~~~~~~~~~~~
-
-
-"""
+"""ITK files handling."""
 
 import glob
 import os
@@ -14,6 +9,7 @@ import subprocess
 from mimetypes import guess_type
 
 import nibabel as nb
+import nilearn.image as nim
 import numpy as np
 import SimpleITK as sitk
 from dipy.core import geometry as geom
@@ -33,6 +29,219 @@ from niworkflows.viz.utils import compose_view
 from ..viz.utils import plot_acpc
 
 LOGGER = logging.getLogger('nipype.interface')
+
+
+class _InvertITKAffineInputSpec(BaseInterfaceInputSpec):
+    in_file = InputMultiObject(
+        File(exists=True),
+        mandatory=True,
+        desc='ITK affine/rigid transform (.mat); a one-element list is accepted because '
+        "ANTs' forward_transforms arrives as a list",
+    )
+
+
+class _InvertITKAffineOutputSpec(TraitedSpec):
+    out_file = File(exists=True, desc='the inverse transform, as AffineTransform_double_3_3')
+
+
+class InvertITKAffine(SimpleInterface):
+    """Write the inverse of an ITK ``.mat`` affine or rigid transform.
+
+    ANTs' ``reverse_transforms`` is the forward ``.mat`` with an inverse flag that the file
+    cannot carry, so a derivative written from it under a ``from-A_to-B`` name would hold the
+    ``from-B_to-A`` matrix. This computes the inverse (with ITK's fixed-centre convention
+    folded in) and writes a plain ``AffineTransform_double_3_3`` with a zero centre.
+    """
+
+    input_spec = _InvertITKAffineInputSpec
+    output_spec = _InvertITKAffineOutputSpec
+
+    def _run_interface(self, runtime):
+        in_files = self.inputs.in_file
+        if len(in_files) != 1:
+            raise ValueError(f'InvertITKAffine takes exactly one transform, got {in_files}')
+        self._results['out_file'] = invert_itk_affine(
+            in_files[0],
+            fname_presuffix(in_files[0], suffix='_inverse', newpath=runtime.cwd),
+        )
+        return runtime
+
+
+def linear_transform_matrix(transform):
+    """Return the 4x4 LPS point map (fixed -> moving) of a linear ITK transform.
+
+    The map is read off where the transform sends the origin and the unit vectors, so
+    Euler, affine, translation and composite transforms, their centres of rotation and
+    the composite application order all come from ITK rather than from a re-implementation.
+
+    Parameters
+    ----------
+    transform : str or :obj:`os.PathLike` or :class:`SimpleITK.Transform`
+        A transform file (``.txt``, ``.mat`` or ``.h5``) or an in-memory transform.
+
+    Returns
+    -------
+    :obj:`numpy.ndarray`
+        4x4 homogeneous matrix mapping fixed-image points to moving-image points, in LPS mm.
+    """
+    if not isinstance(transform, sitk.Transform):
+        transform = sitk.ReadTransform(str(transform))
+    origin = np.array(transform.TransformPoint((0.0, 0.0, 0.0)))
+    out = np.eye(4)
+    out[:3, 3] = origin
+    for axis in range(3):
+        unit = [0.0, 0.0, 0.0]
+        unit[axis] = 1.0
+        out[:3, axis] = np.array(transform.TransformPoint(unit)) - origin
+    return out
+
+
+def linear_transform(transform):
+    """Return a linear ITK transform as its typed ``SimpleITK`` object.
+
+    The result answers ``GetMatrix()``, ``GetTranslation()`` and ``GetCenter()`` (and
+    ``GetAngleX()`` etc. for a rigid), so callers never index into ``GetParameters()``.
+
+    Parameters
+    ----------
+    transform : str or :obj:`os.PathLike` or :class:`SimpleITK.Transform`
+        A transform file or an in-memory transform. A one-member composite (ANTs' ``.h5``
+        output) is unwrapped.
+
+    Returns
+    -------
+    :class:`SimpleITK.Transform`
+        The downcast transform (``Euler3DTransform``, ``AffineTransform``, ...).
+
+    Raises
+    ------
+    ValueError
+        If the transform is a composite with several members, which has no single
+        translation; use :func:`linear_transform_matrix` for the combined map.
+    """
+    if not isinstance(transform, sitk.Transform):
+        transform = sitk.ReadTransform(str(transform))
+    transform = transform.Downcast()
+    if isinstance(transform, sitk.CompositeTransform):
+        if transform.GetNumberOfTransforms() != 1:
+            raise ValueError(
+                f'{transform.GetNumberOfTransforms()} transforms in the composite; '
+                'use linear_transform_matrix for the combined map'
+            )
+        transform = transform.GetNthTransform(0).Downcast()
+    return transform
+
+
+def affine_from_matrix(matrix):
+    """Build a zero-centre ``SimpleITK.AffineTransform`` from a 4x4 LPS point map.
+
+    Parameters
+    ----------
+    matrix : array-like
+        4x4 homogeneous matrix mapping fixed-image points to moving-image points, in LPS mm.
+
+    Returns
+    -------
+    :class:`SimpleITK.AffineTransform`
+        The same map, with the centre of rotation at the origin.
+    """
+    matrix = np.asarray(matrix, dtype=np.float64)
+    out = sitk.AffineTransform(3)
+    out.SetMatrix(matrix[:3, :3].ravel().tolist())
+    out.SetTranslation(matrix[:3, 3].tolist())
+    return out
+
+
+def invert_itk_affine(in_file, out_file):
+    """Invert an ITK ``.mat`` affine or rigid transform, writing ``AffineTransform_double_3_3``.
+
+    Parameters
+    ----------
+    in_file : str
+        The transform to invert.
+    out_file : str
+        Where to write the inverse, as a zero-centre affine.
+
+    Returns
+    -------
+    str
+        ``out_file``.
+    """
+    inverse = np.linalg.inv(linear_transform_matrix(in_file))
+    sitk.WriteTransform(affine_from_matrix(inverse), out_file)
+    return out_file
+
+
+class _GuardRefinedTransformInputSpec(BaseInterfaceInputSpec):
+    initial_transform = File(
+        exists=True, mandatory=True, desc='the linear transform the refinement started from'
+    )
+    refined_transform = File(exists=True, mandatory=True, desc='the refined linear transform')
+    initial_similarity = traits.Float(
+        mandatory=True,
+        desc='registration metric value of the initial transform on its own target '
+        '(ANTs convention: lower is better)',
+    )
+    refined_similarity = traits.Float(
+        mandatory=True, desc='registration metric value of the refined transform on its own target'
+    )
+    reference_image = File(
+        exists=True,
+        mandatory=True,
+        desc='image whose field-of-view centre the reported shift is measured at',
+    )
+
+
+class _GuardRefinedTransformOutputSpec(TraitedSpec):
+    out_transform = File(exists=True, desc='the refined transform, or the initial one if rejected')
+    accepted = traits.Bool(desc='whether the refinement was kept')
+    shift_mm = traits.Float(desc='how far the refinement moved the FOV centre')
+    rotation_deg = traits.Float(desc='the rotation the refinement added')
+
+
+class GuardRefinedTransform(SimpleInterface):
+    """Keep a refined linear transform only if it matches its target at least as well.
+
+    A registration that refines an earlier result (a second pass against a better target,
+    initialised from the first pass) can run away under random metric sampling, and the first
+    pass can fail outright while the second recovers. Neither transform is a safe prior for the
+    other, so each is judged by the registration metric on its own target and the better one
+    is kept. The shift and rotation between the two are reported for QC.
+    """
+
+    input_spec = _GuardRefinedTransformInputSpec
+    output_spec = _GuardRefinedTransformOutputSpec
+
+    def _run_interface(self, runtime):
+        initial = sitk.ReadTransform(self.inputs.initial_transform)
+        refined = sitk.ReadTransform(self.inputs.refined_transform)
+        img = nb.load(self.inputs.reference_image)
+        centre_ras = img.affine[:3, :3] @ (np.array(img.shape[:3]) / 2.0) + img.affine[:3, 3]
+        centre = tuple(float(v) for v in np.diag([-1.0, -1.0, 1.0]) @ centre_ras)  # LPS
+        shift = np.array(refined.TransformPoint(centre)) - np.array(initial.TransformPoint(centre))
+        rot = linear_transform_matrix(refined)[:3, :3] @ np.linalg.inv(
+            linear_transform_matrix(initial)[:3, :3]
+        )
+        self._results['shift_mm'] = float(np.linalg.norm(shift))
+        self._results['rotation_deg'] = float(
+            np.degrees(np.arccos(np.clip((np.trace(rot) - 1) / 2, -1, 1)))
+        )
+        accepted = self.inputs.refined_similarity <= self.inputs.initial_similarity
+        self._results['accepted'] = accepted
+        if not accepted:
+            LOGGER.warning(
+                'The refined fieldmap registration matched its target worse than the initial '
+                'one (%.4f vs %.4f, %.1f mm / %.1f deg apart); keeping the initial transform.',
+                self.inputs.refined_similarity,
+                self.inputs.initial_similarity,
+                self._results['shift_mm'],
+                self._results['rotation_deg'],
+            )
+        source = self.inputs.refined_transform if accepted else self.inputs.initial_transform
+        out_file = fname_presuffix(source, newpath=runtime.cwd, prefix='guarded_')
+        sitk.WriteTransform(sitk.ReadTransform(source), out_file)
+        self._results['out_transform'] = out_file
+        return runtime
 
 
 class _AffineToRigidInputSpec(BaseInterfaceInputSpec):
@@ -77,20 +286,28 @@ class ACPCReport(SimpleInterface):
 
     def _run_interface(self, runtime):
         out_report = runtime.cwd + '/ACPCReport.svg'
+        translation_img = nb.load(self.inputs.translation_image)
+        rigid_img = nb.load(self.inputs.rigid_image)
+        # combine images so crop offset captures both
+        sum_img = nim.math_img('a + b', a=translation_img, b=rigid_img)
+        _, crop_offset = nim.crop_img(sum_img, return_offset=True)
+
         # Call composer
         compose_view(
             plot_acpc(
-                nb.load(self.inputs.translation_image),
+                translation_img,
                 'moving-image',
                 estimate_brightness=True,
                 label='Original',
+                crop_offset=crop_offset,
                 compress=False,
             ),
             plot_acpc(
-                nb.load(self.inputs.rigid_image),
+                rigid_img,
                 'fixed-image',
                 estimate_brightness=True,
                 label='AC-PC',
+                crop_offset=crop_offset,
                 compress=False,
             ),
             out_file=out_report,
@@ -121,10 +338,10 @@ class DisassembleTransform(SimpleInterface):
 
 
 def _applytfms(args):
-    """
-    Applies ANTs' antsApplyTransforms to the input image.
+    """Apply ANTs' antsApplyTransforms to the input image.
+
     All inputs are zipped in one tuple to make it digestible by
-    multiprocessing's map
+    multiprocessing's map.
     """
     import nibabel as nb
     from nipype.utils.filemanip import fname_presuffix
@@ -156,9 +373,9 @@ def _applytfms(args):
 
 
 def _arrange_xfms(transforms, num_files, tmp_folder):
-    """
-    Convenience method to arrange the list of transforms that should be applied
-    to each input file. Not needed in qsiprep
+    """Arrange the list of transforms that should be applied to each input file.
+
+    Convenience method. Not needed in qsiprep.
     """
     base_xform = ['#Insight Transform File V1.0', '#Transform 0']
     # Initialize the transforms matrix
@@ -260,16 +477,14 @@ def compose_affines(reference_image, affine_list, output_file):
 
 
 def itk_affine_to_rigid(transform_file, cwd):
-    """uses c3d_affine_tool and FSL's aff2rigid to convert an itk linear
-    transform from affine to rigid"""
+    """Convert an ITK linear transform from affine to rigid.
 
+    Uses c3d_affine_tool and FSL's aff2rigid.
+    """
     rigid_mat_file = cwd + '/6DOFrigid.mat'
     translation_mat_file = cwd + '/translation.mat'
     inverse_mat_file = cwd + '/6DOFinverse.mat'
-    raw_transform = sitk.ReadTransform(transform_file)
-    aff_transform = sitk.AffineTransform(3)
-    aff_transform.SetFixedParameters(raw_transform.GetFixedParameters())
-    aff_transform.SetParameters(raw_transform.GetParameters())
+    aff_transform = linear_transform(transform_file)
 
     full_matrix = np.eye(4)
     full_matrix[:3, :3] = np.array(aff_transform.GetMatrix()).reshape((3, 3), order='C')

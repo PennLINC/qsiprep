@@ -2,9 +2,14 @@ package: qsiprep
 title: Visual report for participant '{subject}' - QSIPrep
 sections:
 
+- name: DWI Grouping
+  reportlets:
+  - bids: {datatype: figures, desc: grouping, suffix: [T1w, T2w, dwi]}
+    subtitle: How QSIPrep grouped and processed this subject's DWI scans
+
 - name: Summary
   reportlets:
-  - bids: {datatype: figures, desc: summary, suffix: [T1w, T2w, dwi]}
+  - bids: {datatype: figures, desc: summary, suffix: [T1w, T2w]}
 
 - name: Anatomical
   reportlets:
@@ -29,10 +34,10 @@ sections:
     static: false
     subtitle: Spatial normalization of the anatomical reference
 
-  - bids: {datatype: figures, desc: intramodalcoreg, suffix: [T1w, T2w]}
-    caption: Coregistration of the intramodal DWI template to the anatomical reference image.
+  - bids: {datatype: figures, desc: dwirefcoreg, suffix: [T1w, T2w]}
+    caption: Coregistration of the subject-level dwiref template to the anatomical reference image.
     static: false
-    subtitle: Coregistration of the intramodal to anatomical templates
+    subtitle: Coregistration of the subject-level dwiref to anatomical
 
 - name: <em>B<sub>0</sub></em> field mapping
   ordering: session,acquisition,run,fmapid
@@ -109,13 +114,39 @@ sections:
   ordering: session,task,acquisition,ceagent,reconstruction,direction,run,echo
   reportlets:
   - bids: {datatype: figures, desc: summary, suffix: dwi}
+  # Written by SeriesQC only when DSI Studio or cs_dmri could not compute a QC stage.
+  - bids: {datatype: figures, desc: qcwarnings, suffix: dwi}
+    subtitle: Quality control warnings
+  # XXX: Appears to have no producer. Check.
   - bids: {datatype: figures, desc: validation, suffix: dwi}
-  - bids: {datatype: figures, desc: samplingscheme, suffix: dwi}
+  - bids: {datatype: figures, desc: denoising, suffix: dwi}
     caption: |
-      Animation of the DWI sampling scheme. Each separate scan is its own color
+      "Effect of denoising on a low and high-<em>b</em> image."
     static: false
-    subtitle: DWI Sampling Scheme
+    subtitle: DWI Denoising
 
+  - bids: {datatype: figures, desc: unringing, suffix: dwi}
+    caption: |
+      "Effect of removing Gibbs ringing on a low and high-<em>b</em> image."
+    static: false
+    subtitle: Gibbs Ringing Removal
+
+  - bids: {datatype: figures, desc: gradunwarp, suffix: dwi}
+    caption: |
+      Effect of gradient nonlinearity correction on the <em>b</em>=0 image the
+      displacement field was built from. The "distorted" image is that reference as
+      acquired; the "corrected" image is the same reference resampled through the
+      field. Gradient nonlinearity grows with distance from the isocenter, so the
+      edges of the field of view move most while the center of the brain may barely
+      move at all. Note that this figure shows only the spatial correction: the
+      voxelwise <em>b</em>-matrix deviation is written out as a
+      <code>graddev</code> image and is not pictured here.
+    static: false
+    subtitle: Gradient Nonlinearity Correction
+
+  # XXX: Appears to have no producer. The only fmapCoreg datasink
+  # (workflows/fieldmap/unwarp.py) writes suffix: fieldmap, which the
+  # B0 field mapping section above already matches. Check.
   - bids: {datatype: figures, desc: fmapCoreg, suffix: dwi}
     caption: |
       The estimated fieldmap was aligned to the corresponding EPI reference
@@ -126,6 +157,7 @@ sections:
     static: false
     subtitle: Alignment between the anatomical reference of the fieldmap and the target EPI
 
+  # XXX: Appears to have no producer. Check.
   - bids: {datatype: figures, desc: fieldmap, suffix: dwi}
     caption: |
       Estimated fieldmap, as reconstructed on the target DWI run space to allow
@@ -140,6 +172,37 @@ sections:
     static: false
     subtitle: "Reconstructed <em>B<sub>0</sub></em> map in the corresponding run's space (debug mode)"
 
+  - bids: {datatype: figures, desc: synb0acquired, suffix: dwi}
+    caption: |
+      The acquired (distorted) <em>b</em>=0 reference against the synthetic
+      distortion-free <em>b</em>=0 generated from the T1w image with
+      SynB0-DISCO, with white matter contours mapped through the
+      <em>b</em>=0-to-anatomical coregistration. Nothing has been corrected in
+      this figure: it shows whether the synthesized target that drives the
+      distortion correction is trustworthy. The synthetic image should look
+      like an undistorted version of the acquired one and follow the contours.
+    static: false
+    subtitle: SynB0 synthetic <em>b</em>=0
+  - bids: {datatype: figures, desc: synb0unet, suffix: dwi}
+    caption: |
+      The two input channels of the SynB0-DISCO U-Net -- the normalized T1w
+      image and the distorted <em>b</em>=0 -- on the model's 2.5mm atlas grid.
+      Misregistration between the channels corrupts the synthetic output, so
+      the two images should flick between well-aligned anatomies.
+    static: false
+    subtitle: SynB0 U-Net inputs
+
+  - bids: {datatype: figures, desc: shoreline, suffix: dwi}
+    caption: |
+      Animation showing SHORELine model-predicted images, original images, and registered images.
+    subtitle: SHORELine Motion Correction
+
+  - bids: {datatype: figures, desc: shorelineiters, suffix: dwi}
+    caption: |
+      Difference in motion estimates over SHORELine iterations. Values close to zero
+      indicate good convergence.
+    subtitle: SHORELine Convergence
+
   - bids: {datatype: figures, desc: sdc, suffix: dwi}
     caption: |
       Results of performing susceptibility distortion correction (SDC) on the
@@ -149,17 +212,30 @@ sections:
     static: false
     subtitle: Susceptibility distortion correction
 
-  - bids: {datatype: figures, desc: sdcT2w, suffix: dwi}
+  - bids: {datatype: figures, desc: sdcwarp, suffix: dwi}
     caption: |
-      Results of performing susceptibility distortion correction (SDC) using
-      TORTOISE's T2Wreg, which registers the <em>b</em>=0 image to the T2-weighted
-      structural along the phase-encoding direction. The "distorted" image is the
-      motion- and eddy-corrected <em>b</em>=0 before SDC; the "corrected" image is
-      the one actually used for alignment to the anatomical reference. Check that
-      the corrected image agrees with the anatomical contours, particularly in
-      frontal and temporal regions where susceptibility distortion is largest.
+      The estimated susceptibility (EPI) distortion displacement field, shown over
+      the preprocessed <em>b</em>=0 in ACPC space on several slices in each of the
+      two planes that contain the phase-encoding direction. Each arrow shows the
+      direction of the displacement and its color the size in mm, so you can see how
+      the phase-encoding direction sat relative to the ACPC output and how large the
+      deformations were (usually largest in frontal and temporal regions). Arrows are
+      drawn to scale unless the field is small, in which case the title gives how
+      much they were lengthened. This matches how 3D Slicer draws the exported
+      displacement map.
     static: false
-    subtitle: Susceptibility distortion correction (T2Wreg)
+    subtitle: Susceptibility distortion displacement field
+
+  - bids: {datatype: figures, desc: sdcrefinement, suffix: dwi}
+    caption: |
+      With TOPUP+DRBUDDI, eddy first corrects the series with TOPUP's field and
+      DRBUDDI then refines the result. This is DRBUDDI's refinement alone, drawn
+      like the figure above but with its own, usually much smaller, color scale and
+      lengthened arrows.
+      Large arrows mark where DRBUDDI disagreed with TOPUP, which often happens
+      where signal piles up or drops out.
+    static: false
+    subtitle: DRBUDDI refinement of the TOPUP field
 
   - bids: {datatype: figures, desc: sdcdrbuddi, suffix: dwi}
     caption: |
@@ -185,6 +261,7 @@ sections:
     static: false
     subtitle: Susceptibility distortion correction - FA
 
+  # XXX: Appears to have no producer. Check.
   - bids: {datatype: figures, desc: forcedsyn, suffix: dwi}
     caption: |
       The dataset contained some fieldmap information, but the argument <code>--force-syn</code>
@@ -193,23 +270,30 @@ sections:
     static: false
     subtitle: Experimental fieldmap-less susceptibility distortion correction
 
-  - bids: {datatype: figures, desc: denoising, suffix: dwi}
+  - bids: {datatype: figures, desc: coreg, suffix: dwi}
     caption: |
-      "Effect of denoising on a low and high-<em>b</em> image."
+      This panel shows the alignment of the reference EPI (dMRI b=0) image to the
+      anatomical reference image.
+      The reference EPI has been contrast enhanced and susceptibility-distortion
+      corrected (if applicable) for improved anatomical fidelity, and has been
+      resampled into the anatomical space.
+      The boundary of the anatomical white matter mask appears as a red contour
+      over both images.
     static: false
-    subtitle: DWI Denoising
+    subtitle: Alignment of dMRI and anatomical MRI data (coregistration)
 
-  - bids: {datatype: figures, desc: unringing, suffix: dwi}
+  - bids: {datatype: figures, desc: acpc, suffix: dwi}
     caption: |
-      "Effect of removing Gibbs ringing on a low and high-<em>b</em> image."
+      This panel shows the alignment of the reference EPI (DWI) image to
+      AC-PC alignment.
     static: false
-    subtitle: Gibbs Ringing Removal
+    subtitle: Reorientation of DWI reference image to AC-PC
 
-  - bids: {datatype: figures, desc: biascorr, suffix: dwi}
+  - bids: {datatype: figures, desc: dwirefcoreg, suffix: dwi}
     caption: |
-      "Effect of correcting <em>B<sub>1</sub></em> bias on a low and high-<em>b</em> image."
+      Distortion-group b=0 reference warped to the subject-level dwiref template.
     static: false
-    subtitle: <em>B<sub>1</sub></em> Bias Correction
+    subtitle: Alignment of dMRI to the subject-level dwiref
 
   - bids: {datatype: figures, desc: biascorrpost.*, suffix: dwi, regex_search: True}
     caption: |
@@ -224,40 +308,11 @@ sections:
     static: false
     subtitle: "<em>b</em>=0 Reference Image"
 
-  - bids: {datatype: figures, desc: coreg, suffix: dwi}
+  - bids: {datatype: figures, desc: samplingscheme, suffix: dwi}
     caption: |
-      This panel shows the alignment of the reference EPI (dMRI b=0) image to the
-      anatomical reference image.
-      The reference EPI has been contrast enhanced and susceptibility-distortion
-      corrected (if applicable) for improved anatomical fidelity.
-      The anatomical image has been resampled into EPI space, as well as the
-      anatomical white matter mask, which appears as a red contour.
-    static: false
-    subtitle: Alignment of dMRI and anatomical MRI data (coregistration)
-
-  - bids: {datatype: figures, desc: intramodalcoreg, suffix: dwi}
-    caption: |
-      b=0 reference image warped to the across-scan/session intramodal template.
-    static: false
-    subtitle: Alignment of dMRI to intramodal template
-
-  - bids: {datatype: figures, desc: acpc, suffix: dwi}
-    caption: |
-      This panel shows the alignment of the reference EPI (DWI) image to
-      AC-PC alignment.
-    static: false
-    subtitle: Reorientation of DWI reference image to AC-PC
-
-  - bids: {datatype: figures, desc: shoreline, suffix: dwi}
-    caption: |
-      Animation showing SHORELine model-predicted images, original images, and registered images.
-    subtitle: SHORELine Motion Correction
-
-  - bids: {datatype: figures, desc: shorelineiters, suffix: dwi}
-    caption: |
-      Difference in motion estimates over SHORELine iterations. Values close to zero
-      indicate good convergence.
-    subtitle: SHORELine Convergence
+      Interactive DWI sampling scheme in q-space, before and after preprocessing.
+      Drag to rotate, scroll to zoom; each input scan is a separate color.
+    subtitle: DWI Sampling Scheme
 
   - bids: {datatype: figures, desc: carpetplot, suffix: dwi}
     caption: |

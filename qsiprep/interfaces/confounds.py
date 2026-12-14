@@ -1,11 +1,9 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-Handling confounds
-^^^^^^^^^^^^^^^^^^
+"""Handling confounds.
 
-    >>> import os
-    >>> import pandas as pd
+>>> import os
+>>> import pandas as pd
 
 """
 
@@ -27,6 +25,7 @@ from nipype.interfaces.base import (
 )
 
 from .gradients import concatenate_bvals, concatenate_bvecs
+from .mrtrix import DWIDENOISE2_NOISE_NAN_COLUMN, DWIDENOISE2_NONFINITE_COLUMN
 from .niworkflows import dMRIPlot
 
 LOGGER = logging.getLogger('nipype.interface')
@@ -50,10 +49,7 @@ class GatherConfoundsOutputSpec(TraitedSpec):
 
 
 class GatherConfounds(SimpleInterface):
-    """
-    Combine various sources of confounds in one TSV file
-
-    """
+    """Combine various sources of confounds in one TSV file."""
 
     input_spec = GatherConfoundsInputSpec
     output_spec = GatherConfoundsOutputSpec
@@ -78,7 +74,7 @@ class GatherConfounds(SimpleInterface):
 
 
 def _confounds_column_metadata(columns):
-    """Per-column descriptions for the confounds JSON sidecar.
+    """Build per-column descriptions for the confounds JSON sidecar.
 
     Motion columns are RAS+ (translation mm, rotation rad). The eddy-current
     columns are the raw per-volume field coefficients each backend fits; they are
@@ -114,6 +110,25 @@ def _confounds_column_metadata(columns):
             meta[col] = {'Description': eddy_block, 'Source': 'FSL eddy'}
         elif col.startswith('diffprep_ec_'):
             meta[col] = {'Description': okan_block, 'Source': 'TORTOISE DIFFPREP'}
+        elif col == DWIDENOISE2_NONFINITE_COLUMN:
+            meta[col] = {
+                'Description': (
+                    'Number of voxels in this volume where dwidenoise2 wrote a non-finite '
+                    'value next to the voxels it excluded, and the undenoised input value '
+                    'was kept instead'
+                ),
+                'Source': 'dwidenoise2',
+            }
+        elif col == DWIDENOISE2_NOISE_NAN_COLUMN:
+            meta[col] = {
+                'Description': (
+                    'Number of voxels that dwidenoise2 marked with NaN in the noise map of the '
+                    'series this volume belongs to, because the PCA of a patch failed; the '
+                    'same in every volume of the series. The native noise map keeps them, and '
+                    'they take the median of their neighbors before the map is resampled'
+                ),
+                'Source': 'dwidenoise2',
+            }
     return meta
 
 
@@ -128,10 +143,10 @@ def _gather_confounds(
     original_bvecs=None,
     denoising_confounds=None,
 ):
-    r"""
-    Load confounds from the filenames, concatenate together horizontally
-    and save new file.
+    r"""Load confounds from the filenames, concatenate them horizontally, and save a new file.
 
+    Examples
+    --------
     >>> from tempfile import TemporaryDirectory
     >>> tmpdir = TemporaryDirectory()
     >>> os.chdir(tmpdir.name)
@@ -152,7 +167,7 @@ def _gather_confounds(
     """
 
     def less_breakable(a_string):
-        """hardens the string to different envs (i.e. case insensitive, no whitespace, '#'"""
+        """Harden the string to different envs (i.e. case insensitive, no whitespace, '#')."""
         return ''.join(a_string.split()).strip('#')
 
     # Taken from https://stackoverflow.com/questions/1175208/

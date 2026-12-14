@@ -1,19 +1,17 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
-Interfaces to deal with the various types of fieldmap sources
+"""Interfaces to deal with the various types of fieldmap sources.
 
-    .. testsetup::
+.. testsetup::
 
-        >>> tmpdir = getfixture('tmpdir')
-        >>> tmp = tmpdir.chdir() # changing to a temporary directory
-        >>> nb.Nifti1Image(np.zeros((90, 90, 60)), None, None).to_filename(
-        ...     tmpdir.join('epi.nii.gz').strpath)
-
-
+>>> tmpdir = getfixture('tmpdir')
+>>> tmp = tmpdir.chdir() # changing to a temporary directory
+>>> nb.Nifti1Image(np.zeros((90, 90, 60)), None, None).to_filename(
+...     tmpdir.join('epi.nii.gz').strpath)
 """
 
 import json
+import os
 import os.path as op
 from collections import defaultdict
 
@@ -48,6 +46,8 @@ from niworkflows.viz.utils import (
 from svgutils.transform import SVGFigure
 
 from ..utils.bids import load_sidecar
+from ..utils.jacobian import UNMODULATED_WEIGHT, VolumeMean, float32_header
+from ..viz.utils import fixed_field_of_view
 from .epi_fmap import (
     _merge_metadata,
     acqp_lines,
@@ -68,6 +68,201 @@ class ParallelTOPUP(TOPUP):
     input_spec = _ParallelTOPUPInputSpec
 
 
+_LAS_ORNT = nb.orientations.axcodes2ornt(('L', 'A', 'S'))
+
+
+def _reorient(img, target_ornt):
+    current = nb.orientations.io_orientation(img.affine)
+    return img.as_reoriented(nb.orientations.ornt_transform(current, target_ornt))
+
+
+def pe_step_world(raw_file, pe_dir):
+    """World (RAS, mm) vector of one voxel step along ``pe_dir``.
+
+    BIDS ``PhaseEncodingDirection`` refers to the voxel axes of the file as
+    acquired, so the vector is taken from that file's header: it stays right
+    after the data are conformed to another orientation.
+    """
+    affine = nb.load(raw_file).affine
+    sign = -1.0 if pe_dir.endswith('-') else 1.0
+    return sign * affine[:3, 'ijk'.index(pe_dir[0])]
+
+
+class _PostHmcTopupInputsInputSpec(BaseInterfaceInputSpec):
+    b0_file = File(exists=True, mandatory=True, desc='motion-corrected, distorted b=0 average')
+    raw_dwi_file = File(
+        mandatory=True, desc='the DWI file as acquired, whose axes pe_dir refers to'
+    )
+    pe_dir = traits.Enum(
+        'i', 'i-', 'j', 'j-', 'k', 'k-', mandatory=True, desc='BIDS PhaseEncodingDirection'
+    )
+    readout_time = traits.Float(mandatory=True, desc='BIDS TotalReadoutTime (s)')
+
+
+class _PostHmcTopupInputsOutputSpec(TraitedSpec):
+    topup_imain = File(exists=True, desc='the b=0 as a one-volume LAS+ series')
+    topup_datain = File(exists=True, desc='its datain row, in the LAS+ voxel axes')
+
+
+class PostHmcTopupInputs(SimpleInterface):
+    """Write a motion-corrected b=0 as TOPUP input in FSL's LAS+ orientation.
+
+    FSL flips the first voxel axis of images stored with a positive-determinant
+    affine, so the datain vector of an LPS image is ambiguous for left-right
+    encodings; in LAS+ the voxel axes are FSL's own.
+    """
+
+    input_spec = _PostHmcTopupInputsInputSpec
+    output_spec = _PostHmcTopupInputsOutputSpec
+
+    def _run_interface(self, runtime):
+        img = nb.load(self.inputs.b0_file)
+        if img.ndim > 3:
+            img = image.mean_img(img)
+        las = _reorient(img, _LAS_ORNT)
+
+        step = np.linalg.solve(
+            las.affine[:3, :3], pe_step_world(self.inputs.raw_dwi_file, self.inputs.pe_dir)
+        )
+        axis = int(np.argmax(np.abs(step)))
+        if abs(step[axis]) < 0.99 * np.linalg.norm(step):
+            raise ValueError(
+                f'The phase-encoding direction of {self.inputs.raw_dwi_file} is not along a '
+                f'voxel axis of {self.inputs.b0_file}.'
+            )
+        vector = np.zeros(3, dtype=int)
+        vector[axis] = int(np.sign(step[axis]))
+
+        imain = fname_presuffix(
+            self.inputs.b0_file, suffix='_las', newpath=runtime.cwd, use_ext=False
+        )
+        imain += '.nii.gz'
+        data = las.get_fdata(dtype=np.float32)[..., np.newaxis]
+        header = las.header.copy()
+        header.set_data_dtype(np.float32)
+        nb.Nifti1Image(data, las.affine, header).to_filename(imain)
+
+        datain = op.join(runtime.cwd, 'topup_datain.txt')
+        with open(datain, 'w') as fobj:
+            fobj.write(' '.join(str(v) for v in vector) + f' {self.inputs.readout_time:.6f}\n')
+
+        self._results['topup_imain'] = imain
+        self._results['topup_datain'] = datain
+        return runtime
+
+
+class _TopupFieldToWarpInputSpec(BaseInterfaceInputSpec):
+    fieldmap = File(exists=True, mandatory=True, desc='TOPUP off-resonance field (Hz)')
+    datain = File(exists=True, mandatory=True, desc='the datain TOPUP ran with')
+    reference = File(
+        exists=True,
+        mandatory=True,
+        desc='image on the grid the warp is written on; the same voxels as the '
+        'fieldmap in any axis order',
+    )
+
+
+class _TopupFieldToWarpOutputSpec(TraitedSpec):
+    out_warp = File(exists=True, desc='ITK displacement field (LPS mm) on the reference grid')
+    out_hz = File(exists=True, desc='the field (Hz) on the reference grid')
+    pe_axis = traits.Int(desc="the reference grid's voxel axis the field displaces along")
+
+
+class TopupFieldToWarp(SimpleInterface):
+    """Convert a TOPUP field to an ITK displacement field on another orientation of its grid.
+
+    A voxel moves ``field_Hz * TotalReadoutTime`` voxels along the first datain
+    row's vector, which is in the voxel axes of the grid TOPUP ran on; that step
+    is taken to world space there, then the field is reoriented onto the
+    reference grid. The sign convention is the one ``_hz_to_warp`` uses for
+    eddy's TOPUP field.
+    """
+
+    input_spec = _TopupFieldToWarpInputSpec
+    output_spec = _TopupFieldToWarpOutputSpec
+
+    def _run_interface(self, runtime):
+        field_img = nb.load(self.inputs.fieldmap)
+        if field_img.ndim > 3:
+            field_img = image.index_img(field_img, 0)
+        reference = nb.load(self.inputs.reference)
+
+        row = np.loadtxt(self.inputs.datain, ndmin=2)[0]
+        step_ras = field_img.affine[:3, :3] @ row[:3]
+        readout_time = float(row[3])
+
+        on_ref = _reorient(field_img, nb.orientations.io_orientation(reference.affine))
+        if on_ref.shape[:3] != reference.shape[:3] or not np.allclose(
+            on_ref.affine, reference.affine, atol=1e-3
+        ):
+            raise ValueError(
+                f'{self.inputs.fieldmap} is not on the grid of {self.inputs.reference}.'
+            )
+        hz = on_ref.get_fdata(dtype=np.float32)
+
+        step_lps = step_ras * np.array([-1.0, -1.0, 1.0])
+        field = hz[..., np.newaxis] * readout_time * step_lps
+        warp = nb.Nifti1Image(field[:, :, :, np.newaxis, :].astype(np.float32), reference.affine)
+        warp.header.set_intent('vector')
+        out_warp = fname_presuffix(
+            self.inputs.fieldmap, suffix='_warp', newpath=runtime.cwd, use_ext=False
+        )
+        out_warp += '.nii.gz'
+        warp.to_filename(out_warp)
+
+        out_hz = fname_presuffix(
+            self.inputs.fieldmap, suffix='_ref', newpath=runtime.cwd, use_ext=False
+        )
+        out_hz += '.nii.gz'
+        nb.Nifti1Image(hz, reference.affine).to_filename(out_hz)
+
+        directions = reference.affine[:3, :3] / np.linalg.norm(reference.affine[:3, :3], axis=0)
+        self._results['out_warp'] = out_warp
+        self._results['out_hz'] = out_hz
+        self._results['pe_axis'] = int(np.argmax(np.abs(directions.T @ step_ras)))
+        return runtime
+
+
+class _ModulateByWarpJacobianInputSpec(BaseInterfaceInputSpec):
+    in_file = File(exists=True, mandatory=True, desc='image already resampled through the warp')
+    warp = File(exists=True, mandatory=True, desc='ITK displacement field on the same grid')
+    pe_axis = traits.Int(mandatory=True, desc='voxel axis the warp displaces along')
+
+
+class _ModulateByWarpJacobianOutputSpec(TraitedSpec):
+    out_file = File(exists=True, desc='in_file multiplied by the Jacobian of the warp')
+
+
+class ModulateByWarpJacobian(SimpleInterface):
+    """Multiply an unwarped image by the Jacobian determinant of the warp that unwarped it.
+
+    Uses :func:`~qsiprep.utils.jacobian.jacobian_determinant`, the
+    phase-encoding Jacobian TORTOISE applies.
+    """
+
+    input_spec = _ModulateByWarpJacobianInputSpec
+    output_spec = _ModulateByWarpJacobianOutputSpec
+
+    def _run_interface(self, runtime):
+        from ..utils.jacobian import jacobian_determinant
+
+        det_file = jacobian_determinant(
+            self.inputs.warp, op.join(runtime.cwd, 'jacobian.nii.gz'), self.inputs.pe_axis
+        )
+        img = nb.load(self.inputs.in_file)
+        det = nb.load(det_file)
+        if det.shape[:3] != img.shape[:3] or not np.allclose(det.affine, img.affine, atol=1e-3):
+            raise ValueError(f'{self.inputs.warp} is not on the grid of {self.inputs.in_file}.')
+        data = img.get_fdata(dtype=np.float32) * det.get_fdata(dtype=np.float32)
+        out_file = fname_presuffix(
+            self.inputs.in_file, suffix='_jac', newpath=runtime.cwd, use_ext=False
+        )
+        out_file += '.nii.gz'
+        nb.Nifti1Image(data, img.affine, img.header).to_filename(out_file)
+        self._results['out_file'] = out_file
+        return runtime
+
+
 class B0RPEFieldmapInputSpec(BaseInterfaceInputSpec):
     b0_file = InputMultiObject(File(exists=True))
     output_3d_images = traits.Bool(False, usedefault=True)
@@ -83,22 +278,23 @@ class B0RPEFieldmapOutputSpec(TraitedSpec):
 
 
 class B0RPEFieldmap(SimpleInterface):
-    """Prepares b=0 EPI fieldmaps to be used for distortion correction.
+    """Prepare b=0 EPI fieldmaps to be used for distortion correction.
+
     Some siemens scanners are unable to make a b=0 image by itself, and will produce
     a dwi series (with bvals and bvecs). This interface removes the b>0 volumes and
-    writes the b=0 images in the resuested orientation (LAS+ for FSL, or LPS+ for
+    writes the b=0 images in the requested orientation (LAS+ for FSL, or LPS+ for
     everything else).
 
-    **Inputs**
-        b0_file: str
-            List of paths to b=0 epi fieldmaps in fmaps/ or an RPE series in dwi/
-        output_3d_images: bool
-            Write outputs as multiple 3d images
-        max_num_b0s: int
-            Include a maximum number of b=0 images in the outputs
-        orientation: str
-            Write the outputs in either 'LAS' or 'LPS' orientation
-
+    Inputs
+    ------
+    b0_file : str
+        List of paths to b=0 epi fieldmaps in fmaps/ or an RPE series in dwi/
+    output_3d_images : bool
+        Write outputs as multiple 3d images
+    max_num_b0s : int
+        Include a maximum number of b=0 images in the outputs
+    orientation : str
+        Write the outputs in either 'LAS' or 'LPS' orientation
     """
 
     input_spec = B0RPEFieldmapInputSpec
@@ -176,9 +372,7 @@ class FieldToRadSOutputSpec(TraitedSpec):
 
 
 class FieldToRadS(SimpleInterface):
-    """
-    The FieldToRadS converts from arbitrary units to rad/s
-    """
+    """Convert a fieldmap from arbitrary units to rad/s."""
 
     input_spec = FieldToRadSInputSpec
     output_spec = FieldToRadSOutputSpec
@@ -203,9 +397,7 @@ class FieldToHzOutputSpec(TraitedSpec):
 
 
 class FieldToHz(SimpleInterface):
-    """
-    The FieldToHz converts from arbitrary units to Hz
-    """
+    """Convert a fieldmap from arbitrary units to Hz."""
 
     input_spec = FieldToHzInputSpec
     output_spec = FieldToHzOutputSpec
@@ -214,6 +406,266 @@ class FieldToHz(SimpleInterface):
         self._results['out_file'] = _tohz(
             self.inputs.in_file, self.inputs.range_hz, newpath=runtime.cwd
         )
+        return runtime
+
+
+def _sphere_footprint(radius_mm, zooms):
+    """Build a boolean spherical footprint of the given mm radius on a voxel grid.
+
+    A voxel is included when the physical distance from its center to the kernel
+    center is within ``radius_mm`` (so anisotropic voxels give an ellipsoidal
+    footprint in voxel units).
+    """
+    radii_vox = [int(np.floor(radius_mm / zoom)) for zoom in zooms]
+    axes = [np.arange(-n, n + 1) * zoom for n, zoom in zip(radii_vox, zooms, strict=True)]
+    grids = np.meshgrid(*axes, indexing='ij')
+    return sum(grid**2 for grid in grids) <= radius_mm**2
+
+
+class MedianFilterInputSpec(BaseInterfaceInputSpec):
+    in_file = File(exists=True, mandatory=True, desc='input image')
+    kernel_radius_mm = traits.Float(
+        5.0, usedefault=True, desc='radius (mm) of the spherical median kernel'
+    )
+
+
+class MedianFilterOutputSpec(TraitedSpec):
+    out_file = File(desc='median-filtered image')
+
+
+class MedianFilter(SimpleInterface):
+    """Median-filter an image with a spherical kernel (radius in mm).
+
+    Denoises the fieldmap using scipy; the kernel is the spherical footprint from
+    :func:`_sphere_footprint`. Needs no external tools.
+    """
+
+    input_spec = MedianFilterInputSpec
+    output_spec = MedianFilterOutputSpec
+
+    def _run_interface(self, runtime):
+        from scipy.ndimage import median_filter
+
+        img = nb.load(self.inputs.in_file)
+        data = img.get_fdata(dtype=np.float32)
+        footprint = _sphere_footprint(self.inputs.kernel_radius_mm, img.header.get_zooms()[:3])
+        filtered = median_filter(data, footprint=footprint)
+        out_file = fname_presuffix(self.inputs.in_file, suffix='_medfilt', newpath=runtime.cwd)
+        # Store as float32 so an integer input is not requantised via the source header.
+        out_header = img.header.copy()
+        out_header.set_data_dtype(np.float32)
+        img.__class__(filtered.astype(np.float32), img.affine, out_header).to_filename(out_file)
+        self._results['out_file'] = out_file
+        return runtime
+
+
+class CleanupEdgeFilterInputSpec(BaseInterfaceInputSpec):
+    in_file = File(exists=True, mandatory=True, desc='original (pre-despike) fieldmap')
+    despiked_file = File(exists=True, mandatory=True, desc='despiked fieldmap')
+    in_mask = File(exists=True, mandatory=True, desc='fieldmap brain mask')
+
+
+class CleanupEdgeFilterOutputSpec(TraitedSpec):
+    out_file = File(desc='edge-cleaned fieldmap')
+
+
+class CleanupEdgeFilter(SimpleInterface):
+    """Blend despiked edge voxels into the original fieldmap interior and extrapolate beyond it.
+
+    Tidies the fieldmap edge in nibabel/scipy: the brain mask is eroded with an
+    in-plane 3x3 kernel, the eroded interior keeps the original field, and the
+    one-voxel rim between the mask and its erosion is filled with the despiked
+    values. Outside the mask every voxel takes the value of its nearest in-mask
+    voxel, the role FUGUE's ``--unmaskfmap`` played: the distorted EPI brain reaches
+    beyond the undistorted fieldmap brain by up to the displacement, right where the
+    field is strongest, and a field that is zero there leaves that tissue
+    uncorrected. Needs no external tools.
+    """
+
+    input_spec = CleanupEdgeFilterInputSpec
+    output_spec = CleanupEdgeFilterOutputSpec
+
+    def _run_interface(self, runtime):
+        from scipy.ndimage import distance_transform_edt, grey_erosion
+
+        fmap_img = nb.load(self.inputs.in_file)
+        original = fmap_img.get_fdata(dtype=np.float32)
+        despiked = np.nan_to_num(nb.load(self.inputs.despiked_file).get_fdata(dtype=np.float32))
+        mask = np.nan_to_num(nb.load(self.inputs.in_mask).get_fdata(dtype=np.float32))
+
+        eroded = grey_erosion(mask, footprint=np.ones((3, 3, 1), dtype=bool))
+        interior = eroded > 0
+        edge = (mask - eroded) >= 0.5  # one-voxel rim = mask minus its erosion
+        cleaned = original * interior + despiked * edge
+        covered = interior | edge
+        if covered.any() and not covered.all():
+            nearest = distance_transform_edt(
+                ~covered,
+                sampling=fmap_img.header.get_zooms()[:3],
+                return_distances=False,
+                return_indices=True,
+            )
+            cleaned = cleaned[tuple(nearest)]
+
+        out_file = fname_presuffix(self.inputs.in_file, suffix='_edgeclean', newpath=runtime.cwd)
+        # Store as float32 so an integer input is not requantised via the source header.
+        out_header = fmap_img.header.copy()
+        out_header.set_data_dtype(np.float32)
+        fmap_img.__class__(cleaned.astype(np.float32), fmap_img.affine, out_header).to_filename(
+            out_file
+        )
+        self._results['out_file'] = out_file
+        return runtime
+
+
+class FieldmapToVSMInputSpec(BaseInterfaceInputSpec):
+    in_file = File(exists=True, mandatory=True, desc='fieldmap in rad/s')
+    dwell_time = traits.Float(
+        mandatory=True, desc='effective echo spacing in seconds (BIDS EffectiveEchoSpacing)'
+    )
+    pe_dir = traits.Enum(
+        'i',
+        'j',
+        'k',
+        'i-',
+        'j-',
+        'k-',
+        'x',
+        'y',
+        'z',
+        'x-',
+        'y-',
+        'z-',
+        mandatory=True,
+        desc='phase-encoding axis; only the axis is used (the sign is applied downstream)',
+    )
+
+
+class FieldmapToVSMOutputSpec(TraitedSpec):
+    shift_out_file = File(desc='voxel-shift map, in voxels along the phase-encoding axis')
+
+
+class FieldmapToVSM(SimpleInterface):
+    """Convert a rad/s fieldmap into a voxel-shift map (VSM).
+
+    Uses the standard EPI relationship ``shift[vox] = fmap[rad/s] / (2*pi) * ees *
+    N_pe``, where ``ees`` is the effective echo spacing and ``N_pe`` the number of
+    voxels along the phase-encoding axis. The shift carries the field's own sign;
+    the phase-encoding polarity is applied downstream by
+    :class:`~qsiprep.interfaces.niworkflows.FUGUEvsm2ANTSwarp`. Implemented in
+    nibabel/numpy so the unwarp workflow needs no external tool to build the VSM.
+    """
+
+    input_spec = FieldmapToVSMInputSpec
+    output_spec = FieldmapToVSMOutputSpec
+
+    def _run_interface(self, runtime):
+        axis = {'i': 0, 'j': 1, 'k': 2, 'x': 0, 'y': 1, 'z': 2}[self.inputs.pe_dir[0]]
+        img = nb.load(self.inputs.in_file)
+        field_rads = img.get_fdata(dtype=np.float32)
+        n_pe = field_rads.shape[axis]
+        vsm = field_rads / (2.0 * np.pi) * self.inputs.dwell_time * n_pe
+
+        out_file = fname_presuffix(self.inputs.in_file, suffix='_vsm', newpath=runtime.cwd)
+        out_header = img.header.copy()
+        out_header.set_data_dtype(np.float32)
+        img.__class__(vsm.astype(np.float32), img.affine, out_header).to_filename(out_file)
+        self._results['shift_out_file'] = out_file
+        return runtime
+
+
+def _despike_2d(data, threshold, mask=None):
+    """Apply a conditional 2D median despike to a fieldmap.
+
+    Cleans isolated spikes left by phase unwrapping before the fieldmap edge is
+    tidied up. Per slice along the 3rd voxel axis, each voxel is compared to its 8
+    in-plane neighbors (the center is excluded) and treated as a spike when::
+
+        |value - median(neighbors)| / (max(neighbors) - min(neighbors)) > threshold
+
+    A spike is replaced by the neighbors' lower median (``sorted(neighbors)[n//2 - 1]``
+    for an even count); every other voxel is left unchanged. When ``mask`` is given,
+    out-of-mask neighbors are excluded from the statistics and the output is zeroed
+    outside the mask.
+    """
+    data = np.asarray(data, dtype=np.float32)
+    in_mask = np.ones(data.shape, bool) if mask is None else (np.asarray(mask) > 0)
+    nx, ny = data.shape[:2]
+
+    # Field edges are replicated; the mask is padded as "outside" so out-of-FOV
+    # neighbors are excluded exactly like out-of-mask ones.
+    field_pad = np.pad(data, ((1, 1), (1, 1), (0, 0)), mode='edge')
+    mask_pad = np.pad(in_mask, ((1, 1), (1, 1), (0, 0)), mode='constant', constant_values=False)
+
+    values, valid = [], []
+    for di in (-1, 0, 1):
+        for dj in (-1, 0, 1):
+            if di == 0 and dj == 0:
+                continue
+            values.append(field_pad[1 + di : 1 + di + nx, 1 + dj : 1 + dj + ny])
+            valid.append(mask_pad[1 + di : 1 + di + nx, 1 + dj : 1 + dj + ny])
+    valid = np.stack(valid, axis=0)
+    neighbors = np.where(valid, np.stack(values, axis=0), np.nan).astype(np.float32)
+
+    ordered = np.sort(neighbors, axis=0)  # NaNs (invalid neighbors) sort to the end
+    count = valid.sum(axis=0)
+    lower_idx = np.clip((count - 1) // 2, 0, 7).astype(np.intp)
+    lower_median = np.take_along_axis(ordered, lower_idx[np.newaxis], axis=0)[0]
+    with np.errstate(invalid='ignore'):
+        spread = np.nanmax(ordered, axis=0) - np.nanmin(ordered, axis=0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ratio = np.abs(data - lower_median) / spread
+
+    spike = in_mask & (count >= 1) & (spread > 1e-6) & (ratio > threshold)
+    out = np.where(spike, lower_median, data)
+    if mask is not None:
+        out = out * in_mask
+    return out.astype(np.float32)
+
+
+class DespikeFilterInputSpec(BaseInterfaceInputSpec):
+    in_file = File(exists=True, mandatory=True, desc='fieldmap to despike')
+    in_mask = File(
+        exists=True,
+        desc='brain mask; despiking is restricted to it and out-of-mask '
+        'neighbors are excluded from the statistics',
+    )
+    threshold = traits.Float(
+        2.1,
+        usedefault=True,
+        desc='spike threshold: a voxel is despiked when |value - neighbor median| '
+        'exceeds this multiple of the neighbor range',
+    )
+
+
+class DespikeFilterOutputSpec(TraitedSpec):
+    out_file = File(desc='despiked fieldmap')
+
+
+class DespikeFilter(SimpleInterface):
+    """Conditional 2D median despike of a fieldmap (see :func:`_despike_2d`).
+
+    Removes isolated spikes from a phase-unwrapped fieldmap as part of the
+    edge-cleanup pipeline, using only nibabel/numpy. ``threshold`` defaults to the
+    conventional value for this cleanup step.
+    """
+
+    input_spec = DespikeFilterInputSpec
+    output_spec = DespikeFilterOutputSpec
+
+    def _run_interface(self, runtime):
+        img = nb.load(self.inputs.in_file)
+        data = img.get_fdata(dtype=np.float32)
+        mask = None
+        if isdefined(self.inputs.in_mask):
+            mask = np.asarray(nb.load(self.inputs.in_mask).get_fdata()) > 0
+        despiked = _despike_2d(data, self.inputs.threshold, mask)
+
+        out_file = fname_presuffix(self.inputs.in_file, suffix='_despike', newpath=runtime.cwd)
+        out_header = img.header.copy()
+        out_header.set_data_dtype(np.float32)
+        img.__class__(despiked, img.affine, out_header).to_filename(out_file)
+        self._results['out_file'] = out_file
         return runtime
 
 
@@ -227,9 +679,7 @@ class Phasediff2FieldmapOutputSpec(TraitedSpec):
 
 
 class Phasediff2Fieldmap(SimpleInterface):
-    """
-    Convert a phase difference map into a fieldmap in Hz
-    """
+    """Convert a phase difference map into a fieldmap in Hz."""
 
     input_spec = Phasediff2FieldmapInputSpec
     output_spec = Phasediff2FieldmapOutputSpec
@@ -256,9 +706,7 @@ class Phases2FieldmapOutputSpec(TraitedSpec):
 
 
 class Phases2Fieldmap(SimpleInterface):
-    """
-    Convert a phase1, phase2 into a difference map
-    """
+    """Convert a phase1, phase2 into a difference map."""
 
     input_spec = Phases2FieldmapInputSpec
     output_spec = Phases2FieldmapOutputSpec
@@ -274,8 +722,10 @@ class Phases2Fieldmap(SimpleInterface):
 
 
 def phases2fmap(phase_files, metadatas, newpath=None):
-    """Calculates a phasediff from two phase images. Assumes monopolar
-    readout."""
+    """Calculate a phasediff from two phase images.
+
+    Assumes monopolar readout.
+    """
     from copy import deepcopy
 
     import nibabel as nb
@@ -335,78 +785,8 @@ def phases2fmap(phase_files, metadatas, newpath=None):
     return phasediff_file, merged_metadata
 
 
-def _despike2d(data, thres, neigh=None):
-    """
-    despiking as done in FSL fugue
-    """
-
-    if neigh is None:
-        neigh = [-1, 0, 1]
-    nslices = data.shape[-1]
-
-    for k in range(nslices):
-        data2d = data[..., k]
-
-        for i in range(data2d.shape[0]):
-            for j in range(data2d.shape[1]):
-                vals = []
-                thisval = data2d[i, j]
-                for ii in neigh:
-                    for jj in neigh:
-                        try:
-                            vals.append(data2d[i + ii, j + jj])
-                        except IndexError:
-                            pass
-                vals = np.array(vals)
-                patch_range = vals.max() - vals.min()
-                patch_med = np.median(vals)
-
-                if patch_range > 1e-6 and (abs(thisval - patch_med) / patch_range) > thres:
-                    data[i, j, k] = patch_med
-    return data
-
-
-def _unwrap(fmap_data, mag_file, mask=None):
-    import os
-
-    fsl_check = os.environ.get('FSL_BUILD')
-    if fsl_check == 'no_fsl':
-        raise Exception(
-            """Container in use does not have FSL. To use this workflow,
-            please download the qsiprep container with FSL installed."""
-        )
-    from math import pi
-
-    from nipype.interfaces.fsl import PRELUDE
-
-    magnii = nb.load(mag_file)
-
-    if mask is None:
-        mask = np.ones_like(fmap_data, dtype=np.uint8)
-
-    fmapmax = max(abs(fmap_data[mask > 0].min()), fmap_data[mask > 0].max())
-    fmap_data *= pi / fmapmax
-
-    nb.Nifti1Image(fmap_data, magnii.affine).to_filename('fmap_rad.nii.gz')
-    nb.Nifti1Image(mask, magnii.affine).to_filename('fmap_mask.nii.gz')
-    nb.Nifti1Image(magnii.get_fdata(), magnii.affine).to_filename('fmap_mag.nii.gz')
-
-    # Run prelude
-    res = PRELUDE(
-        phase_file='fmap_rad.nii.gz',
-        magnitude_file='fmap_mag.nii.gz',
-        mask_file='fmap_mask.nii.gz',
-    ).run()
-
-    unwrapped = nb.load(res.outputs.unwrapped_phase_file).get_fdata() * (fmapmax / pi)
-    return unwrapped
-
-
 def get_ees(in_meta, in_file=None):
-    """
-    Calculate the *effective echo spacing* :math:`t_\\text{ees}`
-    for an input :abbr:`EPI (echo-planar imaging)` scan.
-
+    r"""Calculate the *effective echo spacing* :math:`t_\text{ees}` for an input EPI scan.
 
     There are several procedures to calculate the effective
     echo spacing. The basic one is that an ``EffectiveEchoSpacing``
@@ -419,18 +799,18 @@ def get_ees(in_meta, in_file=None):
     >>> get_ees(meta)
     0.00059
 
-    If the *total readout time* :math:`T_\\text{ro}` (``TotalReadoutTime``
+    If the *total readout time* :math:`T_\text{ro}` (``TotalReadoutTime``
     BIDS field) is provided, then the effective echo spacing can be
-    calculated reading the number of voxels :math:`N_\\text{PE}` along the
+    calculated reading the number of voxels :math:`N_\text{PE}` along the
     readout direction and the parallel acceleration
     factor of the EPI
 
       .. math ::
 
-           =  T_\\text{ro} \\,  (N_\\text{PE} / f_\\text{acc} - 1)^{-1}
+           =  T_\text{ro} \,  (N_\text{PE} / f_\text{acc} - 1)^{-1}
 
     where :math:`N_y` is the number of pixels along the phase-encoding direction
-    :math:`y`, and :math:`f_\\text{acc}` is the parallel imaging acceleration factor
+    :math:`y`, and :math:`f_\text{acc}` is the parallel imaging acceleration factor
     (:abbr:`GRAPPA (GeneRalized Autocalibrating Partial Parallel Acquisition)`,
     :abbr:`ARC (Autocalibrating Reconstruction for Cartesian imaging)`, etc.).
 
@@ -440,9 +820,8 @@ def get_ees(in_meta, in_file=None):
     >>> get_ees(meta, in_file='epi.nii.gz')
     0.00059
 
-    Some vendors, like Philips, store different parameter names
-    (see http://dbic.dartmouth.edu/pipermail/mrusers/attachments/\
-20141112/eb1d20e6/attachment.pdf):
+    Some vendors, like Philips, store different parameter names (see
+    http://dbic.dartmouth.edu/pipermail/mrusers/attachments/20141112/eb1d20e6/attachment.pdf):
 
     >>> meta = {'WaterFatShift': 8.129,
     ...         'MagneticFieldStrength': 3,
@@ -450,9 +829,7 @@ def get_ees(in_meta, in_file=None):
     ...         'ParallelReductionFactorInPlane': 2}
     >>> get_ees(meta, in_file='epi.nii.gz')
     0.00041602630141921826
-
     """
-
     import nibabel as nb
 
     from qsiprep.interfaces.fmap import _get_pe_index
@@ -485,10 +862,7 @@ def get_ees(in_meta, in_file=None):
 
 
 def get_trt(in_meta, in_file=None):
-    """
-    Calculate the *total readout time* for an input
-    :abbr:`EPI (echo-planar imaging)` scan.
-
+    r"""Calculate the *total readout time* for an input :abbr:`EPI (echo-planar imaging)` scan.
 
     There are several procedures to calculate the total
     readout time. The basic one is that a ``TotalReadoutTime``
@@ -500,15 +874,15 @@ def get_trt(in_meta, in_file=None):
     >>> get_trt(meta)
     0.02596
 
-    If the *effective echo spacing* :math:`t_\\text{ees}`
+    If the *effective echo spacing* :math:`t_\text{ees}`
     (``EffectiveEchoSpacing`` BIDS field) is provided, then the
     total readout time can be calculated reading the number
-    of voxels along the readout direction :math:`T_\\text{ro}`
-    and the parallel acceleration factor of the EPI :math:`f_\\text{acc}`.
+    of voxels along the readout direction :math:`T_\text{ro}`
+    and the parallel acceleration factor of the EPI :math:`f_\text{acc}`.
 
       .. math ::
 
-          T_\\text{ro} = t_\\text{ees} \\, (N_\\text{PE} / f_\\text{acc} - 1)
+          T_\text{ro} = t_\text{ees} \, (N_\text{PE} / f_\text{acc} - 1)
 
     >>> meta = {'EffectiveEchoSpacing': 0.00059,
     ...         'PhaseEncodingDirection': 'j-',
@@ -524,9 +898,7 @@ def get_trt(in_meta, in_file=None):
     ...         'ParallelReductionFactorInPlane': 2}
     >>> get_trt(meta, in_file='epi.nii.gz')
     0.018721183563864822
-
     """
-
     # Use case 1: TRT is defined
     trt = in_meta.get('TotalReadoutTime', None)
     if trt is not None:
@@ -563,8 +935,7 @@ def _get_pe_index(meta):
 
 
 def _torads(in_file, fmap_range=None, newpath=None):
-    """
-    Convert a field map to rad/s units
+    """Convert a field map to rad/s units.
 
     If fmap_range is None, the range of the fieldmap
     will be automatically calculated.
@@ -590,7 +961,7 @@ def _torads(in_file, fmap_range=None, newpath=None):
 
 
 def _tohz(in_file, range_hz, newpath=None):
-    """Convert a field map to Hz units"""
+    """Convert a field map to Hz units."""
     from math import pi
 
     import nibabel as nb
@@ -607,14 +978,13 @@ def _tohz(in_file, range_hz, newpath=None):
 
 
 def phdiff2fmap(in_file, delta_te, newpath=None):
-    r"""
-    Converts the input phase-difference map into a fieldmap in Hz,
-    using the eq. (1) of :footcite:t:`hutton2002`:
+    r"""Convert the input phase-difference map into a fieldmap in Hz.
+
+    Uses eq. (1) of :footcite:t:`hutton2002`:
 
     .. math::
 
         \Delta B_0 (\text{T}^{-1}) = \frac{\Delta \Theta}{2\pi\gamma \Delta\text{TE}}
-
 
     In this case, we do not take into account the gyromagnetic ratio of the
     proton (:math:`\gamma`), since it will be applied inside TOPUP:
@@ -623,10 +993,9 @@ def phdiff2fmap(in_file, delta_te, newpath=None):
 
         \Delta B_0 (\text{Hz}) = \frac{\Delta \Theta}{2\pi \Delta\text{TE}}
 
-    **References**
-
+    References
+    ----------
     .. footbibliography::
-
     """
     import math
 
@@ -646,7 +1015,7 @@ def phdiff2fmap(in_file, delta_te, newpath=None):
 
 
 def _delta_te(in_values, te1=None, te2=None):
-    """Read :math:`\\Delta_\text{TE}` from BIDS metadata dict"""
+    r"""Read :math:`\Delta_\text{TE}` from BIDS metadata dict."""
     if isinstance(in_values, float):
         te2 = in_values
         te1 = 0.0
@@ -702,21 +1071,20 @@ def topup_inputs_from_4d_file(
     Here, distortion group uses the FSL definition of a phase encoding direction and
     total readout time, as specified in the datain file used by TOPUP (i.e. "0 -1 0 0.087").
 
-    **Parameters**
-
-        nii_file : Nibabel image
-            A 4D Image
-        b0_indices: array-like
-            indices into nii_file that can be used by topup
-        bids_origin_files: list
-            A list with the original bids file of each image in ``nii_file``. This is
-            necessary because merging may have happened earlier in the pipeline
-        max_per_spec: int
-            The maximum number of b=0 images to extract from a PE direction / image set
-
-
+    Parameters
+    ----------
+    nii_file : Nibabel image
+        A 4D Image
+    b0_indices : array-like
+        indices into nii_file that can be used by topup
+    bids_origin_files : list, optional
+        A list with the original bids file of each image in ``nii_file``. This is
+        necessary because merging may have happened earlier in the pipeline
+    image_source : str, optional
+        Description of where the images came from, used in the generated report text.
+    max_per_spec : int, optional
+        The maximum number of b=0 images to extract from a PE direction / image set
     """
-
     # Start with the DWI file. Determine which images are b=0
     if not len(b0_indices):
         raise RuntimeError('No b=0 images available for TOPUP.')
@@ -779,12 +1147,10 @@ def add_epi_fmaps_to_dwi_b0s(epi_fmaps, b0_threshold, max_per_spec, dwi_spec_lin
     from files in the fmap/ directory can be added to those already extracted from the
     DWI series.
 
-    Examples:
-    ---------
-
+    Examples
+    --------
     >>> epi_fmaps = ["/data/sub-1/fmap/sub-1_dir-AP_epi.nii.gz",
     ...              "/data/sub-1/fmap/sub-1_dir-PA_epi.nii.gz"]
-
     """
     # Extract b=0 images as if we were only pulling images from epi fmaps.
     fmaps_4d, fmap_b0_indices, fmap_original_files = load_epi_dwi_fieldmaps(
@@ -833,127 +1199,506 @@ def add_epi_fmaps_to_dwi_b0s(epi_fmaps, b0_threshold, max_per_spec, dwi_spec_lin
     return topup_imain, topup_spec_lines, new_report
 
 
-class _ApplyScalingImagesInputSpec(ApplyTransformsInputSpec):
+def _floor_nonpositive_weights(weight_image_path):
+    """Floor any non-positive voxel of a resampled weight map in place.
+
+    ComposeJacobianWeights' positivity guard only inspects the native-space
+    map inside the brain mask, before this resampling runs. It cannot see what
+    LanczosWindowedSinc produces on the output grid, so a non-positive voxel
+    here may be sinc ringing near a sharp edge, or it may be a genuine fold
+    where susceptibility piles EPI signal up. Neither is a measurement of a
+    volume change, so both become UNMODULATED_WEIGHT and the voxel keeps the
+    intensity resampling gave it. We report what was measured instead of
+    asserting which cause it was.
+    """
+    img = nb.load(weight_image_path)
+    data = np.asanyarray(img.dataobj)
+    nonpositive = int((data <= 0).sum())
+    if nonpositive:
+        LOGGER.warning(
+            'Resampled weight map %s has %d non-positive voxels '
+            '(minimum %.4f); leaving those voxels unmodulated (weight %g). '
+            'Small-magnitude '
+            'undershoot near sharp edges is expected from '
+            'LanczosWindowedSinc ringing. A large or spatially '
+            'coherent negative region instead suggests the composed '
+            'warp folds outside the brain mask, where '
+            'ComposeJacobianWeights does not check it.',
+            weight_image_path,
+            nonpositive,
+            float(data.min()),
+            UNMODULATED_WEIGHT,
+        )
+        nb.Nifti1Image(
+            np.where(data > 0, data, UNMODULATED_WEIGHT).astype('float32'),
+            img.affine,
+            img.header,
+        ).to_filename(weight_image_path)
+
+
+class _ApplyJacobianWeightsInputSpec(ApplyTransformsInputSpec):
     input_image = traits.File(mandatory=False)
-    scaling_image_files = InputMultiObject(
+    jacobian_weight_images = InputMultiObject(
         File(exists=True),
         mandatory=False,
-        desc='list of sdc scaling image files in undistorted b0ref space',
+        desc='per-volume Jacobian weight maps, in undistorted b0ref space',
     )
     dwi_files = InputMultiObject(
         File(exists=True),
         mandatory=True,
-        desc='list of dwi files, already resampled into their output space',
+        desc='split DWI volumes: unresampled with volume_transforms, else on the output grid',
+    )
+    volume_transforms = traits.List(
+        traits.List(File(exists=True)),
+        desc="each volume's ANTs-ordered transforms to the output grid, applied with "
+        'interpolation',
     )
     reference_image = File(exists=True, mandatory=True, desc='output grid')
+    merge = traits.Bool(
+        False, usedefault=True, desc='write the series as one 4D image, not one file per volume'
+    )
+    header_source = File(
+        exists=True, desc='image whose repetition time and time units the 4D series takes'
+    )
+    compress = traits.Bool(True, usedefault=True, desc='gzip the 4D series')
+    average_weights = traits.Bool(
+        False,
+        usedefault=True,
+        desc='keep the mean over volumes of the resampled weight maps, not each map',
+    )
 
     # Transforms to apply
-    b0_to_intramodal_template_transforms = InputMultiObject(
+    b0_to_dwiref_transforms = InputMultiObject(
         File(exists=True),
-        mandtory=False,
-        desc='list of transforms to register the b=0 to the intramodal template.',
+        mandatory=False,
+        desc='list of transforms to register the b=0 to the dwiref.',
     )
-    intramodal_template_to_t1_affine = File(
-        exists=True, mandatory=False, desc='affine from the intramodal template to t1'
+    dwiref_to_t1_affine = File(exists=True, mandatory=False, desc='affine from the dwiref to t1')
+    hmcsdc_dwi_ref_to_t1w_affine = File(
+        exists=True, mandatory=False, desc='affine from dwi ref to t1w'
     )
-    intramodal_template_to_t1_warp = File(
-        exists=True, desc='warp from the intramodal template to t1'
+    drop_stages = traits.List(
+        traits.Enum('to b=0 affine', 'to b=0 warp', 'b=0 to T1w'),
+        value=[],
+        usedefault=True,
+        desc='transport stages left out, as ComposeTransforms leaves them out (dwiref)',
     )
-    hmcsdc_dwi_ref_to_t1w_affine = File(exists=True, desc='affine from dwi ref to t1w')
+    trailing_transform = File(
+        exists=True,
+        mandatory=False,
+        desc='a transform applied after every other stage (ACPC to anat)',
+    )
 
     save_cmd = traits.Bool(
         True, usedefault=True, desc='write a log of command lines that were applied'
     )
     copy_dtype = traits.Bool(False, usedefault=True, desc='copy dtype from inputs to outputs')
+    # Mirrors gradients.py's ComposeTransforms, which faces the identical
+    # one-antsApplyTransforms-call-per-volume problem for the full transform
+    # chain and solves it the same way: a plain Node with its own thread pool
+    # rather than a MapNode. See ``_run_interface`` for the num_threads == 1
+    # serial fallback and why it is kept.
     num_threads = traits.Int(1, usedefault=True, nohash=True, desc='number of parallel processes')
     transforms = File(mandatory=False)
 
 
-class _ApplyScalingImagesOutputSpec(TraitedSpec):
-    scaled_images = OutputMultiObject(File(exists=True), desc='Scaled dwi files')
+class _ApplyJacobianWeightsOutputSpec(TraitedSpec):
+    scaled_images = OutputMultiObject(
+        File(exists=True), desc='the weighted volumes; Undefined with merge'
+    )
+    out_file = File(exists=True, desc='the weighted series as one 4D image (merge)')
+    resampled_weight_images = OutputMultiObject(
+        File(exists=True),
+        desc='the unique weight maps, resampled to the output grid, in '
+        'first-appearance order; with average_weights, their mean over volumes',
+    )
+    weight_index = traits.List(
+        traits.Int(),
+        desc='for each DWI volume, its index into resampled_weight_images',
+    )
+    weight_volume_deviation = traits.Float(
+        desc='with average_weights and maps that differ between volumes: the 99th '
+        'percentile over voxels of the largest relative difference between a '
+        "volume's own weight and the mean"
+    )
+    weight_transforms = traits.List(
+        traits.Str(),
+        desc='the ANTs-ordered transforms that carry a weight map to the output grid',
+    )
 
 
-class ApplyScalingImages(SimpleInterface):
-    input_spec = _ApplyScalingImagesInputSpec
-    output_spec = _ApplyScalingImagesOutputSpec
+def _resample_jacobian_weight(args):
+    """Resample one unique Jacobian weight map onto the output grid.
+
+    A module-level worker, mirroring ``gradients.py``'s ``_compose_tfms``, so
+    the identical call used by the serial for-loop below can also be handed
+    to a ``ThreadPoolExecutor`` unchanged.
+    """
+    weight_image, transform_stack, reference_image, newpath = args
+    resampled_weight_image = fname_presuffix(weight_image, suffix='_resampled', newpath=newpath)
+    xfm = ants.ApplyTransforms(
+        input_image=weight_image,
+        transforms=transform_stack,
+        reference_image=reference_image,
+        output_image=resampled_weight_image,
+        interpolation='LanczosWindowedSinc',
+        dimension=3,
+        float=True,
+    )
+    xfm.terminal_output = 'allatonce'
+    xfm.resource_monitor = False
+    xfm_runtime = xfm.run().runtime
+    LOGGER.info(xfm_runtime.cmdline)
+    return resampled_weight_image
+
+
+def _apply_chain(dwi_file, transforms, reference_image, interpolation, out_file):
+    """Resample one DWI volume to the output grid through its transform chain."""
+    xfm = ants.ApplyTransforms(
+        input_image=dwi_file,
+        transforms=transforms,
+        reference_image=reference_image,
+        output_image=out_file,
+        interpolation=interpolation,
+        float=True,
+    )
+    xfm.terminal_output = 'allatonce'
+    xfm.resource_monitor = False
+    LOGGER.info(xfm.run().runtime.cmdline)
+    return out_file
+
+
+def _resample_and_weight(args):
+    """Resample one DWI volume through its transform chain and weight it.
+
+    Returns the weighted image, or its filename with ``to_file``. The unweighted
+    resampled volume is removed, so a volume is on disk at most once.
+
+    ``weight_image`` is on the output grid unless ``weight_transforms`` is given.
+    Then it is carried there, used and removed, and returned as an image for the
+    mean over volumes; otherwise the second value returned is None.
+    """
+    (
+        dwi_file,
+        transforms,
+        weight_image,
+        weight_transforms,
+        reference_image,
+        interpolation,
+        newpath,
+        to_file,
+    ) = args
+    resampled = dwi_file
+    if transforms is not None:
+        resampled = _apply_chain(
+            dwi_file,
+            transforms,
+            reference_image,
+            interpolation,
+            fname_presuffix(dwi_file, suffix='_trans', newpath=newpath),
+        )
+    if weight_image is None and to_file:
+        return resampled, None
+
+    # Not memory-mapped: the file is about to be removed
+    img = nb.load(resampled, mmap=False)
+    data = np.asanyarray(img.dataobj, dtype=np.float32)
+    used_weight = None
+    if weight_image is not None:
+        if weight_transforms is not None:
+            weight_image = _resample_jacobian_weight(
+                (weight_image, weight_transforms, reference_image, newpath)
+            )
+            _floor_nonpositive_weights(weight_image)
+        weight_img = nb.load(weight_image, mmap=False)
+        weight = np.asanyarray(weight_img.dataobj, dtype=np.float32)
+        if weight_transforms is not None:
+            used_weight = nb.Nifti1Image(weight, weight_img.affine, weight_img.header)
+            os.remove(weight_image)
+        if data.ndim == 4 and weight.ndim == 3:
+            weight = weight[..., np.newaxis]
+        data = data * weight
+    weighted = nb.Nifti1Image(data, img.affine, float32_header(img))
+    if to_file:
+        scaled_file = fname_presuffix(resampled, newpath=newpath, suffix='_scaled')
+        weighted.to_filename(scaled_file)
+    if transforms is not None:
+        os.remove(resampled)
+    return (scaled_file if to_file else weighted), used_weight
+
+
+def _in_order(worker, jobs, num_threads):
+    """Yield ``worker(job)`` for each job, in order, running ``num_threads`` at a time."""
+    if num_threads == 1:
+        yield from map(worker, jobs)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        yield from pool.map(worker, jobs)
+
+
+def _transport_stack(
+    dwiref_affine,
+    dwiref_warp,
+    coreg_to_t1,
+    drop_stages=(),
+    trailing_transform=None,
+):
+    """Return the ANTs-ordered transforms carrying the b=0 reference to the output grid.
+
+    The stages follow ``ComposeTransforms``: the subject-template stages, the
+    coregistration, then any trailing transform (ACPC to anat). ``drop_stages``
+    leaves stages out the way ``ComposeTransforms.drop_stages`` does, so the weights
+    land in the same frame as the DWI. With nothing left, the stack is an identity.
+    """
+    stages = [
+        ('to b=0 affine', dwiref_affine),
+        ('to b=0 warp', dwiref_warp),
+        ('b=0 to T1w', coreg_to_t1),
+        ('to output space', trailing_transform),
+    ]
+    stack = [
+        transform
+        for name, transform in stages
+        if transform is not None and isdefined(transform) and name not in set(drop_stages)
+    ]
+    return stack[::-1] or ['identity']
+
+
+class ApplyJacobianWeights(SimpleInterface):
+    """Resample the DWIs to the output grid, weight them, and stack the series.
+
+    Each volume is resampled through its ``volume_transforms`` chain, multiplied
+    by its weight map and, with ``merge``, placed in the 4D series. Its
+    unweighted copy is removed as soon as it is read, so the series is on disk
+    once rather than as resampled, weighted and merged copies.
+
+    With ``average_weights`` the resampled weight maps are reduced to their mean
+    over volumes as they are used, which is what the default derivative holds,
+    so a run with one map per volume keeps one map instead of one per volume.
+
+    The maps arrive in undistorted b=0-reference space. Resampling them through
+    the dwiref and coregistration transforms is what evaluates the gradwarp
+    and SDC determinants at the coordinates the full composite evaluates them
+    at -- see the design spec's coordinate-safety section.
+
+    Each unique map costs one ``antsApplyTransforms`` subprocess call. That was
+    free when there were at most two unique maps (DRBUDDI's blip-up/blip-down
+    pair); it stops being free once every DWI volume can carry a distinct
+    eddy-current Jacobian (TORTOISE, quadratic correction mode), collapsing the
+    dedup cache to one unique map per volume. Rather than fanning this out to a
+    ``MapNode`` (which cannot accept an empty iterfield -- see below), this
+    interface parallelizes its own loop with a ``ThreadPoolExecutor``, exactly
+    as ``ComposeTransforms`` (``gradients.py``) already does for the analogous
+    per-volume ``antsApplyTransforms`` calls in the main resampling chain.
+
+    Because this stays a plain ``Node`` -- no iterfield to collapse -- a run
+    with no distortion correction at all (no gradwarp, no SDC, no eddy-current
+    Jacobian) is handled by the same early return as before: ``jacobian_weight_
+    images`` is Undefined, so nothing is resampled and the DWIs pass through
+    unmodified. A ``MapNode``-based split cannot make that guarantee: Nipype
+    collapses a defined empty list back to Undefined on a MapNode's own
+    iterfield trait, so ``MapNode._check_iterfield`` raises at run time for
+    exactly this (mainstream: ``--hmc-method eddy`` with TOPUP and no gradwarp)
+    configuration.
+    """
+
+    input_spec = _ApplyJacobianWeightsInputSpec
+    output_spec = _ApplyJacobianWeightsOutputSpec
 
     def _run_interface(self, runtime):
-        if not isdefined(self.inputs.scaling_image_files):
-            LOGGER.info('Not applying scaling to resampled DWIs')
-            self._results['scaled_images'] = self.inputs.dwi_files
+        dwi_files = self.inputs.dwi_files
+        num_threads = self.inputs.num_threads
+        if num_threads < 1:
+            num_threads = None
+
+        chains = [None] * len(dwi_files)
+        if isdefined(self.inputs.volume_transforms):
+            chains = self.inputs.volume_transforms
+            if len(chains) != len(dwi_files):
+                raise ValueError(
+                    f'Got {len(chains)} transform chains for {len(dwi_files)} DWI volumes.'
+                )
+
+        volume_weights = [(None, None)] * len(dwi_files)
+        self._weight_index = None
+        if isdefined(self.inputs.jacobian_weight_images):
+            LOGGER.info('Applying Jacobian weights to resampled dwis')
+            volume_weights = self._transport_weights(runtime, num_threads)
+        else:
+            LOGGER.info('Not applying Jacobian weights to resampled DWIs')
+
+        jobs = [
+            (
+                dwi_file,
+                chain,
+                weight_image,
+                weight_transforms,
+                self.inputs.reference_image,
+                self.inputs.interpolation,
+                runtime.cwd,
+                not self.inputs.merge,
+            )
+            for dwi_file, chain, (weight_image, weight_transforms) in zip(
+                dwi_files, chains, volume_weights, strict=True
+            )
+        ]
+        volumes = self._averaging_weights(
+            _in_order(_resample_and_weight, jobs, num_threads), volume_weights, runtime
+        )
+        if not self.inputs.merge:
+            self._results['scaled_images'] = list(volumes)
             return runtime
-        LOGGER.info('Applying scaling to resampled dwis')
 
-        if not len(self.inputs.scaling_image_files) == len(self.inputs.dwi_files):
-            raise Exception('Mismatch between scaling images and dwis')
+        series = None
+        for index, volume in enumerate(volumes):
+            if series is None:
+                first = volume
+                series = np.empty(volume.shape[:3] + (len(dwi_files),), dtype=np.float32)
+            # Interpolation can undershoot zero, which a DWI signal cannot be
+            series[..., index] = np.abs(np.asanyarray(volume.dataobj).reshape(series.shape[:3]))
 
-        # The affine transform to the t1 can come from hmcsdc or the intramodal template
+        merged = nb.Nifti1Image(series, first.affine, first.header)
+        if isdefined(self.inputs.header_source):
+            src_hdr = nb.load(self.inputs.header_source).header
+            merged.header.set_xyzt_units(t=src_hdr.get_xyzt_units()[-1])
+            merged.header.set_zooms(list(merged.header.get_zooms()[:3]) + [src_hdr.get_zooms()[3]])
+        ext = '.nii.gz' if self.inputs.compress else '.nii'
+        self._results['out_file'] = fname_presuffix(
+            dwi_files[0], suffix='_merged' + ext, newpath=runtime.cwd, use_ext=False
+        )
+        merged.to_filename(self._results['out_file'])
+        return runtime
+
+    def _transport_weights(self, runtime, num_threads):
+        """Resample the weight maps to the output grid; return each volume's map.
+
+        Each volume gets ``(weight image, transforms)``, with None for the
+        transforms of a map already on the output grid. When the maps are being
+        averaged, a map only one volume uses is not resampled here: that volume's
+        job carries it over and removes it.
+        """
+        if not len(self.inputs.jacobian_weight_images) == len(self.inputs.dwi_files):
+            raise Exception('Mismatch between Jacobian weight images and dwis')
+
+        # The affine transform to the t1 can come from hmcsdc or the dwiref
         coreg_to_t1 = traits.Undefined
-        if isdefined(self.inputs.intramodal_template_to_t1_affine):
+        if isdefined(self.inputs.dwiref_to_t1_affine):
             if isdefined(self.inputs.hmcsdc_dwi_ref_to_t1w_affine):
-                LOGGER.warning('Two b0 to t1 transforms are provided: using intramodal')
-            coreg_to_t1 = self.inputs.intramodal_template_to_t1_affine
+                LOGGER.warning('Two b0 to t1 transforms are provided: using the dwiref')
+            coreg_to_t1 = self.inputs.dwiref_to_t1_affine
         else:
             coreg_to_t1 = self.inputs.hmcsdc_dwi_ref_to_t1w_affine
 
-        # Handle transforms to intramodal transforms
-        intramodal_transforms = self.inputs.b0_to_intramodal_template_transforms
-        intramodal_affine = traits.Undefined
-        intramodal_warp = traits.Undefined
-        if isdefined(intramodal_transforms):
-            intramodal_affine = intramodal_transforms[0]
-            if len(intramodal_transforms) == 2:
-                intramodal_warp = intramodal_transforms[1]
-            elif len(intramodal_transforms) > 2:
-                raise Exception('Unsupported intramodal template transform')
+        # Handle transforms to dwiref transforms
+        dwiref_transforms = self.inputs.b0_to_dwiref_transforms
+        dwiref_affine = traits.Undefined
+        dwiref_warp = traits.Undefined
+        if isdefined(dwiref_transforms):
+            dwiref_affine = dwiref_transforms[0]
+            if len(dwiref_transforms) == 2:
+                dwiref_warp = dwiref_transforms[1]
+            elif len(dwiref_transforms) > 2:
+                raise Exception('Unsupported dwiref transform')
 
         # Find the chain of transforms from undistorted b=0 reference to the output space
-        transform_stack = [
-            transform
-            for transform in [intramodal_affine, intramodal_warp, coreg_to_t1]
-            if isdefined(transform)
-        ][::-1]
+        transform_stack = _transport_stack(
+            dwiref_affine,
+            dwiref_warp,
+            coreg_to_t1,
+            drop_stages=self.inputs.drop_stages,
+            trailing_transform=self.inputs.trailing_transform,
+        )
+        self._results['weight_transforms'] = transform_stack
 
-        # There are a few unique scaling images. Find them
-        scaling_images_to_dwis = defaultdict(list)
-        for dwi_image, scaling_image in zip(
-            self.inputs.dwi_files, self.inputs.scaling_image_files, strict=False
-        ):
-            scaling_images_to_dwis[scaling_image].append(dwi_image)
+        # There are a few unique weight images. Find them, in first-appearance
+        # order (dict preserves insertion order) -- weight_index below indexes
+        # into this order, so it must not be incidental (e.g. set iteration).
+        native_images = list(self.inputs.jacobian_weight_images)
+        unique_weight_images = list(dict.fromkeys(native_images))
+        index_of_weight = {
+            weight_image: index for index, weight_image in enumerate(unique_weight_images)
+        }
+        # The per-volume lookup, as indices into the unique maps -- the only
+        # thing that carries the volume-to-map mapping into the BIDS sidecar.
+        weight_index = [index_of_weight[weight_image] for weight_image in native_images]
+        averaging = self.inputs.average_weights and len(unique_weight_images) > 1
+        uses = np.bincount(weight_index)
+        shared = [
+            weight_image
+            for weight_image, count in zip(unique_weight_images, uses, strict=True)
+            if count > 1 or not averaging
+        ]
 
-        # Apply the transform, link the resampled scaling image to resampled dwis
-        dwi_files_to_scalings = {}
-        for scaling_image in scaling_images_to_dwis:
-            resampled_scaling_image = fname_presuffix(
-                scaling_image, suffix='_resampled', newpath=runtime.cwd
+        worker_args = [
+            (weight_image, transform_stack, self.inputs.reference_image, runtime.cwd)
+            for weight_image in shared
+        ]
+        resampled = dict(
+            zip(
+                shared,
+                _in_order(_resample_jacobian_weight, worker_args, num_threads),
+                strict=True,
             )
-            xfm = ants.ApplyTransforms(
-                input_image=scaling_image,
-                transforms=transform_stack,
-                reference_image=self.inputs.reference_image,
-                output_image=resampled_scaling_image,
-                interpolation='LanczosWindowedSinc',
-                dimension=3,
-            )
-            xfm.terminal_output = 'allatonce'
-            xfm.resource_monitor = False
-            runtime = xfm.run().runtime
-            LOGGER.info(runtime.cmdline)
-            for dwi_file in scaling_images_to_dwis[scaling_image]:
-                dwi_files_to_scalings[dwi_file] = resampled_scaling_image
+        )
 
-        # Do the math
-        scaled_dwi_images = []
-        for dwi_file in self.inputs.dwi_files:
-            scaled_dwi_file = fname_presuffix(dwi_file, newpath=runtime.cwd, suffix='_scaled')
-            image.math_img('a*b', a=dwi_file, b=dwi_files_to_scalings[dwi_file]).to_filename(
-                scaled_dwi_file
-            )
+        # The pre-transport guard cannot see post-resampling values -- see
+        # _floor_nonpositive_weights.
+        for resampled_weight_image in resampled.values():
+            _floor_nonpositive_weights(resampled_weight_image)
 
-            scaled_dwi_images.append(scaled_dwi_file)
-        self._results['scaled_images'] = scaled_dwi_images
+        if averaging:
+            self._weight_index = weight_index
+            self._resampled_up_front = list(resampled.values())
+        else:
+            self._results['resampled_weight_images'] = list(resampled.values())
+            self._results['weight_index'] = weight_index
+        return [
+            (resampled[weight_image], None)
+            if weight_image in resampled
+            else (weight_image, transform_stack)
+            for weight_image in native_images
+        ]
 
-        return runtime
+    def _averaging_weights(self, results, volume_weights, runtime):
+        """Yield each volume from ``results``, averaging the weight maps as they pass.
+
+        Without ``average_weights``, or when every volume shares one map, the
+        volumes pass through. Otherwise the mean over volumes replaces the maps in
+        ``resampled_weight_images``, as :func:`~qsiprep.utils.jacobian.volume_mean`
+        computes it, and the maps resampled up front are removed.
+        """
+        weight_index = self._weight_index
+        if weight_index is None:
+            for volume, _ in results:
+                yield volume
+            return
+
+        uses = np.bincount(weight_index)
+        running = VolumeMean()
+        first_weight = None
+        averaged = set()
+        for index, (volume, weight) in enumerate(results):
+            if weight_index[index] not in averaged:
+                averaged.add(weight_index[index])
+                if weight is None:
+                    weight = nb.load(volume_weights[index][0])
+                if first_weight is None:
+                    first_weight = weight
+                running.add(weight.dataobj, uses[weight_index[index]])
+            yield volume
+
+        mean, deviation = running.result()
+        mean_file = op.join(runtime.cwd, 'mean_weight.nii.gz')
+        nb.Nifti1Image(mean, first_weight.affine, float32_header(first_weight)).to_filename(
+            mean_file
+        )
+        for weight_image in self._resampled_up_front:
+            os.remove(weight_image)
+        self._results['resampled_weight_images'] = [mean_file]
+        self._results['weight_index'] = [0] * len(weight_index)
+        self._results['weight_volume_deviation'] = deviation
 
 
 class _PEPOLARReportInputSpec(BaseInterfaceInputSpec):
@@ -994,6 +1739,8 @@ class PEPOLARReport(SimpleInterface):
         b0_up_corrected_img = nb.load(self.inputs.b0_up_corrected_image)
         b0_down_corrected_img = nb.load(self.inputs.b0_down_corrected_image)
         cuts = cuts_from_bbox(seg_img, self._n_cuts)
+        _, crop_offset = image.crop_img(seg_img, return_offset=True)
+
         b0_sdc_svg = op.join(runtime.cwd, 'b0_blipupdown_sdc.svg')
         compose_view(
             plot_pepolar(
@@ -1003,6 +1750,7 @@ class PEPOLARReport(SimpleInterface):
                 'moving-image',
                 estimate_brightness=True,
                 cuts=cuts,
+                crop_offset=crop_offset,
                 label='Original',
                 upper_label_suffix=': Blip Up',
                 lower_label_suffix=': Blip Down',
@@ -1015,6 +1763,7 @@ class PEPOLARReport(SimpleInterface):
                 'fixed-image',
                 estimate_brightness=True,
                 cuts=cuts,
+                crop_offset=crop_offset,
                 label='Corrected',
                 upper_label_suffix=': Blip Up',
                 lower_label_suffix=': Blip Down',
@@ -1044,6 +1793,7 @@ class PEPOLARReport(SimpleInterface):
         fa_down_corrected_img = nb.load(self.inputs.down_fa_corrected_image)
         uncorrected_fa = image.math_img('(a+b)/2', a=fa_up_img, b=fa_down_img)
         corrected_fa = image.math_img('(a+b)/2', a=fa_up_corrected_img, b=fa_down_corrected_img)
+
         compose_view(
             plot_fa_reg(
                 corrected_fa,
@@ -1052,6 +1802,7 @@ class PEPOLARReport(SimpleInterface):
                 estimate_brightness=False,
                 label='FA: After',
                 cuts=cuts,
+                crop_offset=crop_offset,
             ),
             plot_fa_reg(
                 uncorrected_fa,
@@ -1060,6 +1811,7 @@ class PEPOLARReport(SimpleInterface):
                 estimate_brightness=False,
                 label='FA: Before',
                 cuts=cuts,
+                crop_offset=crop_offset,
             ),
             out_file=fa_sdc_svg,
         )
@@ -1076,6 +1828,7 @@ def plot_pepolar(
     blip_down_plot_params=None,
     order=('z', 'x', 'y'),
     cuts=None,
+    crop_offset=None,
     estimate_brightness=False,
     label=None,
     blip_down_contour=None,
@@ -1085,14 +1838,13 @@ def plot_pepolar(
     overlay=None,
     overlay_params=None,
 ):
-    """
-    Plot the foreground and background views.
+    """Plot the foreground and background views.
+
     Default order is: axial, coronal, sagittal
 
     Updated version from sdcflows and different from in niworkflows.viz.utils
     so that the contour lines never move. This is accomplished by making an empty
     image in the grid of the segmentation image and using this as the background.
-
     """
     plot_params = plot_params or {}
     blip_down_plot_params = blip_down_plot_params or {}
@@ -1106,7 +1858,9 @@ def plot_pepolar(
             blip_up_img.get_fdata(dtype='float32').reshape(-1), plot_params
         )
 
-    seg_contour_img = image.crop_img(seg_contour_img)
+    seg_contour_img = (
+        seg_contour_img if crop_offset is None else seg_contour_img.slicer[crop_offset]
+    )
     zeros_bg_img = image.new_img_like(
         seg_contour_img, np.zeros(seg_contour_img.shape), copy_header=True
     )
@@ -1123,8 +1877,9 @@ def plot_pepolar(
 
         # Generate nilearn figure
         display = plotting.plot_anat(zeros_bg_img, **plot_params)
-        display.add_overlay(blip_up_img, cmap='gray', **image_plot_params)
-        display.add_contours(seg_contour_img, colors='b', linewidths=0.5)
+        with fixed_field_of_view(display):
+            display.add_overlay(blip_up_img, cmap='gray', **image_plot_params)
+            display.add_contours(seg_contour_img, colors='b', linewidths=0.5)
 
         svg = extract_svg(display, compress=compress)
         display.close()
@@ -1154,8 +1909,10 @@ def plot_pepolar(
 
         # Generate nilearn figure
         display = plotting.plot_anat(zeros_bg_img, **blip_down_plot_params)
-        display.add_overlay(blip_down_img, cmap='gray', **image_blip_down_plot_params)
-        display.add_contours(seg_contour_img, colors='b', linewidths=0.5)
+        with fixed_field_of_view(display):
+            display.add_overlay(blip_down_img, cmap='gray', **image_blip_down_plot_params)
+            display.add_contours(seg_contour_img, colors='b', linewidths=0.5)
+
         svg = extract_svg(display, compress=compress)
         display.close()
 
@@ -1179,25 +1936,27 @@ def plot_fa_reg(
     blip_down_plot_params=None,
     order=('z', 'x', 'y'),
     cuts=None,
+    crop_offset=None,
     estimate_brightness=False,
     label=None,
     compress='auto',
 ):
-    """
-    Plot the foreground and background views.
+    """Plot the foreground and background views.
+
     Default order is: axial, coronal, sagittal
 
     Updated version from sdcflows and different from in niworkflows.viz.utils
     so that the contour lines never move. This is accomplished by making an empty
     image in the grid of the segmentation image and using this as the background.
-
     """
     plot_params = {'vmin': 0.01, 'vmax': 0.85, 'cmap': 'gray'}
     if cuts is None:
         raise NotImplementedError
 
     out_files = []
-    seg_contour_img = image.crop_img(seg_contour_img)
+    seg_contour_img = (
+        seg_contour_img if crop_offset is None else seg_contour_img.slicer[crop_offset]
+    )
     zeros_bg_img = image.new_img_like(
         seg_contour_img, np.zeros(seg_contour_img.shape), copy_header=True
     )
@@ -1214,8 +1973,9 @@ def plot_fa_reg(
 
         # Generate nilearn figure
         display = plotting.plot_anat(zeros_bg_img, **plot_params)
-        display.add_overlay(fa_img, **image_plot_params)
-        # display.add_contours(seg_contour_img, colors='b', linewidths=0.5)
+        with fixed_field_of_view(display):
+            display.add_overlay(fa_img, **image_plot_params)
+            # display.add_contours(seg_contour_img, colors='b', linewidths=0.5)
 
         svg = extract_svg(display, compress=compress)
         display.close()

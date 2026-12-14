@@ -1,6 +1,7 @@
 # emacs: -*- mode: python; py-indent-offset: 4; indent-tabs-mode: nil -*-
 # vi: set ft=python sts=4 ts=4 sw=4 et:
-"""
+"""Phase-difference B0 estimation workflows.
+
 .. _sdc_phasediff :
 
 Phase-difference B0 estimation
@@ -19,21 +20,26 @@ Fieldmap preprocessing workflow for fieldmap data structure
 
 import os
 
-from nipype.interfaces import ants, fsl
+from nipype.interfaces import ants
 from nipype.interfaces import utility as niu
 from nipype.pipeline import engine as pe
 from niworkflows.engine.workflows import LiterateWorkflow as Workflow
 from niworkflows.interfaces.images import IntraModalMerge
-from niworkflows.interfaces.reportlets.masks import BETRPT
+from niworkflows.interfaces.reportlets.masks import SimpleShowMaskRPT
 
 from ... import config
 from ...interfaces import DerivativesDataSink, Phasediff2Fieldmap, Phases2Fieldmap
+from ...interfaces.fmap import MedianFilter
+from ...interfaces.niimath import RomeoUnwrap, SkullStrip
+from ...utils.versions import niimath_version, versioned
+from .unwarp import GRE_SECOND_PASS_DESC
 from .utils import cleanup_edge_pipeline, demean_image, siemens2rads
 
 
 def init_phdiff_wf(phasetype='phasediff', name='phdiff_wf'):
-    """
-    Estimates the fieldmap using a phase-difference image and one or more
+    """Build a workflow that estimates the fieldmap from phase-difference data.
+
+    The fieldmap is estimated using a phase-difference image and one or more
     magnitude images corresponding to two or more :abbr:`GRE (Gradient Echo sequence)`
     acquisitions. The `original code was taken from nipype
     <https://github.com/nipy/nipype/blob/master/nipype/workflows/dmri/fsl/artifacts.py#L514>`_.
@@ -45,23 +51,27 @@ def init_phdiff_wf(phasetype='phasediff', name='phdiff_wf'):
         from qsiprep.workflows.fieldmap.phdiff import init_phdiff_wf
         wf = init_phdiff_wf(omp_nthreads=1)
 
-
-    Outputs::
-
-      outputnode.fmap_ref - The average magnitude image, skull-stripped
-      outputnode.fmap_mask - The brain mask applied to the fieldmap
-      outputnode.fmap - The estimated fieldmap in Hz
-
-
+    Outputs
+    -------
+    fmap_ref
+        The average magnitude image, skull-stripped
+    fmap_mask
+        The brain mask applied to the fieldmap
+    fmap
+        The estimated fieldmap in Hz
     """
     omp_nthreads = config.nipype.omp_nthreads
     workflow = Workflow(name=name)
-    workflow.__desc__ = """\
-A deformation field to correct for susceptibility distortions was estimated
-based on a field map that was co-registered to the BOLD reference,
-using a custom workflow of *fMRIPrep* derived from D. Greve's `epidewarp.fsl`
-[script](http://www.nmr.mgh.harvard.edu/~greve/fbirn/b0/epidewarp.fsl) and
-further improvements of HCP Pipelines [@hcppipelines].
+    second_pass = GRE_SECOND_PASS_DESC if config.workflow.two_pass_sdc else ''
+    niimath = versioned('*niimath*', niimath_version())
+    workflow.__desc__ = f"""
+
+Susceptibility distortion was corrected with a gradient-echo (GRE) field map. The field
+map's magnitude image was rigidly registered to the *b*=0 reference.{second_pass}
+The phase image was unwrapped with the ROMEO algorithm [@romeo] as implemented
+in {niimath} [@niimath], median-filtered, extrapolated beyond the brain mask so
+that the distorted EPI brain is covered, and converted to a field map in Hz
+following the approach of *fMRIPrep* and the HCP Pipelines [@hcppipelines].
 """
 
     # Check for FSL binary
@@ -95,24 +105,20 @@ further improvements of HCP Pipelines [@hcppipelines].
         name='n4',
         n_procs=omp_nthreads,
     )
-    bet = pe.Node(BETRPT(generate_report=True, frac=0.6, mask=True), name='bet')
+    # niimath's surface stripper on the N4-corrected magnitude (replaces FSL BET)
+    skullstrip = pe.Node(SkullStrip(), name='skullstrip')
+    skullstrip_rpt = pe.Node(SimpleShowMaskRPT(), name='skullstrip_rpt')
     ds_report_fmap_mask = pe.Node(
         DerivativesDataSink(datatype='figures', desc='brainmask', suffix='fieldmap'),
         name='ds_report_fmap_mask',
         mem_gb=0.01,
         run_without_submitting=True,
     )
-    # uses mask from bet; outputs a mask
 
-    # dilate = pe.Node(fsl.maths.MathsCommand(
-    #     nan2zeros=True, args='-kernel sphere 5 -dilM'), name='MskDilate')
+    # niimath -romeo performs phase-unwrapping
+    prelude = pe.Node(RomeoUnwrap(), name='prelude')
 
-    # FSL PRELUDE will perform phase-unwrapping
-    prelude = pe.Node(fsl.PRELUDE(), name='prelude')
-
-    denoise = pe.Node(
-        fsl.SpatialFilter(operation='median', kernel_shape='sphere', kernel_size=5), name='denoise'
-    )
+    denoise = pe.Node(MedianFilter(kernel_radius_mm=5), name='denoise')
 
     demean = pe.Node(niu.Function(function=demean_image), name='demean')
 
@@ -155,19 +161,21 @@ The phase difference used for unwarping was calculated using two separate phase 
         (inputnode, magmrg, [('magnitude', 'in_files')]),
         (magmrg, n4, [('out_avg', 'input_image')]),
         (n4, prelude, [('output_image', 'magnitude_file')]),
-        (n4, bet, [('output_image', 'in_file')]),
-        (bet, prelude, [('mask_file', 'mask_file')]),
+        (n4, skullstrip, [('output_image', 'in_file')]),
+        (n4, skullstrip_rpt, [('output_image', 'background_file')]),
+        (skullstrip, skullstrip_rpt, [('mask_file', 'mask_file')]),
+        (skullstrip, prelude, [('mask_file', 'mask_file')]),
         (prelude, denoise, [('unwrapped_phase_file', 'in_file')]),
         (denoise, demean, [('out_file', 'in_file')]),
         (demean, cleanup_wf, [('out', 'inputnode.in_file')]),
-        (bet, cleanup_wf, [('mask_file', 'inputnode.in_mask')]),
+        (skullstrip, cleanup_wf, [('mask_file', 'inputnode.in_mask')]),
         (cleanup_wf, compfmap, [('outputnode.out_file', 'in_file')]),
         (compfmap, outputnode, [('out_file', 'fmap')]),
-        (bet, outputnode, [
+        (skullstrip, outputnode, [
             ('mask_file', 'fmap_mask'),
             ('out_file', 'fmap_ref'),
         ]),
-        (bet, ds_report_fmap_mask, [('out_report', 'in_file')]),
+        (skullstrip_rpt, ds_report_fmap_mask, [('out_report', 'in_file')]),
     ])  # fmt:skip
 
     return workflow
