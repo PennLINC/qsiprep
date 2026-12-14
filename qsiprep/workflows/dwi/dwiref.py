@@ -30,6 +30,7 @@ def init_dwiref_wf(
     t1w_source_file,
     transform='BSplineSyN',
     num_iterations=2,
+    do_biascorr=True,
     name='dwiref_wf',
 ):
     """Create an unbiased dwiref for a subject.
@@ -56,6 +57,9 @@ def init_dwiref_wf(
         be run.
     num_iterations : int, optional
         Number of template-building iterations. Default: 2.
+    do_biascorr : bool, optional
+        N4-correct the dwiref before it is registered to the anatomical.
+        Default: True.
     name : str, optional
         Name of workflow (default: ``dwiref_wf``)
 
@@ -150,7 +154,13 @@ def init_dwiref_wf(
         )
 
     _connect_template_coregistration(
-        workflow, inputnode, outputnode, template_node, template_field, t1w_source_file
+        workflow,
+        inputnode,
+        outputnode,
+        template_node,
+        template_field,
+        t1w_source_file,
+        do_biascorr,
     )
 
     return workflow
@@ -295,13 +305,14 @@ def _init_template_construction(
 
 
 def _connect_template_coregistration(
-    workflow, inputnode, outputnode, template_node, template_field, t1w_source_file
+    workflow, inputnode, outputnode, template_node, template_field, t1w_source_file, do_biascorr
 ):
     """Register the template to the anatomical once and derive its ACPC products."""
     # calculate dwi registration to T1w
     b0_coreg_wf = init_b0_to_anat_registration_wf(
         write_report=True,
         transform_type=DWI2ANAT_DOF_TO_TRANSFORM[config.workflow.dwi2anat_dof],
+        do_biascorr=do_biascorr,
     )
     workflow.connect([
         (inputnode, b0_coreg_wf, [

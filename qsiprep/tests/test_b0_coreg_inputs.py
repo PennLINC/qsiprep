@@ -8,12 +8,21 @@ from qsiprep import config
 from qsiprep.tests.test_workflows_native import SRC, _cfg, _rpe_unit, _StubLayout
 
 
-def _coreg_wf(masked=True, name='b0_coreg_inputs', transform_type='Rigid'):
+def _coreg_wf(masked=True, name='b0_coreg_inputs', transform_type='Rigid', do_biascorr=True):
     from qsiprep.workflows.dwi.registration import init_b0_to_anat_registration_wf
 
     config.nipype.omp_nthreads = 1
     config.execution.sloppy = False
-    return init_b0_to_anat_registration_wf(masked=masked, name=name, transform_type=transform_type)
+    return init_b0_to_anat_registration_wf(
+        masked=masked, name=name, transform_type=transform_type, do_biascorr=do_biascorr
+    )
+
+
+N4_NODES = {'clip_b0', 'n4_b0', 'unbias_b0'}
+
+
+def _top_level(wf):
+    return {name.split('.')[0] for name in wf.list_node_names()}
 
 
 def _edge(wf, source, target):
@@ -114,18 +123,29 @@ def test_the_boilerplate_describes_how_the_images_were_prepared():
     assert 'restricted to the *b*=0 brain mask dilated by 5 mm' in text
 
 
+def test_without_biascorr_the_b0_is_registered_uncorrected():
+    """Test that ``do_biascorr=False`` (``--dwi-biascorrect``) drops only the b=0 N4."""
+    wf = _coreg_wf(name='coreg_no_n4', do_biascorr=False)
+    assert not _top_level(wf) & N4_NODES
+    assert _sources(wf, 'b0_to_anat', 'moving_image') == {('inputnode', 'ref_b0_brain')}
+    assert _edge(wf, 'inputnode', 'rotation_search_wf') == [
+        ('ref_b0_brain', 'inputnode.moving_image')
+    ]
+    # The masks and the fixed image are unchanged
+    assert _sources(wf, 'b0_to_anat', 'moving_image_masks') == {('grow_b0_mask', 'out_file')}
+    assert _sources(wf, 'b0_to_anat', 'fixed_image') == {('t1_brain_n4', 'output_product_image')}
+
+    text = wf.__desc__
+    assert '[@n4]' not in text
+    assert '[@synthstrip]' in text
+    assert 'without correction for intensity non-uniformity' in text
+    assert 'restricted to the *b*=0 brain mask dilated by 5 mm' in text
+
+
 def test_the_unmasked_registration_keeps_its_inputs():
     """Test that ``masked=False`` registers ``ref_b0_brain`` to ``t1_brain`` as before."""
     wf = _coreg_wf(masked=False, name='coreg_unmasked')
-    top_level = {name.split('.')[0] for name in wf.list_node_names()}
-    assert not top_level & {
-        'b0_mask_wf',
-        'clip_b0',
-        'n4_b0',
-        'unbias_b0',
-        't1_brain_n4',
-        'grow_b0_mask',
-    }
+    assert not _top_level(wf) & (N4_NODES | {'b0_mask_wf', 't1_brain_n4', 'grow_b0_mask'})
     assert sorted(_edge(wf, 'inputnode', 'b0_to_anat')) == [
         ('ref_b0_brain', 'moving_image'),
         ('t1_brain', 'fixed_image'),
@@ -161,7 +181,10 @@ def test_masks_grow_by_the_same_distance_in_every_direction(tmp_path, monkeypatc
     assert not grown[10, 10, 9]
 
 
-def test_the_per_group_coregistration_gets_the_bias_corrected_anatomical(tmp_path, monkeypatch):
+@pytest.mark.parametrize('do_biascorr', [True, False])
+def test_the_per_group_coregistration_gets_the_bias_corrected_anatomical(
+    tmp_path, monkeypatch, do_biascorr
+):
     monkeypatch.setenv('FSLDIR', '/tmp/fakefsl')
     cfg = _cfg(hmc_method='eddy', sdc_method='topup', layout=_StubLayout())
     cfg.workflow.anat_modality = 't1w'
@@ -170,17 +193,24 @@ def test_the_per_group_coregistration_gets_the_bias_corrected_anatomical(tmp_pat
     from qsiprep.workflows.dwi.base import init_dwi_preproc_wf
 
     wf = init_dwi_preproc_wf(
-        _rpe_unit(tmp_path), t2w_sdc=False, output_prefix='sub-01', source_file=SRC
+        _rpe_unit(tmp_path),
+        t2w_sdc=False,
+        output_prefix='sub-01',
+        source_file=SRC,
+        do_biascorr=do_biascorr,
     )
     fields = dict(_edge(wf, 'inputnode', 'b0_anat_coreg'))
     assert fields['t1_preproc'] == 'inputnode.t1_preproc'
     assert fields['t1_mask'] == 'inputnode.t1_mask'
     assert 't1_brain' not in fields
-    assert wf.get_node('b0_anat_coreg.n4_b0') is not None
+    assert (wf.get_node('b0_anat_coreg.n4_b0') is not None) is do_biascorr
 
 
+@pytest.mark.parametrize('do_biascorr', [True, False])
 @pytest.mark.parametrize('inputs_list', [['group_a'], ['group_a', 'group_b']])
-def test_the_subject_dwiref_coregistration_gets_the_bias_corrected_anatomical(inputs_list):
+def test_the_subject_dwiref_coregistration_gets_the_bias_corrected_anatomical(
+    inputs_list, do_biascorr
+):
     from qsiprep.workflows.dwi.dwiref import init_dwiref_wf
 
     config.nipype.omp_nthreads = 1
@@ -190,12 +220,14 @@ def test_the_subject_dwiref_coregistration_gets_the_bias_corrected_anatomical(in
         inputs_list=inputs_list,
         t1w_source_file='/data/sub-01_T1w.nii.gz',
         transform='Rigid',
+        do_biascorr=do_biascorr,
         name=f'dwiref_coreg_inputs_{len(inputs_list)}',
     )
     fields = dict(_edge(wf, 'inputnode', 'b0_anat_coreg'))
     assert fields['t1_preproc'] == 'inputnode.t1_preproc'
     assert fields['t1_mask'] == 'inputnode.t1_mask'
     assert 't1_brain' not in fields
+    assert (wf.get_node('b0_anat_coreg.n4_b0') is not None) is do_biascorr
 
 
 def test_synb0_keeps_the_unmasked_alignment_of_the_distorted_b0(monkeypatch):
@@ -209,3 +241,73 @@ def test_synb0_keeps_the_unmasked_alignment_of_the_distorted_b0(monkeypatch):
     edge = _edge(wf, 'inputnode', 'distorted_b0_coreg_wf')
     assert ('b0_ref_brain', 'inputnode.ref_b0_brain') in edge
     assert ('t1_brain', 'inputnode.t1_brain') in edge
+
+
+@pytest.fixture
+def reset_execution_config():
+    """Drop the execution state parse_args leaves on the config singleton."""
+
+    def reset():
+        config.execution._layout = None
+        config.execution.bids_database_dir = None
+        config.execution.session_label = None
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.mark.usefixtures('reset_execution_config')
+@pytest.mark.parametrize(
+    ('norm_acqs', 'expected'),
+    [
+        # A mixed set N4s the subject template (cf. dwi_biascorrect_enabled)
+        ({'a'}, {'dwi_preproc_acq_b_wf', 'dwiref_wf'}),
+        ({'a', 'b'}, set()),
+    ],
+)
+def test_dwi_biascorrect_auto_decides_each_b0_n4(tmp_path, norm_acqs, expected):
+    """Test that ``--dwi-biascorrect auto`` reaches each output's and the dwiref's N4."""
+    from qsiprep.tests.test_dwi_output_spaces import _subject_wf
+    from qsiprep.tests.test_multires_merge_integration import N_VOLUMES, _shelled_gradients
+    from qsiprep.tests.utils import build_test_dataset
+
+    norm = ['ORIGINAL', 'PRIMARY', 'DIFFUSION', 'NONE', 'ND', 'NORM']
+    skeleton = {
+        '01': [
+            {
+                'anat': [{'suffix': 'T1w', 'metadata': {'EchoTime': 1}}],
+                'dwi': [
+                    {
+                        'acq': acq,
+                        'dir': direction,
+                        'suffix': 'dwi',
+                        'metadata': {
+                            'MultipartID': acq,
+                            'PhaseEncodingDirection': polarity,
+                            'TotalReadoutTime': readout,
+                            **({'ImageType': norm} if acq in norm_acqs else {}),
+                        },
+                    }
+                    for acq, readout in (('a', 0.05), ('b', 0.07))
+                    for direction, polarity in (('AP', 'j-'), ('PA', 'j'))
+                ],
+            }
+        ],
+    }
+    dataset = build_test_dataset(
+        tmp_path / 'bids', skeleton, extra_files=_shelled_gradients(), n_volumes=N_VOLUMES
+    )
+    wf = _subject_wf(
+        tmp_path,
+        '--dwi-biascorrect',
+        'auto',
+        '--dwiref-definition',
+        'subject',
+        dataset=dataset,
+    )
+    names = wf.list_node_names()
+    coregs = {name.split('.')[0] for name in names if name.endswith('.b0_anat_coreg.b0_to_anat')}
+    assert coregs == {'dwi_preproc_acq_a_wf', 'dwi_preproc_acq_b_wf', 'dwiref_wf'}
+    n4 = {name.split('.')[0] for name in names if name.endswith('.b0_anat_coreg.n4_b0')}
+    assert n4 == expected

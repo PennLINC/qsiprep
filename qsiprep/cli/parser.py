@@ -717,7 +717,9 @@ def _build_parser(**kwargs):
             'as bias correction may introduce artifacts on normalized data. '
             '"auto" skips it when the ImageType or ImageTypeText metadata of every DWI '
             'contains "NORM", which is how Siemens and others flag '
-            'console-applied normalization.'
+            'console-applied normalization. '
+            'The same decision governs N4 on the b=0 reference before it is '
+            'registered to the anatomical.'
         ),
     )
     g_dwi.add_argument(

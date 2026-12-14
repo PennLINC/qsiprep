@@ -76,7 +76,8 @@ def init_dwi_preproc_wf(
         The file name template used for derivatives
     do_biascorr : bool, optional
         Whether bias correction is applied to the DWI data; used for the methods
-        boilerplate and provenance. Default is True.
+        boilerplate and provenance, and to N4-correct the b=0 reference before
+        it is registered to the anatomical. Default is True.
     denoising_desc : str, optional
         Methods boilerplate for the denoising of the member series, which runs
         outside this workflow (see
@@ -386,6 +387,7 @@ def init_dwi_preproc_wf(
         b0_coreg_wf = init_b0_to_anat_registration_wf(
             write_report=True,
             transform_type=DWI2ANAT_DOF_TO_TRANSFORM[config.workflow.dwi2anat_dof],
+            do_biascorr=do_biascorr,
         )
         anat_to_coreg = [
             ('t1_preproc', 'inputnode.t1_preproc'),

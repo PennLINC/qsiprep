@@ -45,9 +45,12 @@ The reference is registered to the skull-stripped anatomical reference with
 ``--dwi2anat-dof 12``. Its result is the ``desc-coreg`` transform.
 
 The *b*=0 reference is first corrected with N4, its field fitted inside the
-reference's own SynthStrip brain mask after clipping the intensity tails. The
-anatomical side is the bias-corrected anatomical reference cut to its brain
-mask, and the metric is restricted to the *b*=0 brain mask grown by 5 mm.
+reference's own SynthStrip brain mask after clipping the intensity tails.
+This correction follows ``--dwi-biascorrect``: it is skipped when bias
+correction is skipped for the series (for a subject-level dwiref, when it is
+skipped for every series). The anatomical side is the bias-corrected
+anatomical reference cut to its brain mask, and the metric is restricted to
+the *b*=0 brain mask grown by 5 mm.
 
 The registration is initialized by a global rotation search with
 ``antsAI``. A mutual-information registration reliably recovers rotations

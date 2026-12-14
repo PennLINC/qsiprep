@@ -603,6 +603,9 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             t1w_source_file=anat_source_file,
             transform=config.workflow.dwiref_construction_transform,
             num_iterations=config.workflow.dwiref_construction_iters,
+            # The template averages every output's b=0: skip N4 only if every output does,
+            # as dwi_biascorrect_enabled does for a mixed set
+            do_biascorr=any(biascorr_by_output.values()),
             name='dwiref_wf',
         )
         workflow.connect([

@@ -225,7 +225,11 @@ def init_structural_to_b0_alignment_wf(name='structural_to_b0_alignment_wf', mas
 
 
 def init_b0_to_anat_registration_wf(
-    write_report=True, transform_type='Rigid', masked=True, name='b0_anat_coreg'
+    write_report=True,
+    transform_type='Rigid',
+    masked=True,
+    do_biascorr=True,
+    name='b0_anat_coreg',
 ):
     """Build a workflow that registers a reference b0 image to T1 space.
 
@@ -253,6 +257,9 @@ def init_b0_to_anat_registration_wf(
         N4-correct the b=0, register it to ``t1_preproc`` cut to ``t1_mask``,
         and restrict the metric to the b=0 brain mask (#979). False registers
         ``ref_b0_brain`` to ``t1_brain`` without a mask. Default: True.
+    do_biascorr : bool, optional
+        With ``masked``, N4-correct the b=0; the ``--dwi-biascorrect`` decision
+        for the DWIs it references. Default: True.
     name : str, optional
         Name of workflow (default: ``b0_anat_coreg``)
 
@@ -318,7 +325,7 @@ def init_b0_to_anat_registration_wf(
         'that large differences in head orientation between the DWI and anatomical scans '
         'were recovered. '
     )
-    if masked:
+    if masked and do_biascorr:
         workflow.__desc__ += (
             'The *b*=0 reference was first corrected for intensity non-uniformity with '
             '`N4BiasFieldCorrection` [@n4], with the field estimated from the *b*=0 with its '
@@ -326,6 +333,13 @@ def init_b0_to_anat_registration_wf(
             '[@synthstrip]. It was registered to the bias-corrected anatomical reference cut '
             'to its brain mask, with the similarity metric restricted to the *b*=0 brain mask '
             f'dilated by {COREG_MASK_MARGIN_MM:g} mm. '
+        )
+    elif masked:
+        workflow.__desc__ += (
+            'A brain mask of the *b*=0 reference was computed with SynthStrip [@synthstrip]. '
+            'The *b*=0 reference, was registered to the bias-corrected anatomical reference '
+            'cut to its brain mask, with the similarity metric restricted to the *b*=0 brain '
+            f'mask dilated by {COREG_MASK_MARGIN_MM:g} mm. '
         )
 
     # Defines a coregistration operation
@@ -357,7 +371,7 @@ def init_b0_to_anat_registration_wf(
     rotation_search_wf = init_rotation_search_wf(transform='Rigid')
 
     if masked:
-        fixed, moving = _connect_coreg_inputs(workflow, inputnode, b0_to_anat)
+        fixed, moving = _connect_coreg_inputs(workflow, inputnode, b0_to_anat, do_biascorr)
     else:
         fixed, moving = (inputnode, 't1_brain'), (inputnode, 'ref_b0_brain')
 
@@ -398,15 +412,40 @@ def init_b0_to_anat_registration_wf(
     return workflow
 
 
-def _connect_coreg_inputs(workflow, inputnode, registration):
+def _connect_coreg_inputs(workflow, inputnode, registration, do_biascorr):
     """Wire the masked registration's inputs; return its fixed and moving (node, field)."""
     # Deferred: anatomical.volume imports this module
     from ..anatomical import init_synthstrip_wf
 
-    omp_nthreads = config.nipype.omp_nthreads
-
     # Not b0_template_mask: it can predate SDC, and the subject template has none
     b0_mask_wf = init_synthstrip_wf(do_padding=True, name='b0_mask_wf')
+    # Not t1_brain: with a single T1w it is cut before N4
+    t1_brain_n4 = pe.Node(
+        ants.MultiplyImages(dimension=3, output_product_image='t1_brain_n4.nii.gz'),
+        name='t1_brain_n4',
+    )
+    fixed = (t1_brain_n4, 'output_product_image')
+    if not do_biascorr:
+        return fixed, (inputnode, 'ref_b0_brain')
+
+    grow_b0_mask = pe.Node(
+        niu.Function(function=_grow_mask_mm, output_names=['out_file']),
+        name='grow_b0_mask',
+    )
+    grow_b0_mask.inputs.margin_mm = COREG_MASK_MARGIN_MM
+
+    workflow.connect([
+        (inputnode, b0_mask_wf, [('ref_b0_brain', 'inputnode.original_image')]),
+        (b0_mask_wf, grow_b0_mask, [('outputnode.brain_mask', 'in_file')]),
+        (inputnode, t1_brain_n4, [
+            ('t1_preproc', 'first_input'),
+            ('t1_mask', 'second_input'),
+        ]),
+        # No T1w mask: with one, the coarse levels can leave the b=0 about 1 cm low (#979)
+        (grow_b0_mask, registration, [('out_file', 'moving_image_masks')]),
+    ])  # fmt:skip
+
+    omp_nthreads = config.nipype.omp_nthreads
     # As in the anatomical N4, the field is fitted on the clipped image (negative voxels
     # flatten it) and divides the original. A weight, not a mask: N4 leaves the voxels
     # outside a mask uncorrected
@@ -432,33 +471,14 @@ def _connect_coreg_inputs(workflow, inputnode, registration):
     unbias_b0 = pe.Node(
         ImageMath(dimension=3, operation='/', out_file='b0_n4.nii.gz'), name='unbias_b0'
     )
-    # Not t1_brain: with a single T1w it is cut before N4
-    t1_brain_n4 = pe.Node(
-        ants.MultiplyImages(dimension=3, output_product_image='t1_brain_n4.nii.gz'),
-        name='t1_brain_n4',
-    )
-    grow_b0_mask = pe.Node(
-        niu.Function(function=_grow_mask_mm, output_names=['out_file']),
-        name='grow_b0_mask',
-    )
-    grow_b0_mask.inputs.margin_mm = COREG_MASK_MARGIN_MM
-
     workflow.connect([
-        (inputnode, b0_mask_wf, [('ref_b0_brain', 'inputnode.original_image')]),
         (inputnode, clip_b0, [('ref_b0_brain', 'in_file')]),
         (clip_b0, n4_b0, [('out_file', 'input_image')]),
         (b0_mask_wf, n4_b0, [('outputnode.brain_mask', 'weight_image')]),
         (inputnode, unbias_b0, [('ref_b0_brain', 'in_file')]),
         (n4_b0, unbias_b0, [('bias_image', 'secondary_file')]),
-        (b0_mask_wf, grow_b0_mask, [('outputnode.brain_mask', 'in_file')]),
-        (inputnode, t1_brain_n4, [
-            ('t1_preproc', 'first_input'),
-            ('t1_mask', 'second_input'),
-        ]),
-        # No T1w mask: with one, the coarse levels can leave the b=0 about 1 cm low (#979)
-        (grow_b0_mask, registration, [('out_file', 'moving_image_masks')]),
     ])  # fmt:skip
-    return (t1_brain_n4, 'output_product_image'), (unbias_b0, 'out_file')
+    return fixed, (unbias_b0, 'out_file')
 
 
 def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):

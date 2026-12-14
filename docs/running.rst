@@ -245,7 +245,9 @@ Fourier sampling and 7/8 or 6/8 partial Fourier along the ``j`` axis, and
 stops with an error for any other partial Fourier acquisition.
 ``--dwi-biascorrect auto`` skips bias correction when every DWI's
 ``ImageType`` contains ``NORM``, and ``none`` skips it always. We recommend
-``none`` for prescan-normalized data. ``--no-b0-harmonization`` skips the
+``none`` for prescan-normalized data. The same decision governs the N4
+correction of the *b*=0 reference before it is registered to the anatomical
+(:ref:`b0_reg`). ``--no-b0-harmonization`` skips the
 rescaling that matches b=0 intensities across series. ``--b0-threshold``
 (default 100) is the b-value below which a volume counts as b=0.
 
