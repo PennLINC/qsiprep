@@ -65,9 +65,10 @@ def test_the_moving_image_is_the_b0_divided_by_a_field_fitted_in_its_mask():
     assert wf.get_node('unbias_b0').inputs.operation == '/'
 
 
-def test_the_fixed_image_is_the_bias_corrected_anatomical_cut_to_its_mask():
+@pytest.mark.parametrize('do_biascorr', [True, False])
+def test_the_fixed_image_is_the_bias_corrected_anatomical_cut_to_its_mask(do_biascorr):
     """Test that the fixed image is ``t1_preproc`` masked, not ``t1_brain``."""
-    wf = _coreg_wf(name='coreg_fixed')
+    wf = _coreg_wf(name=f'coreg_fixed_{do_biascorr}', do_biascorr=do_biascorr)
     assert _sources(wf, 'b0_to_anat', 'fixed_image') == {('t1_brain_n4', 'output_product_image')}
     assert sorted(_edge(wf, 'inputnode', 't1_brain_n4')) == [
         ('t1_mask', 'second_input'),
@@ -132,13 +133,16 @@ def test_without_biascorr_the_b0_is_registered_uncorrected():
         ('ref_b0_brain', 'inputnode.moving_image')
     ]
     # The masks and the fixed image are unchanged
+    assert _edge(wf, 'inputnode', 'b0_mask_wf') == [('ref_b0_brain', 'inputnode.original_image')]
+    assert _edge(wf, 'b0_mask_wf', 'grow_b0_mask') == [('outputnode.brain_mask', 'in_file')]
     assert _sources(wf, 'b0_to_anat', 'moving_image_masks') == {('grow_b0_mask', 'out_file')}
     assert _sources(wf, 'b0_to_anat', 'fixed_image') == {('t1_brain_n4', 'output_product_image')}
 
     text = wf.__desc__
     assert '[@n4]' not in text
     assert '[@synthstrip]' in text
-    assert 'without correction for intensity non-uniformity' in text
+    assert 'N4BiasFieldCorrection' not in text
+    assert 'The *b*=0 reference was registered to the bias-corrected anatomical' in text
     assert 'restricted to the *b*=0 brain mask dilated by 5 mm' in text
 
 

@@ -337,7 +337,7 @@ def init_b0_to_anat_registration_wf(
     elif masked:
         workflow.__desc__ += (
             'A brain mask of the *b*=0 reference was computed with SynthStrip [@synthstrip]. '
-            'The *b*=0 reference, was registered to the bias-corrected anatomical reference '
+            'The *b*=0 reference was registered to the bias-corrected anatomical reference '
             'cut to its brain mask, with the similarity metric restricted to the *b*=0 brain '
             f'mask dilated by {COREG_MASK_MARGIN_MM:g} mm. '
         )
@@ -424,10 +424,6 @@ def _connect_coreg_inputs(workflow, inputnode, registration, do_biascorr):
         ants.MultiplyImages(dimension=3, output_product_image='t1_brain_n4.nii.gz'),
         name='t1_brain_n4',
     )
-    fixed = (t1_brain_n4, 'output_product_image')
-    if not do_biascorr:
-        return fixed, (inputnode, 'ref_b0_brain')
-
     grow_b0_mask = pe.Node(
         niu.Function(function=_grow_mask_mm, output_names=['out_file']),
         name='grow_b0_mask',
@@ -444,6 +440,11 @@ def _connect_coreg_inputs(workflow, inputnode, registration, do_biascorr):
         # No T1w mask: with one, the coarse levels can leave the b=0 about 1 cm low (#979)
         (grow_b0_mask, registration, [('out_file', 'moving_image_masks')]),
     ])  # fmt:skip
+    fixed = (t1_brain_n4, 'output_product_image')
+
+    # Only the b=0 N4 follows --dwi-biascorrect; the masks and fixed image do not
+    if not do_biascorr:
+        return fixed, (inputnode, 'ref_b0_brain')
 
     omp_nthreads = config.nipype.omp_nthreads
     # As in the anatomical N4, the field is fitted on the clipped image (negative voxels
