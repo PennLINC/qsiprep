@@ -211,15 +211,10 @@ class _MaskWithinDWIFieldOfViewInputSpec(BaseInterfaceInputSpec):
         mandatory=True,
         desc='b=0 image on the same grid as in_mask, used to constrain the mask',
     )
-    relative_threshold = traits.Range(
-        low=0.0,
-        high=1.0,
-        value=0.01,
+    b0_threshold = traits.Float(
+        1e-6,
         usedefault=True,
-        desc=(
-            'fraction of the median positive b=0 intensity inside in_mask that a voxel '
-            'must exceed to stay in the mask'
-        ),
+        desc='b=0 intensity that a voxel must exceed to stay in the mask',
     )
 
 
@@ -233,8 +228,8 @@ class MaskWithinDWIFieldOfView(SimpleInterface):
     SynthStrip runs on a padded image and can predict brain beyond the edge of the
     acquired field of view, so its mask can include voxels where the b=0 image is zero.
     This keeps only mask voxels whose b=0 value is finite and greater than
-    ``relative_threshold`` times the median positive b=0 value inside the mask.
-    A 4D ``b0_image`` is averaged over volumes first, ignoring NaNs.
+    ``b0_threshold``. A 4D ``b0_image`` is averaged over volumes first, ignoring NaNs.
+    The two images must share a voxel grid (qsiplan's ``'match'``).
     """
 
     input_spec = _MaskWithinDWIFieldOfViewInputSpec
@@ -244,6 +239,12 @@ class MaskWithinDWIFieldOfView(SimpleInterface):
         mask_img = nb.load(self.inputs.in_mask)
         b0_img = nb.load(self.inputs.b0_image)
 
+        relation = _grid_info(mask_img).compare(_grid_info(b0_img))
+        if relation != 'match':
+            raise ValueError(
+                f'b0_image is not on the same voxel grid as in_mask (relation: {relation})'
+            )
+
         mask_data = np.asanyarray(mask_img.dataobj) > 0
         b0_data = np.asanyarray(b0_img.dataobj, dtype=np.float32)
         if b0_data.ndim == 4:
@@ -251,18 +252,10 @@ class MaskWithinDWIFieldOfView(SimpleInterface):
                 warnings.simplefilter('ignore', RuntimeWarning)
                 b0_data = np.nanmean(b0_data, axis=3)
 
-        if b0_data.shape != mask_data.shape:
-            raise ValueError(
-                f'b0_image shape {b0_data.shape} does not match in_mask shape {mask_data.shape}'
-            )
-
-        finite = np.isfinite(b0_data)
-        positive_in_mask = b0_data[mask_data & finite & (b0_data > 0)]
-        threshold = 0.0
-        if positive_in_mask.size:
-            threshold = self.inputs.relative_threshold * float(np.median(positive_in_mask))
-
-        refined_mask = (mask_data & finite & (b0_data > threshold)).astype(np.uint8)
+        threshold = self.inputs.b0_threshold
+        refined_mask = (mask_data & np.isfinite(b0_data) & (b0_data > threshold)).astype(
+            np.uint8,
+        )
         removed_voxels = int(mask_data.sum() - refined_mask.sum())
         if removed_voxels:
             LOGGER.info(

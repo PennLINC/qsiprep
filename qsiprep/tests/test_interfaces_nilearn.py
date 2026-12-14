@@ -167,13 +167,13 @@ def test_mask_within_fov_removes_voxels_without_b0_signal(tmp_path):
     np.testing.assert_array_equal(refined[:, :, 1:], mask[:, :, 1:])
 
 
-def test_mask_within_fov_removes_interpolation_residue(tmp_path):
-    """Test that tiny positive b=0 values are removed but low real signal is kept."""
+def test_mask_within_fov_applies_the_b0_threshold(tmp_path):
+    """Test that voxels at or below b0_threshold are removed and low signal is kept."""
     mask = np.zeros((4, 4, 4), dtype=bool)
     mask[1:3, 1:3, 1:3] = True
     b0 = np.full((4, 4, 4), 1000.0)
-    b0[1, 1, 1] = 0.5  # residue from interpolation at the field-of-view edge
-    b0[2, 2, 2] = 50.0  # low signal (5% of the median) that must be kept
+    b0[1, 1, 1] = 1e-7  # below the default 1e-6
+    b0[2, 2, 2] = 0.5  # low, but above the default
 
     refined = _refine(tmp_path, mask, b0)
 
@@ -181,9 +181,11 @@ def test_mask_within_fov_removes_interpolation_residue(tmp_path):
     assert refined[2, 2, 2] == 1
     assert refined.sum() == mask.sum() - 1
 
-    # A zero relative threshold removes only non-positive voxels
-    refined = _refine(tmp_path, mask, b0, relative_threshold=0.0)
-    np.testing.assert_array_equal(refined, mask)
+    refined = _refine(tmp_path, mask, b0, b0_threshold=1.0)
+
+    assert refined[1, 1, 1] == 0
+    assert refined[2, 2, 2] == 0
+    assert refined.sum() == mask.sum() - 2
 
 
 def test_mask_within_fov_removes_nonfinite_and_negative_b0(tmp_path):
@@ -216,16 +218,53 @@ def test_mask_within_fov_averages_4d_b0(tmp_path):
     assert refined[0, 0, 1] == 0
 
 
-def test_mask_within_fov_rejects_a_different_grid(tmp_path):
-    """Test that a b=0 image on a different grid from the mask is an error."""
+@pytest.mark.parametrize(
+    ('shape', 'affine'),
+    [
+        ((4, 4, 4), np.eye(4)),  # different shape
+        (
+            (3, 3, 3),
+            np.array(
+                [
+                    [1.0, 0.0, 0.0, 2.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            ),
+        ),  # shifted origin
+        ((3, 3, 3), np.diag([2.0, 2.0, 2.0, 1.0])),  # different voxel size
+    ],
+)
+def test_mask_within_fov_rejects_a_different_grid(tmp_path, shape, affine):
+    """Test that a b=0 image on a different voxel grid from the mask is an error.
+
+    Same-shaped images with different affines would otherwise be intersected
+    voxel for voxel at different physical locations.
+    """
     mask_file, _ = _write_mask_and_b0(tmp_path, np.ones((3, 3, 3)), np.ones((3, 3, 3)))
     b0_file = tmp_path / 'b0_other.nii.gz'
-    nb.Nifti1Image(np.ones((4, 4, 4), dtype=np.float32), np.eye(4)).to_filename(b0_file)
+    nb.Nifti1Image(np.ones(shape, dtype=np.float32), affine).to_filename(b0_file)
 
-    with pytest.raises(ValueError, match='does not match'):
+    with pytest.raises(ValueError, match='same voxel grid'):
         MaskWithinDWIFieldOfView(in_mask=mask_file, b0_image=str(b0_file)).run(
             cwd=str(tmp_path),
         )
+
+
+def test_mask_within_fov_accepts_affine_round_off(tmp_path):
+    """Test that float round-off in the affine, as ANTs writes it, is not a mismatch."""
+    mask_file, _ = _write_mask_and_b0(tmp_path, np.ones((3, 3, 3)), np.ones((3, 3, 3)))
+    affine = np.eye(4)
+    affine[0, 3] += 1e-5
+    b0_file = tmp_path / 'b0_roundoff.nii.gz'
+    nb.Nifti1Image(np.full((3, 3, 3), 100.0, dtype=np.float32), affine).to_filename(b0_file)
+
+    result = MaskWithinDWIFieldOfView(in_mask=mask_file, b0_image=str(b0_file)).run(
+        cwd=str(tmp_path),
+    )
+
+    assert np.asanyarray(nb.load(result.outputs.out_mask).dataobj).all()
 
 
 def test_dwi_reference_mask_comes_from_fov_refinement():

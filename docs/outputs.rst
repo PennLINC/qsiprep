@@ -142,9 +142,8 @@ output with ``space-distortiongroup`` or ``space-subject``, the level
 The ``.bval``/``.bvec`` pair is read correctly by FSL, DSI Studio and DIPY
 but not by MRtrix3, which mis-reads FSL-style vectors; use the ``.b`` file
 there (``mrconvert -grad *_dwi.b``). The brain mask is generous on purpose,
-but it never extends past the acquired field of view: voxels whose mean b=0
-intensity is at or below 1% of the median inside the SynthStrip mask are
-removed from it.
+but it never extends past the acquired field of view: voxels where the mean
+b=0 image has no signal are removed from it.
 
 The sidecar ``desc-preproc_dwi.json`` records how the output was made: the
 source series and their grouping, the fieldmap and method that corrected
