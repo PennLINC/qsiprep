@@ -1079,6 +1079,8 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 ('outputnode.cnr_map', 'inputnode.cnr_map'),
                 ('outputnode.bval_files', 'inputnode.bval_files'),
                 ('outputnode.bvec_files', 'inputnode.bvec_files'),
+                ('outputnode.acquired_bvec_file', 'inputnode.acquired_bvec_file'),
+                ('outputnode.original_files', 'inputnode.original_files'),
                 ('outputnode.b0_ref_image', 'inputnode.b0_ref_image'),
                 ('outputnode.dwi_mask', 'inputnode.dwi_mask'),
                 ('outputnode.b0_indices', 'inputnode.b0_indices'),
@@ -1219,6 +1221,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             bval_name = f'inputnode.{output_wfname}_bval'
             bvec_name = f'inputnode.{output_wfname}_bvec'
             original_bvec_name = f'inputnode.{output_wfname}_original_bvec'
+            acquired_bvec_name = f'inputnode.{output_wfname}_acquired_bvec'
             original_bids_name = f'inputnode.{output_wfname}_original_image'
             raw_concatenated_image_name = f'inputnode.{output_wfname}_raw_concatenated_image'
             confounds_name = f'inputnode.{output_wfname}_confounds'
@@ -1250,6 +1253,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 (dwi_preproc_wf, final_merge_wf, [
                     ('outputnode.raw_concatenated', raw_concatenated_image_name),
                     ('outputnode.original_bvecs', original_bvec_name),
+                    ('outputnode.acquired_bvec_file', acquired_bvec_name),
                     ('outputnode.original_files', original_bids_name),
                     ('outputnode.carpetplot_data', carpetplot_name),
                     ('outputnode.confounds', confounds_name),

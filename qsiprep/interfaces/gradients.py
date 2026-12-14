@@ -960,6 +960,84 @@ def concatenate_bvals(bval_list, out_file):
     return final_bvals
 
 
+def voxel_bvecs_to_lps_world(bvecs, affine):
+    """Express b-vectors given along an image's voxel axes in the LPS+ world frame.
+
+    QSIPrep keeps b-vectors along the voxel axes of the image they belong to
+    (:class:`~qsiprep.interfaces.images.ConformDwi` flips and permutes them with
+    the axes). The HMC backends write their per-volume b-vectors in the LPS+
+    world frame (``split_bvals_bvecs`` with ``deoblique=True``), which removes the
+    image's orientation and obliquity. This applies the same conversion without
+    MRtrix3: the rotation part of ``affine`` (its polar factor, so voxel sizes
+    and shears drop out) takes the vectors to RAS+ world, and flipping x and y
+    takes them to LPS+. Nonzero vectors come out with unit length, as MRtrix3
+    writes them.
+
+    Parameters
+    ----------
+    bvecs : (N, 3) array
+        One b-vector per volume, along the image's voxel axes.
+    affine : (4, 4) array
+        The image's voxel-to-world (RAS+) affine.
+
+    Returns
+    -------
+    (N, 3) array
+        The b-vectors in the LPS+ world frame.
+    """
+    left, _, right = np.linalg.svd(np.asarray(affine, dtype=float)[:3, :3])
+    ras = np.asarray(bvecs, dtype=float) @ (left @ right).T
+    norms = np.linalg.norm(ras, axis=1, keepdims=True)
+    ras = np.divide(ras, norms, out=np.zeros_like(ras), where=norms > 0)
+    return ras * np.array([-1.0, -1.0, 1.0])
+
+
+class _BVecsToLPSWorldInputSpec(BaseInterfaceInputSpec):
+    dwi_file = File(
+        exists=True,
+        mandatory=True,
+        desc='the image whose voxel axes the b-vectors are given along',
+    )
+    bvec_file = File(
+        exists=True,
+        mandatory=True,
+        desc='FSL-layout bvec file (3 rows), along the voxel axes of dwi_file',
+    )
+
+
+class _BVecsToLPSWorldOutputSpec(TraitedSpec):
+    bvec_file = File(exists=True, desc='FSL-layout bvec file (3 rows) in the LPS+ world frame')
+
+
+class BVecsToLPSWorld(SimpleInterface):
+    """Write a series' b-vectors in the LPS+ world frame the HMC backends output.
+
+    Used for the acquired panel of the sampling-scheme report, so that the
+    acquired and the preprocessed b-vectors differ only by what preprocessing did
+    to them. Only the header of ``dwi_file`` is read.
+    """
+
+    input_spec = _BVecsToLPSWorldInputSpec
+    output_spec = _BVecsToLPSWorldOutputSpec
+
+    def _run_interface(self, runtime):
+        bvecs = np.loadtxt(self.inputs.bvec_file, ndmin=2)
+        if bvecs.shape[0] != 3:
+            raise ValueError(
+                f'{self.inputs.bvec_file} has {bvecs.shape[0]} rows; an FSL bvec file has 3.'
+            )
+
+        affine = nb.load(self.inputs.dwi_file).affine
+        out_file = fname_presuffix(
+            self.inputs.bvec_file,
+            suffix='_lpsworld',
+            newpath=runtime.cwd,
+        )
+        np.savetxt(out_file, voxel_bvecs_to_lps_world(bvecs.T, affine).T, fmt='%.8f')
+        self._results['bvec_file'] = out_file
+        return runtime
+
+
 def concatenate_bvecs(input_files):
     """Create Dipy-style gradient array (3-columns) from bvec files."""
     if len(input_files) == 1:

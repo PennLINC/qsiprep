@@ -18,6 +18,7 @@ from qsiplan.models import CorrectionMethod
 from ... import config
 from ...interfaces import DerivativesDataSink, DerivativesMaybeDataSink
 from ...interfaces.confounds import DMRISummary
+from ...interfaces.gradients import BVecsToLPSWorld
 from ...interfaces.reports import DiffusionSummary
 from ...interfaces.utils import TestInput
 from ...utils.eddy_config import eddy_applies_gre
@@ -239,6 +240,9 @@ def init_dwi_preproc_wf(
                 'gradwarp_field',
                 'original_files',
                 'original_bvecs',
+                # The acquired b-vectors in the frame of bvec_files, for the
+                # sampling-scheme report.
+                'acquired_bvec_file',
                 'raw_qc_file',
                 'coreg_score',
                 'raw_concatenated',
@@ -264,6 +268,14 @@ def init_dwi_preproc_wf(
         source_file=source_file,
     )
     test_pre_hmc_connect = pe.Node(TestInput(), name='test_pre_hmc_connect')
+    # bvec_files are the backend's output b-vectors, which eddy and DIFFPREP have
+    # already rotated for head motion, so the acquired ones come from before HMC,
+    # converted to the LPS+ world frame every backend writes bvec_files in.
+    acquired_bvecs = pe.Node(
+        BVecsToLPSWorld(),
+        name='acquired_bvecs',
+        run_without_submitting=True,
+    )
     hmc_tool = unit.run.hmc_stage.tool
     if hmc_tool == 'shoreline':
         hmc_wf = init_qsiprep_hmcsdc_wf(
@@ -325,6 +337,11 @@ def init_dwi_preproc_wf(
             ('outputnode.raw_concatenated', 'raw_concatenated'),
         ]),
         (pre_hmc_wf, test_pre_hmc_connect, [('outputnode.raw_concatenated', 'test1')]),
+        (pre_hmc_wf, acquired_bvecs, [
+            ('outputnode.dwi_file', 'dwi_file'),
+            ('outputnode.bvec_file', 'bvec_file'),
+        ]),
+        (acquired_bvecs, outputnode, [('bvec_file', 'acquired_bvec_file')]),
     ])  # fmt:skip
 
     # Gradient nonlinearity correction. The field is built off the pre-HMC
