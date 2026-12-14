@@ -305,7 +305,8 @@ def _connect_template_coregistration(
     )
     workflow.connect([
         (inputnode, b0_coreg_wf, [
-            ('t1_brain', 'inputnode.t1_brain'),
+            ('t1_preproc', 'inputnode.t1_preproc'),
+            ('t1_mask', 'inputnode.t1_mask'),
             ('subjects_dir', 'inputnode.subjects_dir'),
             ('t1_seg', 'inputnode.t1_seg'),
             ('subject_id', 'inputnode.subject_id'),

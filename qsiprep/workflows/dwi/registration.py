@@ -2,6 +2,7 @@
 # vi: set ft=python sts=4 ts=4 sw=4 et:
 from nipype.interfaces import ants
 from nipype.interfaces import utility as niu
+from nipype.interfaces.ants import N4BiasFieldCorrection
 from nipype.pipeline import engine as pe
 from nireports.interfaces.reporting.base import (
     SimpleBeforeAfterRPT as SimpleBeforeAfter,
@@ -12,12 +13,16 @@ from packaging.version import Version
 
 from ... import config
 from ...data import load as load_data
+from ...interfaces.ants import ImageMath
 from ...interfaces.images import ExtractWM, ReferenceGridAtSpacing
 from ...interfaces.itk import ACPCReport, AffineToRigid
 from ...utils.versions import versioned
 
 # Slack added around a brain mask before it restricts a structural -> b=0 rigid
 FIXED_MASK_MARGIN_MM = 10.0
+
+# Margin around the b=0 brain mask in the b=0 -> anatomical registration (#979)
+COREG_MASK_MARGIN_MM = 5.0
 
 DEFAULT_MEMORY_MIN_GB = 0.01
 
@@ -220,7 +225,7 @@ def init_structural_to_b0_alignment_wf(name='structural_to_b0_alignment_wf', mas
 
 
 def init_b0_to_anat_registration_wf(
-    write_report=True, transform_type='Rigid', name='b0_anat_coreg'
+    write_report=True, transform_type='Rigid', masked=True, name='b0_anat_coreg'
 ):
     """Build a workflow that registers a reference b0 image to T1 space.
 
@@ -244,16 +249,23 @@ def init_b0_to_anat_registration_wf(
         Should a reportlet be written?
     transform_type : str, optional
         Either "Rigid" or "Affine"
+    masked : bool, optional
+        N4-correct the b=0, register it to ``t1_preproc`` cut to ``t1_mask``,
+        and restrict the metric to the b=0 brain mask (#979). False registers
+        ``ref_b0_brain`` to ``t1_brain`` without a mask. Default: True.
     name : str, optional
         Name of workflow (default: ``b0_anat_coreg``)
 
     Inputs
     ------
     ref_b0_brain
-        Reference image to which DWI series is aligned
-        If ``fieldwarp == True``, ``ref_bold_brain`` should be unwarped
+        b=0 reference image (whole head when ``masked``)
     t1_brain
-        Skull-stripped ``t1_preproc``
+        Skull-stripped anatomical (without ``masked``)
+    t1_preproc
+        Bias-corrected anatomical (with ``masked``)
+    t1_mask
+        Brain mask of ``t1_preproc`` (with ``masked``)
     t1_seg
         Segmentation of preprocessed structural image, including
         gray-matter (GM), white-matter (WM) and cerebrospinal fluid (CSF)
@@ -280,6 +292,8 @@ def init_b0_to_anat_registration_wf(
             fields=[
                 'ref_b0_brain',
                 't1_brain',
+                't1_preproc',
+                't1_mask',
                 't1_seg',
                 'subjects_dir',
                 'subject_id',
@@ -304,6 +318,15 @@ def init_b0_to_anat_registration_wf(
         'that large differences in head orientation between the DWI and anatomical scans '
         'were recovered. '
     )
+    if masked:
+        workflow.__desc__ += (
+            'The *b*=0 reference was first corrected for intensity non-uniformity with '
+            '`N4BiasFieldCorrection` [@n4], with the field estimated from the *b*=0 with its '
+            'intensity tails clipped, inside a brain mask computed with SynthStrip '
+            '[@synthstrip]. It was registered to the bias-corrected anatomical reference cut '
+            'to its brain mask, with the similarity metric restricted to the *b*=0 brain mask '
+            f'dilated by {COREG_MASK_MARGIN_MM:g} mm. '
+        )
 
     # Defines a coregistration operation
     coreg = ants.Registration()
@@ -333,18 +356,19 @@ def init_b0_to_anat_registration_wf(
 
     rotation_search_wf = init_rotation_search_wf(transform='Rigid')
 
+    if masked:
+        fixed, moving = _connect_coreg_inputs(workflow, inputnode, b0_to_anat)
+    else:
+        fixed, moving = (inputnode, 't1_brain'), (inputnode, 'ref_b0_brain')
+
     workflow.connect([
-        (inputnode, rotation_search_wf, [
-            ('t1_brain', 'inputnode.fixed_image'),
-            ('ref_b0_brain', 'inputnode.moving_image'),
-        ]),
+        (fixed[0], rotation_search_wf, [(fixed[1], 'inputnode.fixed_image')]),
+        (moving[0], rotation_search_wf, [(moving[1], 'inputnode.moving_image')]),
         (rotation_search_wf, b0_to_anat, [
             ('outputnode.initial_transform', 'initial_moving_transform'),
         ]),
-        (inputnode, b0_to_anat, [
-            ('t1_brain', 'fixed_image'),
-            ('ref_b0_brain', 'moving_image'),
-        ]),
+        (fixed[0], b0_to_anat, [(fixed[1], 'fixed_image')]),
+        (moving[0], b0_to_anat, [(moving[1], 'moving_image')]),
         (b0_to_anat, outputnode, [
             ('forward_transforms', 'itk_b0_to_t1'),
             ('reverse_transforms', 'itk_t1_to_b0'),
@@ -365,13 +389,76 @@ def init_b0_to_anat_registration_wf(
         )
         workflow.connect([
             (inputnode, sel_wm, [('t1_seg', 'in_seg')]),
-            (inputnode, coreg_rpt, [('t1_brain', 'before')]),
+            (fixed[0], coreg_rpt, [(fixed[1], 'before')]),
             (b0_to_anat, coreg_rpt, [('warped_image', 'after')]),
             (sel_wm, coreg_rpt, [('out', 'wm_seg')]),
             (coreg_rpt, outputnode, [('out_report', 'report')]),
         ])  # fmt:skip
 
     return workflow
+
+
+def _connect_coreg_inputs(workflow, inputnode, registration):
+    """Wire the masked registration's inputs; return its fixed and moving (node, field)."""
+    # Deferred: anatomical.volume imports this module
+    from ..anatomical import init_synthstrip_wf
+
+    omp_nthreads = config.nipype.omp_nthreads
+
+    # Not b0_template_mask: it can predate SDC, and the subject template has none
+    b0_mask_wf = init_synthstrip_wf(do_padding=True, name='b0_mask_wf')
+    # As in the anatomical N4, the field is fitted on the clipped image (negative voxels
+    # flatten it) and divides the original. A weight, not a mask: N4 leaves the voxels
+    # outside a mask uncorrected
+    clip_b0 = pe.Node(
+        ImageMath(dimension=3, operation='TruncateImageIntensity', secondary_arg='0.01 0.999 256'),
+        name='clip_b0',
+    )
+    n4_b0 = pe.Node(
+        N4BiasFieldCorrection(
+            dimension=3,
+            copy_header=True,
+            save_bias=True,
+            shrink_factor=2,
+            bspline_fitting_distance=150.0,
+            bspline_order=3,
+            n_iterations=[50, 50, 50, 50],
+            convergence_threshold=1e-7,
+            num_threads=omp_nthreads,
+        ),
+        name='n4_b0',
+        n_procs=omp_nthreads,
+    )
+    unbias_b0 = pe.Node(
+        ImageMath(dimension=3, operation='/', out_file='b0_n4.nii.gz'), name='unbias_b0'
+    )
+    # Not t1_brain: with a single T1w it is cut before N4
+    t1_brain_n4 = pe.Node(
+        ants.MultiplyImages(dimension=3, output_product_image='t1_brain_n4.nii.gz'),
+        name='t1_brain_n4',
+    )
+    grow_b0_mask = pe.Node(
+        niu.Function(function=_grow_mask_mm, output_names=['out_file']),
+        name='grow_b0_mask',
+    )
+    grow_b0_mask.inputs.margin_mm = COREG_MASK_MARGIN_MM
+
+    workflow.connect([
+        (inputnode, b0_mask_wf, [('ref_b0_brain', 'inputnode.original_image')]),
+        (inputnode, clip_b0, [('ref_b0_brain', 'in_file')]),
+        (clip_b0, n4_b0, [('out_file', 'input_image')]),
+        (b0_mask_wf, n4_b0, [('outputnode.brain_mask', 'weight_image')]),
+        (inputnode, unbias_b0, [('ref_b0_brain', 'in_file')]),
+        (n4_b0, unbias_b0, [('bias_image', 'secondary_file')]),
+        (b0_mask_wf, grow_b0_mask, [('outputnode.brain_mask', 'in_file')]),
+        (inputnode, t1_brain_n4, [
+            ('t1_preproc', 'first_input'),
+            ('t1_mask', 'second_input'),
+        ]),
+        # No T1w mask: with one, the coarse levels can leave the b=0 about 1 cm low (#979)
+        (grow_b0_mask, registration, [('out_file', 'moving_image_masks')]),
+    ])  # fmt:skip
+    return (t1_brain_n4, 'output_product_image'), (unbias_b0, 'out_file')
 
 
 def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
@@ -521,6 +608,24 @@ def _dilate_mask_mm(in_file, margin_mm):
     dilated = ndimage.binary_dilation(np.asanyarray(img.dataobj) > 0, iterations=iterations)
     out_file = str(Path.cwd() / 'dilated_mask.nii.gz')
     out = nb.Nifti1Image(dilated.astype('uint8'), img.affine, img.header)
+    out.set_data_dtype('uint8')
+    out.to_filename(out_file)
+    return out_file
+
+
+def _grow_mask_mm(in_file, margin_mm):
+    """Grow a binary mask by ``margin_mm`` of Euclidean distance (cf. ``_dilate_mask_mm``)."""
+    from pathlib import Path
+
+    import nibabel as nb
+    import numpy as np
+    from scipy import ndimage
+
+    img = nb.load(in_file)
+    mask = np.asanyarray(img.dataobj) > 0
+    distance = ndimage.distance_transform_edt(~mask, sampling=img.header.get_zooms()[:3])
+    out_file = str(Path.cwd() / 'grown_mask.nii.gz')
+    out = nb.Nifti1Image((distance <= margin_mm).astype('uint8'), img.affine, img.header)
     out.set_data_dtype('uint8')
     out.to_filename(out_file)
     return out_file

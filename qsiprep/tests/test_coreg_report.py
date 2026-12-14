@@ -38,7 +38,7 @@ def test_the_reportlet_flickers_the_two_coregistered_images():
     ``warped_image`` is the b=0 ANTs already resampled onto the anatomy.
     """
     wf = _coreg_wf(name='coreg_flicker')
-    assert _connect(wf, 'inputnode', 'coreg_rpt') == [('t1_brain', 'before')]
+    assert _connect(wf, 't1_brain_n4', 'coreg_rpt') == [('output_product_image', 'before')]
     assert _connect(wf, 'b0_to_anat', 'coreg_rpt') == [('warped_image', 'after')]
     assert _connect(wf, 'coreg_rpt', 'outputnode') == [('out_report', 'report')]
     assert wf.get_node('b0_to_anat').inputs.output_warped_image

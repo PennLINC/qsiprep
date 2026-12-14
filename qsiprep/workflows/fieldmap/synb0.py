@@ -176,9 +176,11 @@ resampled back onto the *b*=0 reference grid.
     normalize_t1 = pe.Node(NormalizeForSynb0(), name='normalize_t1')
 
     # The distorted b=0 has not been coregistered at this point (SDC precedes
-    # the usual b=0-to-anat coregistration), so estimate the rigid here.
+    # the usual b=0-to-anat coregistration), so estimate the rigid here. No
+    # t1_mask reaches this workflow, so the registration is unmasked.
     b0_coreg_wf = init_b0_to_anat_registration_wf(
         write_report=False,
+        masked=False,
         name='distorted_b0_coreg_wf',
     )
     # Described in this workflow's text; its own would repeat the paragraph of

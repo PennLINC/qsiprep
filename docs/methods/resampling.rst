@@ -44,6 +44,11 @@ The reference is registered to the skull-stripped anatomical reference with
 ``antsRegistration``, rigidly by default or with an affine transform under
 ``--dwi2anat-dof 12``. Its result is the ``desc-coreg`` transform.
 
+The *b*=0 reference is first corrected with N4, its field fitted inside the
+reference's own SynthStrip brain mask after clipping the intensity tails. The
+anatomical side is the bias-corrected anatomical reference cut to its brain
+mask, and the metric is restricted to the *b*=0 brain mask grown by 5 mm.
+
 The registration is initialized by a global rotation search with
 ``antsAI``. A mutual-information registration reliably recovers rotations
 of a few tens of degrees; a larger difference in head orientation between

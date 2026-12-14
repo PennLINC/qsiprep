@@ -387,8 +387,13 @@ def init_dwi_preproc_wf(
             write_report=True,
             transform_type=DWI2ANAT_DOF_TO_TRANSFORM[config.workflow.dwi2anat_dof],
         )
+        anat_to_coreg = [
+            ('t1_preproc', 'inputnode.t1_preproc'),
+            ('t1_mask', 'inputnode.t1_mask'),
+        ]
     else:
         b0_coreg_wf = init_direct_b0_acpc_wf(write_report=True)
+        anat_to_coreg = [('t1_brain', 'inputnode.t1_brain')]
 
     ds_report_coreg = pe.Node(
         DerivativesDataSink(
@@ -549,7 +554,7 @@ def init_dwi_preproc_wf(
 
     workflow.connect([
         (inputnode, b0_coreg_wf, [
-            ('t1_brain', 'inputnode.t1_brain'),
+            *anat_to_coreg,
             ('t1_seg', 'inputnode.t1_seg'),
             ('subjects_dir', 'inputnode.subjects_dir'),
             ('subject_id', 'inputnode.subject_id'),

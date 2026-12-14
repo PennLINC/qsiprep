@@ -191,7 +191,8 @@ def init_anat_preproc_wf(
     t1_preproc
         Bias-corrected structural template, defining T1w space
     t1_brain
-        Skull-stripped ``t1_preproc``
+        Skull-stripped structural template (not bias-corrected with a single
+        anatomical image)
     t1_mask
         Mask of the skull-stripped template image
     t1_seg

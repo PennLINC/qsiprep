@@ -159,7 +159,7 @@ def init_dwi_reference_wf(
     raw_ref_image
         Reference image to which dwi series is motion corrected
     ref_image
-        Contrast-enhanced reference image
+        The ``b0_template`` input, unchanged
     ref_image_brain
         Skull-stripped reference image
     dwi_mask
