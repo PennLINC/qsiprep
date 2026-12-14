@@ -141,7 +141,9 @@ output with ``space-distortiongroup`` or ``space-subject``, the level
 
 The ``.bval``/``.bvec`` pair is read correctly by FSL, DSI Studio and DIPY
 but not by MRtrix3, which mis-reads FSL-style vectors; use the ``.b`` file
-there (``mrconvert -grad *_dwi.b``). The brain mask is generous on purpose.
+there (``mrconvert -grad *_dwi.b``). The brain mask is generous on purpose,
+but it never extends past the acquired field of view: voxels where the mean
+b=0 image has no signal are removed from it.
 
 The sidecar ``desc-preproc_dwi.json`` records how the output was made: the
 source series and their grouping, the fieldmap and method that corrected
@@ -489,8 +491,9 @@ from `cs_dmri <https://cs-dmri.readthedocs.io>`_:
 ``n_dwi_volumes``, ``n_b0_volumes``
     The numbers of diffusion-weighted and b=0 volumes.
 
-The brain mask is a SynthStrip mask of the mean b=0 image for the raw data
-and the preprocessed DWI brain mask afterwards. Full definitions are in the
+The brain mask is a SynthStrip mask of the mean b=0 image, restricted to
+voxels with b=0 signal, for the raw data and the preprocessed DWI brain mask
+afterwards. Full definitions are in the
 cs_dmri documentation.
 
 The motion summaries are ``mean_fd`` and ``max_fd``, ``max_translation`` and
