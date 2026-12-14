@@ -83,6 +83,7 @@ def init_qsiprep_hmcsdc_wf(
         niu.IdentityInterface(
             fields=[
                 'b0_template',
+                'dwiref_anchor',
                 'b0_template_mask',
                 'pre_sdc_template',
                 'hmc_optimization_data',
@@ -258,6 +259,7 @@ def init_qsiprep_hmcsdc_wf(
                 ('outputnode.down_fa_corrected_image', 'down_fa_corrected_image'),
                 ('outputnode.t2w_image', 't2w_image'),
                 ('outputnode.b0_ref', 'b0_template'),
+                ('outputnode.dwiref_anchor', 'dwiref_anchor'),
             ]),
         ])  # fmt:skip
 

@@ -153,6 +153,18 @@ take space-separated lists.
        SynthStrip mask (its ``--no-csf`` model) that excludes CSF and dura, for
        brains where the default mask is looser than the template's. Saved
        brain masks and everything downstream of them are unaffected.
+   * - ``t2w-based-dwiref``
+     - Where DRBUDDI includes a T2w, place each DWI group by the T2w as
+       DRBUDDI's rigid registration placed it on the corrected b=0, instead of
+       by the b=0 itself, and have DRBUDDI always run its multistart search for
+       that rigid. The subject's sessions then align to each other and to the
+       anatomical through one T2w rather than through b=0s whose contrast and
+       shading can differ between sessions. The T2w only estimates transforms:
+       saved images, template QC and reports all show the b=0s (see
+       :ref:`Subject-level DWI reference <dwiref_t2w>`). Groups without a T2w
+       in DRBUDDI are placed by their b=0, with a warning. Needs DRBUDDI and a
+       T2w, so it cannot be combined with ``--ignore t2w``, ``--ignore sdc``,
+       ``--sdc-method topup`` or ``--anat-modality none``.
 
 
 .. _anatomical_flags:

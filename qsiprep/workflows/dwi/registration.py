@@ -220,7 +220,7 @@ def init_structural_to_b0_alignment_wf(name='structural_to_b0_alignment_wf', mas
 
 
 def init_b0_to_anat_registration_wf(
-    write_report=True, transform_type='Rigid', name='b0_anat_coreg'
+    write_report=True, transform_type='Rigid', anchored=False, name='b0_anat_coreg'
 ):
     """Build a workflow that registers a reference b0 image to T1 space.
 
@@ -228,6 +228,12 @@ def init_b0_to_anat_registration_wf(
     using `antsRegistration`, initialized by an ``antsAI`` rotation search
     so that large orientation differences between the dMRI and the
     anatomical are recovered.
+
+    With ``anchored`` (``--force t2w-based-dwiref``), ``ref_b0_brain`` is the
+    T2w that DRBUDDI placed on the b=0, and the registration is estimated from
+    it. The report still shows the b=0, given on ``report_b0`` in the same
+    frame, resampled through that registration: the anchor decides where the
+    DWI goes, but what the reader judges is the DWI itself.
 
     .. workflow::
         :graph2use: orig
@@ -244,6 +250,8 @@ def init_b0_to_anat_registration_wf(
         Should a reportlet be written?
     transform_type : str, optional
         Either "Rigid" or "Affine"
+    anchored : bool, optional
+        ``ref_b0_brain`` is a T2w anchor; show ``report_b0`` in the report.
     name : str, optional
         Name of workflow (default: ``b0_anat_coreg``)
 
@@ -252,6 +260,9 @@ def init_b0_to_anat_registration_wf(
     ref_b0_brain
         Reference image to which DWI series is aligned
         If ``fieldwarp == True``, ``ref_bold_brain`` should be unwarped
+    report_b0
+        (``anchored`` only) the b=0 shown in the report, in the frame of
+        ``ref_b0_brain``
     t1_brain
         Skull-stripped ``t1_preproc``
     t1_seg
@@ -279,6 +290,7 @@ def init_b0_to_anat_registration_wf(
         niu.IdentityInterface(
             fields=[
                 'ref_b0_brain',
+                'report_b0',
                 't1_brain',
                 't1_seg',
                 'subjects_dir',
@@ -297,13 +309,20 @@ def init_b0_to_anat_registration_wf(
     workflow = Workflow(name=name)
     transform = 'rigid' if transform_type == 'Rigid' else 'affine'
     ants_version = versioned('*ANTs*', ants.Registration().version)
+    moving = (
+        'The T2-weighted image that DRBUDDI had registered to the corrected *b*=0 reference'
+        if anchored
+        else 'The *b*=0 reference'
+    )
     workflow.__desc__ = (
-        f'\n\nThe *b*=0 reference was coregistered to the anatomical reference with a '
+        f'\n\n{moving} was coregistered to the anatomical reference with a '
         f'{transform} transform estimated by `antsRegistration` ({ants_version}). The '
         'registration was initialized by a global search over rotations with `antsAI`, so '
         'that large differences in head orientation between the DWI and anatomical scans '
         'were recovered. '
     )
+    if anchored:
+        workflow.__desc__ += 'The *b*=0 reference followed it into the anatomical reference. '
 
     # Defines a coregistration operation
     coreg = ants.Registration()
@@ -366,10 +385,27 @@ def init_b0_to_anat_registration_wf(
         workflow.connect([
             (inputnode, sel_wm, [('t1_seg', 'in_seg')]),
             (inputnode, coreg_rpt, [('t1_brain', 'before')]),
-            (b0_to_anat, coreg_rpt, [('warped_image', 'after')]),
             (sel_wm, coreg_rpt, [('out', 'wm_seg')]),
             (coreg_rpt, outputnode, [('out_report', 'report')]),
         ])  # fmt:skip
+        if anchored:
+            # ANTs resampled the anchor (a T2w); the reader needs the b=0, moved
+            # by the same transform, to judge the DWI's alignment.
+            report_b0_to_anat = pe.Node(
+                ants.ApplyTransforms(interpolation='LanczosWindowedSinc', float=True),
+                name='report_b0_to_anat',
+                mem_gb=0.1,
+            )
+            workflow.connect([
+                (inputnode, report_b0_to_anat, [
+                    ('report_b0', 'input_image'),
+                    ('t1_brain', 'reference_image'),
+                ]),
+                (b0_to_anat, report_b0_to_anat, [('forward_transforms', 'transforms')]),
+                (report_b0_to_anat, coreg_rpt, [('output_image', 'after')]),
+            ])  # fmt:skip
+        else:
+            workflow.connect([(b0_to_anat, coreg_rpt, [('warped_image', 'after')])])
 
     return workflow
 
