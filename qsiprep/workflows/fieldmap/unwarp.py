@@ -37,6 +37,7 @@ from ...interfaces.fmap import FieldmapToVSM, FieldToRadS
 from ...interfaces.fmap import get_ees as _get_ees
 from ...interfaces.itk import GuardRefinedTransform
 from ...interfaces.niworkflows import FUGUEvsm2ANTSwarp
+from ..dwi.registration import init_rotation_search_wf
 
 #: Boilerplate for the GRE fieldmap workflows' second registration pass.
 GRE_SECOND_PASS_DESC = (
@@ -51,7 +52,8 @@ def init_sdc_unwarp_wf(name='sdc_unwarp_wf'):
     This workflow takes in a displacements fieldmap and calculates the corresponding
     displacements field (in other words, an ANTs-compatible warp file).
 
-    The fieldmap's magnitude image is registered to the distorted EPI reference. Unless
+    The fieldmap's magnitude image is registered to the distorted EPI reference, starting
+    from an ``antsAI`` rotation search in case the head moved between the two scans. Unless
     ``--force one-pass-sdc`` is given, a second pass follows: the field brought in by the first
     unwarps the reference, the magnitude is registered to that unwarped reference
     starting from the first transform, each pass is scored by the registration metric
@@ -147,6 +149,7 @@ def init_sdc_unwarp_wf(name='sdc_unwarp_wf'):
         name='fmap2ref_reg',
         n_procs=omp_nthreads,
     )
+    rotation_search_wf = init_rotation_search_wf(transform='Rigid')
     fmap_apply_pass1_wf = init_fmap_apply_wf(name='fmap_apply_pass1_wf', generate_report=True)
 
     # Flicker the unwarped EPI reference (brain-masked, so the cuts sit on the brain) against
@@ -189,6 +192,13 @@ def init_sdc_unwarp_wf(name='sdc_unwarp_wf'):
 
     workflow.connect([
         # pass 1: against the distorted reference
+        (inputnode, rotation_search_wf, [
+            ('in_reference', 'inputnode.fixed_image'),
+            ('fmap_ref', 'inputnode.moving_image'),
+        ]),
+        (rotation_search_wf, fmap2ref_reg, [
+            ('outputnode.initial_transform', 'initial_moving_transform'),
+        ]),
         (inputnode, fmap2ref_reg, [
             ('fmap_ref', 'moving_image'),
             ('in_reference', 'fixed_image'),
