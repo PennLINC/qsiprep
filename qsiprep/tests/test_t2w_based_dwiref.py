@@ -162,7 +162,7 @@ def _coreg_wf(anchored):
 def test_anchored_coreg_report_shows_the_b0():
     wf = _coreg_wf(anchored=True)
     # Estimated from the anchor (prepared like any moving image) ...
-    assert _connect(wf, 'inputnode', 'moving_input_wf') == [('ref_b0_brain', 'inputnode.in_file')]
+    assert ('ref_b0_brain', 'inputnode.in_file') in _connect(wf, 'inputnode', 'moving_input_wf')
     assert ('outputnode.out_file', 'moving_image') in _connect(wf, 'moving_input_wf', 'b0_to_anat')
     # ... but the report's DWI panel is the b=0 moved by that estimate
     assert _connect(wf, 'b0_to_anat', 'coreg_rpt') == []

@@ -5,7 +5,7 @@ neither bias corrected nor masked, the skull-stripped T1w it met was cut from th
 before N4 when there was a single T1w, the within-run and cross-run b=0 templates used
 unmasked metrics, and the cross-run template was bias corrected only on the mvtc2 path,
 by mvtc2's own default. ``init_registration_input_wf`` is now the one place a b=0 is
-prepared: N4 and a SynthStrip brain mask grown by ``METRIC_MASK_MARGIN_MM``.
+prepared: N4 and a SynthStrip brain mask grown by ``B0_MASK_MARGIN_MM``.
 """
 
 from pathlib import Path
@@ -33,13 +33,13 @@ def _config():
 @pytest.mark.parametrize('bias_correct', [True, False])
 def test_registration_input_wf(bias_correct):
     from qsiprep.workflows.dwi.registration import (
-        METRIC_MASK_MARGIN_MM,
+        B0_MASK_MARGIN_MM,
         init_registration_input_wf,
     )
 
     _config()
     wf = init_registration_input_wf(bias_correct=bias_correct, name=f'prep_{bias_correct}')
-    assert wf.get_node('grow_mask').inputs.margin_mm == METRIC_MASK_MARGIN_MM
+    assert wf.get_node('grow_mask').inputs.margin_mm == B0_MASK_MARGIN_MM
     assert _connect(wf, 'synthstrip_wf', 'grow_mask') == [('outputnode.brain_mask', 'in_file')]
     assert _connect(wf, 'grow_mask', 'outputnode') == [('out_file', 'metric_mask')]
     if not bias_correct:
@@ -52,6 +52,29 @@ def test_registration_input_wf(bias_correct):
     assert _connect(wf, 'inputnode', 'apply_bias') == [('in_file', 'in_file')]
     assert _connect(wf, 'n4', 'apply_bias') == [('bias_image', 'secondary_file')]
     assert _connect(wf, 'apply_bias', 'outputnode') == [('out_file', 'out_file')]
+
+
+def test_upright_mask_is_brought_back_to_the_input():
+    """Test that SynthStrip sees an upright head and N4 and the metric get its mask back.
+
+    SynthStrip cuts off part of a strongly turned brain, and the registration that then
+    ignored the missing part ended up to 19 mm off.
+    """
+    from qsiprep.workflows.dwi.registration import init_registration_input_wf
+
+    _config()
+    wf = init_registration_input_wf(upright=True, name='prep_upright')
+    assert _connect(wf, 'inputnode', 'synthstrip_wf') == []
+    assert _connect(wf, 'to_upright', 'synthstrip_wf') == [
+        ('output_image', 'inputnode.original_image')
+    ]
+    back = wf.get_node('from_upright').inputs
+    assert back.invert_transform_flags == [True]
+    assert back.interpolation == 'NearestNeighbor'
+    assert dict(_connect(wf, 'inputnode', 'from_upright'))['in_file'] == 'reference_image'
+    for target in ('grow_mask', 'n4', 'outputnode'):
+        assert _connect(wf, 'from_upright', target)
+        assert not _connect(wf, 'synthstrip_wf', target)
 
 
 def test_empty_mask_does_not_restrict_the_metric(tmp_path, monkeypatch):
@@ -76,13 +99,21 @@ def test_coregistration_moves_the_prepared_b0(anchored):
 
     _config()
     wf = init_b0_to_anat_registration_wf(anchored=anchored, name=f'coreg_prep_{anchored}')
-    assert _connect(wf, 'inputnode', 'moving_input_wf') == [('ref_b0_brain', 'inputnode.in_file')]
+    assert sorted(_connect(wf, 'inputnode', 'moving_input_wf')) == [
+        ('ref_b0_brain', 'inputnode.in_file'),
+        ('t1_brain', 'inputnode.upright_reference'),
+    ]
     assert sorted(_connect(wf, 'moving_input_wf', 'b0_to_anat')) == [
         ('outputnode.metric_mask', 'moving_image_masks'),
         ('outputnode.out_file', 'moving_image'),
     ]
-    assert _connect(wf, 'moving_input_wf', 'rotation_search_wf') == [
-        ('outputnode.out_file', 'inputnode.moving_image')
+    # The search runs first, on the b=0 as it came: the mask needs its result
+    assert _connect(wf, 'moving_input_wf', 'rotation_search_wf') == []
+    assert ('ref_b0_brain', 'inputnode.moving_image') in _connect(
+        wf, 'inputnode', 'rotation_search_wf'
+    )
+    assert _connect(wf, 'rotation_search_wf', 'moving_input_wf') == [
+        ('outputnode.initial_transform', 'inputnode.upright_transform')
     ]
     # Only the moving side is masked (#979); the raw b=0 no longer reaches the registration
     assert _connect(wf, 'inputnode', 'b0_to_anat') == [('t1_brain', 'fixed_image')]

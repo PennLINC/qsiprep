@@ -20,11 +20,14 @@ from ...utils.versions import versioned
 # Slack added around a brain mask before it restricts a registration metric: the margin
 # keeps the head boundary in the metric, which a mask clipped to the brain would hide
 METRIC_MASK_MARGIN_MM = 10.0
+# The same slack for a b=0 moving image. Smaller, because what lies outside the brain in a
+# b=0 (CSF, dura, scalp) has no counterpart in the skull-stripped image it is registered to.
+B0_MASK_MARGIN_MM = 5.0
 
 DEFAULT_MEMORY_MIN_GB = 0.01
 
 
-def init_registration_input_wf(bias_correct=True, name='registration_input_wf'):
+def init_registration_input_wf(bias_correct=True, upright=False, name='registration_input_wf'):
     """Prepare an EPI image (a b=0 reference or template) to enter a registration.
 
     Every registration that moves a b=0 image gets it through this workflow, so they all
@@ -35,7 +38,7 @@ def init_registration_input_wf(bias_correct=True, name='registration_input_wf'):
     missing for subject templates. N4 follows the anatomical recipe: the field is fitted on
     a copy with its intensity tails clipped (near-zero voxels are huge outliers in N4's
     log-domain fit), weighted by the brain mask, and the original image is divided by it.
-    The metric mask is the brain mask grown by ``METRIC_MASK_MARGIN_MM``.
+    The metric mask is the brain mask grown by ``B0_MASK_MARGIN_MM``.
 
     Parameters
     ----------
@@ -43,6 +46,9 @@ def init_registration_input_wf(bias_correct=True, name='registration_input_wf'):
         Run N4 (default). Without it ``out_file`` is the input, for images that are only
         registered to others from the same acquisition (the b=0 volumes of one run share
         one receive field).
+    upright : bool, optional
+        Run SynthStrip on ``in_file`` resampled through ``upright_transform`` and bring the
+        mask back. SynthStrip cuts off part of a strongly turned brain.
     name : str, optional
         Name of workflow (default: ``registration_input_wf``)
 
@@ -50,6 +56,9 @@ def init_registration_input_wf(bias_correct=True, name='registration_input_wf'):
     ------
     in_file
         The 3D image to prepare
+    upright_transform, upright_reference
+        (``upright`` only) an approximate transform from ``in_file`` to an image with the
+        head upright, and that image
 
     Outputs
     -------
@@ -58,13 +67,16 @@ def init_registration_input_wf(bias_correct=True, name='registration_input_wf'):
     brain_mask
         SynthStrip brain mask of ``in_file``
     metric_mask
-        ``brain_mask`` grown by ``METRIC_MASK_MARGIN_MM``
+        ``brain_mask`` grown by ``B0_MASK_MARGIN_MM``
     """
     # Deferred: anatomical.volume imports this module
     from ..anatomical import init_synthstrip_wf
 
     workflow = Workflow(name=name)
-    inputnode = pe.Node(niu.IdentityInterface(fields=['in_file']), name='inputnode')
+    inputnode = pe.Node(
+        niu.IdentityInterface(fields=['in_file', 'upright_transform', 'upright_reference']),
+        name='inputnode',
+    )
     outputnode = pe.Node(
         niu.IdentityInterface(fields=['out_file', 'brain_mask', 'metric_mask']),
         name='outputnode',
@@ -75,12 +87,40 @@ def init_registration_input_wf(bias_correct=True, name='registration_input_wf'):
         niu.Function(function=_dilate_mask_mm, output_names=['out_file']),
         name='grow_mask',
     )
-    grow_mask.inputs.margin_mm = METRIC_MASK_MARGIN_MM
+    grow_mask.inputs.margin_mm = B0_MASK_MARGIN_MM
+
+    if upright:
+        to_upright = pe.Node(
+            ants.ApplyTransforms(dimension=3, interpolation='Linear', float=True),
+            name='to_upright',
+        )
+        from_upright = pe.Node(
+            ants.ApplyTransforms(
+                dimension=3, interpolation='NearestNeighbor', invert_transform_flags=[True]
+            ),
+            name='from_upright',
+        )
+        workflow.connect([
+            (inputnode, to_upright, [
+                ('in_file', 'input_image'),
+                ('upright_reference', 'reference_image'),
+                ('upright_transform', 'transforms'),
+            ]),
+            (to_upright, synthstrip_wf, [('output_image', 'inputnode.original_image')]),
+            (synthstrip_wf, from_upright, [('outputnode.brain_mask', 'input_image')]),
+            (inputnode, from_upright, [
+                ('in_file', 'reference_image'),
+                ('upright_transform', 'transforms'),
+            ]),
+        ])  # fmt:skip
+        mask_source = (from_upright, 'output_image')
+    else:
+        workflow.connect([(inputnode, synthstrip_wf, [('in_file', 'inputnode.original_image')])])
+        mask_source = (synthstrip_wf, 'outputnode.brain_mask')
 
     workflow.connect([
-        (inputnode, synthstrip_wf, [('in_file', 'inputnode.original_image')]),
-        (synthstrip_wf, grow_mask, [('outputnode.brain_mask', 'in_file')]),
-        (synthstrip_wf, outputnode, [('outputnode.brain_mask', 'brain_mask')]),
+        (mask_source[0], grow_mask, [(mask_source[1], 'in_file')]),
+        (mask_source[0], outputnode, [(mask_source[1], 'brain_mask')]),
         (grow_mask, outputnode, [('out_file', 'metric_mask')]),
     ])  # fmt:skip
 
@@ -114,7 +154,7 @@ def init_registration_input_wf(bias_correct=True, name='registration_input_wf'):
     workflow.connect([
         (inputnode, truncate, [('in_file', 'in_file')]),
         (truncate, n4, [('out_file', 'input_image')]),
-        (synthstrip_wf, n4, [('outputnode.brain_mask', 'weight_image')]),
+        (mask_source[0], n4, [(mask_source[1], 'weight_image')]),
         (inputnode, apply_bias, [('in_file', 'in_file')]),
         (n4, apply_bias, [('bias_image', 'secondary_file')]),
         (apply_bias, outputnode, [('out_file', 'out_file')]),
@@ -426,13 +466,13 @@ def init_b0_to_anat_registration_wf(
     workflow.__desc__ += (
         'Before registration the moving image was corrected for intensity nonuniformity with '
         '`N4BiasFieldCorrection` [@n4], and the metric was restricted to its SynthStrip '
-        f'brain mask [@synthstrip] grown by {METRIC_MASK_MARGIN_MM:g} mm. '
+        f'brain mask [@synthstrip] grown by {B0_MASK_MARGIN_MM:g} mm. '
     )
 
     # The moving image as every b=0 registration sees it: N4 and a grown brain mask.
     # Only the moving side is masked: with a mask on the T1w, the coarse levels can
     # leave the b=0 about 1 cm low (#979).
-    moving_input_wf = init_registration_input_wf(name='moving_input_wf')
+    moving_input_wf = init_registration_input_wf(upright=True, name='moving_input_wf')
 
     # Defines a coregistration operation
     coreg = ants.Registration()
@@ -463,9 +503,18 @@ def init_b0_to_anat_registration_wf(
     rotation_search_wf = init_rotation_search_wf(transform='Rigid')
 
     workflow.connect([
-        (inputnode, moving_input_wf, [('ref_b0_brain', 'inputnode.in_file')]),
-        (inputnode, rotation_search_wf, [('t1_brain', 'inputnode.fixed_image')]),
-        (moving_input_wf, rotation_search_wf, [('outputnode.out_file', 'inputnode.moving_image')]),
+        # The search sees the b=0 as it came: its result is what turns the head upright
+        (inputnode, rotation_search_wf, [
+            ('t1_brain', 'inputnode.fixed_image'),
+            ('ref_b0_brain', 'inputnode.moving_image'),
+        ]),
+        (inputnode, moving_input_wf, [
+            ('ref_b0_brain', 'inputnode.in_file'),
+            ('t1_brain', 'inputnode.upright_reference'),
+        ]),
+        (rotation_search_wf, moving_input_wf, [
+            ('outputnode.initial_transform', 'inputnode.upright_transform'),
+        ]),
         (rotation_search_wf, b0_to_anat, [
             ('outputnode.initial_transform', 'initial_moving_transform'),
         ]),
