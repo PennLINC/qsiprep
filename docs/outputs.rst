@@ -500,6 +500,22 @@ The motion summaries are ``mean_fd`` and ``max_fd``, ``max_translation`` and
 and ``max_rel_rotation``. ``t1_dice_distance`` is the Dice distance between
 the DWI brain mask and the anatomical brain mask.
 
+Three columns record how far the head moved between a GRE fieldmap and the DWI,
+according to the registration of the fieldmap to the b=0 reference. They are present only
+when a GRE fieldmap was used, and an output that combines several distortion groups
+reports the largest values among them:
+
+``fieldmap_rotation_deg``
+    The rotation of the head, in degrees.
+``fieldmap_displacement_mm``
+    The displacement of the head, averaged over the brain, in mm.
+``fieldmap_large_motion``
+    ``True`` when the rotation exceeds 5 degrees or the displacement 10 mm. *QSIPrep*
+    then also writes a warning to its log and to the HTML report. Either the head
+    moved, and the field was measured with the head in another position, or the
+    registration of the fieldmap failed; the distortion correction may be inaccurate
+    in both cases. Check the fieldmap registration figure in the report.
+
 ``b0_tsnr_median``, ``_mean``, ``_standard_deviation``, ``_p05`` and ``_p95``
 summarize the ``stat-tsnr`` map in the ``ACPC`` brain mask: each voxel's mean
 over its standard deviation across the b=0 volumes of the preprocessed series.

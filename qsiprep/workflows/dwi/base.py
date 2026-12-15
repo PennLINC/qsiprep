@@ -245,6 +245,8 @@ def init_dwi_preproc_wf(
                 'raw_concatenated',
                 'carpetplot_data',
                 'fieldmap_hz',
+                # Only defined when a GRE fieldmap was used
+                'fieldmap_motion',
                 # Only written out by the TORTOISE/DIFFPREP backend.
                 'ec_jacobian_images',
                 # Only written out when DRBUDDI ran: TORTOISE's LSR ratios.
@@ -465,6 +467,8 @@ def init_dwi_preproc_wf(
             ]),
             (fmap_unwarp_report_wf, ds_report_sdc, [('outputnode.report', 'in_file')]),
         ])  # fmt:skip
+
+    workflow.connect([(hmc_wf, outputnode, [('outputnode.fieldmap_motion', 'fieldmap_motion')])])
 
     if eddy_applies_topup(unit) or eddy_applies_gre(unit):
         workflow.connect([(hmc_wf, outputnode, [('outputnode.fieldmap_hz', 'fieldmap_hz')])])

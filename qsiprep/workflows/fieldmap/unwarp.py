@@ -35,7 +35,7 @@ from ...data import load as load_data
 from ...interfaces import DerivativesDataSink
 from ...interfaces.fmap import FieldmapToVSM, FieldToRadS
 from ...interfaces.fmap import get_ees as _get_ees
-from ...interfaces.itk import GuardRefinedTransform
+from ...interfaces.itk import FieldmapMotion, GuardRefinedTransform
 from ...interfaces.niworkflows import FUGUEvsm2ANTSwarp
 from ..dwi.registration import init_rotation_search_wf
 
@@ -95,6 +95,9 @@ def init_sdc_unwarp_wf(name='sdc_unwarp_wf'):
         mask of the unwarped input file
     out_hz
         the fieldmap in Hz on the ``in_reference`` grid (eddy's ``--field``)
+    fieldmap_motion
+        how far the head moved between the fieldmap and ``in_reference`` (see
+        :class:`~qsiprep.interfaces.itk.FieldmapMotion`)
 
     """
     omp_nthreads = config.nipype.omp_nthreads
@@ -127,6 +130,7 @@ def init_sdc_unwarp_wf(name='sdc_unwarp_wf'):
                 'out_warp',
                 'out_mask',
                 'out_hz',
+                'fieldmap_motion',
             ]
         ),
         name='outputnode',
@@ -231,7 +235,12 @@ def init_sdc_unwarp_wf(name='sdc_unwarp_wf'):
             f'outputnode.{port}' for port in ('out_hz', 'out_warp', 'out_reference', 'out_report')
         )
 
+    fieldmap_motion = pe.Node(FieldmapMotion(), name='fieldmap_motion')
+
     workflow.connect([
+        (chosen_transform, fieldmap_motion, [(transform_port, 'transform')]),
+        (inputnode, fieldmap_motion, [('in_mask', 'brain_mask')]),
+        (fieldmap_motion, outputnode, [('motion', 'fieldmap_motion')]),
         (chosen, outputnode, [
             (hz_port, 'out_hz'),
             (warp_port, 'out_warp'),

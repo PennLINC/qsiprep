@@ -359,6 +359,8 @@ def init_dwi_finalize_wf(
                 'carpetplot_data',
                 # Only written out if TOPUP was used
                 'fieldmap_hz',
+                # Only defined when a GRE fieldmap was used
+                'fieldmap_motion',
                 # Transforms to ACPC space, in the order they apply
                 'sdc_transform_files',
                 # Native denoiser maps, their written paths and the denoiser's
@@ -939,7 +941,7 @@ def init_dwi_finalize_wf(
             run_without_submitting=True,
             mem_gb=DEFAULT_MEMORY_MIN_GB,
         )
-        # Only written when DSI Studio or cs_dmri could not measure a QC stage; see SeriesQC.
+        # Only written when there is something to warn about; see SeriesQC.
         ds_report_qc_warnings = pe.Node(
             DerivativesMaybeDataSink(
                 datatype='figures',
@@ -1108,6 +1110,7 @@ def init_dwi_finalize_wf(
             (inputnode, series_qc, [
                 ('raw_qc_file', 'pre_qc'),
                 ('confounds', 'confounds_file'),
+                ('fieldmap_motion', 'fieldmap_motion'),
             ]),
             (inputnode, ds_carpetplot_data, [('carpetplot_data', 'in_file')]),
             (t1_dice_calc, series_qc, [('outputnode.dice_score', 't1_dice_score')]),

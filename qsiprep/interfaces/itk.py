@@ -67,6 +67,11 @@ class InvertITKAffine(SimpleInterface):
         return runtime
 
 
+#: Head movement between a fieldmap and the b=0 reference above which QSIPrep warns.
+FIELDMAP_MAX_ROTATION_DEG = 5.0
+FIELDMAP_MAX_DISPLACEMENT_MM = 10.0
+
+
 def linear_transform_matrix(transform):
     """Return the 4x4 LPS point map (fixed -> moving) of a linear ITK transform.
 
@@ -241,6 +246,62 @@ class GuardRefinedTransform(SimpleInterface):
         out_file = fname_presuffix(source, newpath=runtime.cwd, prefix='guarded_')
         sitk.WriteTransform(sitk.ReadTransform(source), out_file)
         self._results['out_transform'] = out_file
+        return runtime
+
+
+class _FieldmapMotionInputSpec(BaseInterfaceInputSpec):
+    transform = File(
+        exists=True,
+        mandatory=True,
+        desc='the fieldmap-to-b=0 registration (maps b=0 points to fieldmap points)',
+    )
+    brain_mask = File(exists=True, mandatory=True, desc='brain mask of the b=0 reference')
+
+
+class _FieldmapMotionOutputSpec(TraitedSpec):
+    motion = traits.Dict(desc='rotation_deg, displacement_mm and large_motion')
+
+
+class FieldmapMotion(SimpleInterface):
+    """Measure how far the head moved between the fieldmap and the b=0 reference.
+
+    Both images are in scanner coordinates, so the transform that registers them is the
+    movement of the head. The field depends on how the head lies in the scanner: registering
+    the fieldmap aligns it but does not update it, so after a large movement the correction
+    is inaccurate even when the registration is perfect. A registration that failed shows up
+    here as a large movement too; the two cannot be told apart from the transform.
+    """
+
+    input_spec = _FieldmapMotionInputSpec
+    output_spec = _FieldmapMotionOutputSpec
+
+    def _run_interface(self, runtime):
+        transform = linear_transform_matrix(self.inputs.transform)
+        mask = nb.load(self.inputs.brain_mask)
+        voxels = np.argwhere(np.asanyarray(mask.dataobj) > 0)
+        points = nb.affines.apply_affine(mask.affine, voxels) * [-1.0, -1.0, 1.0]  # LPS
+        displacement = float(
+            np.linalg.norm(nb.affines.apply_affine(transform, points) - points, axis=1).mean()
+        )
+        cos_angle = (np.trace(transform[:3, :3]) - 1) / 2
+        rotation = float(np.degrees(np.arccos(np.clip(cos_angle, -1, 1))))
+        large = rotation > FIELDMAP_MAX_ROTATION_DEG or displacement > FIELDMAP_MAX_DISPLACEMENT_MM
+        if large:
+            LOGGER.warning(
+                'The fieldmap was registered to the b=0 reference with a rotation of %.1f deg '
+                'and a displacement of %.1f mm (limits: %g deg, %g mm). Either the head moved '
+                'between the two scans or the registration failed; in both cases the distortion '
+                'correction may be inaccurate.',
+                rotation,
+                displacement,
+                FIELDMAP_MAX_ROTATION_DEG,
+                FIELDMAP_MAX_DISPLACEMENT_MM,
+            )
+        self._results['motion'] = {
+            'rotation_deg': rotation,
+            'displacement_mm': displacement,
+            'large_motion': large,
+        }
         return runtime
 
 

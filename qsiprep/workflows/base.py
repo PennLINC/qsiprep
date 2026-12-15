@@ -1091,6 +1091,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 ('outputnode.confounds', 'inputnode.confounds'),
                 ('outputnode.carpetplot_data', 'inputnode.carpetplot_data'),
                 ('outputnode.fieldmap_hz', 'inputnode.fieldmap_hz'),
+                ('outputnode.fieldmap_motion', 'inputnode.fieldmap_motion'),
             ]),
         ])  # fmt:skip
 
@@ -1229,6 +1230,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             cnr_name = f'inputnode.{output_wfname}_cnr'
             carpetplot_name = f'inputnode.{output_wfname}_carpetplot_data'
             hmc_optimization_name = f'inputnode.{output_wfname}_hmc_optimization_data'
+            fieldmap_motion_name = f'inputnode.{output_wfname}_fieldmap_motion'
             for denoiser_map in written_denoiser_maps():
                 field = denoiser_map.field
                 workflow.connect([
@@ -1260,6 +1262,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                     # forwards hmc_optimization_data when it writes derivatives,
                     # which under a merge it does not.
                     ('outputnode.hmc_optimization_data', hmc_optimization_name),
+                    ('outputnode.fieldmap_motion', fieldmap_motion_name),
                 ]),
             ])  # fmt:skip
 
