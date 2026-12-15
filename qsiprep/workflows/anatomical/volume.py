@@ -680,8 +680,11 @@ was used to restrict the nonlinear registration to the template. """
         (pad_anat_reference_wf, synthstrip_anat_wf, [
             ('outputnode.padded_image', 'inputnode.padded_image'),
         ]),
+        # The brain is cut from the bias-corrected image. With one image ``template`` is the
+        # conformed image before N4 (with several it is the merge of corrected images), and
+        # every registration that uses ``t1_brain`` would otherwise see the receive bias.
         (anat_reference_wf, synthstrip_anat_wf, [
-            ('outputnode.template', 'inputnode.original_image'),
+            ('outputnode.bias_corrected', 'inputnode.original_image'),
         ]),
 
         # SynthSeg
@@ -1115,8 +1118,10 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
 
     workflow.connect([
         (inputnode, t2w_template_wf, [('t2w_images', 'inputnode.images')]),
+        # Bias-corrected for the same reason as the T1w brain; the single-T2w unfatsat image
+        # handed to DRBUDDI and unpile is made from this input too
         (t2w_template_wf, synthstrip_anat_wf, [
-            ('outputnode.template', 'inputnode.original_image'),
+            ('outputnode.bias_corrected', 'inputnode.original_image'),
         ]),
         (synthstrip_anat_wf, t2_brain_to_t1_brain, [('outputnode.brain_image', 'moving_image')]),
         (inputnode, t2_brain_to_t1_brain, [('t1_brain', 'fixed_image')]),
