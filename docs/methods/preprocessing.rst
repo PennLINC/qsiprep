@@ -104,7 +104,10 @@ correction.
 
 The voxelwise gradient deviation map (see :ref:`outputs`) is computed
 separately, with ``CreateGradientNonlinearityBMatrix``, and does not depend
-on whether spatial correction was applied.
+on whether spatial correction was applied. The tool is given the transforms
+that resampled the data, from the output grid back to the corrected native
+frame, so each voxel's gradient deviation is evaluated where that tissue sat
+in the scanner and rotated into the frame of the rotated b-vectors.
 
 Known limitations:
 
@@ -112,9 +115,10 @@ Known limitations:
   :ref:`gradient_files`).
 * No gradient deviation map is written for outputs assembled by
   ``--distortion-group-merge``; the spatial correction is still applied.
-* The deviation map is oriented by a rigid registration TORTOISE estimates
-  itself, not by the coregistration *QSIPrep* applied. The two are close but
-  not identical, and this is recorded in the sidecar.
+* The deviation map is rotated by the linear part of the transforms that
+  resampled the data. A nonlinear stage, such as an intramodal template warp,
+  moves where the coefficients are evaluated but does not rotate the map,
+  just as it does not rotate the b-vectors.
 
 
 **********

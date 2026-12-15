@@ -876,7 +876,10 @@ def test_trxscan_phasediff(data_dir, output_dir, working_dir):
 def test_trxscan_gnl(data_dir, output_dir, working_dir):
     """Score strong gradient nonlinearity with --gradient-file.
 
-    The geometry is restored and the written gradient deviation matches the truth.
+    The geometry is restored and the written gradient deviation matches the truth. The truth
+    is carried to ACPC with QSIPrep's own coregistration, so the deviation map has to follow
+    the transforms that resampled the data: a map left in the raw frame scores 7.5% of the
+    true deviation, one registered by TORTOISE itself 5%, and the right chain 0.04%.
     """
     from qsiprep.tests.trxscan_fixtures import fixture_dir
 
@@ -894,13 +897,13 @@ def test_trxscan_gnl(data_dir, output_dir, working_dir):
         working_dir,
     )
     _assert_topup_quality(score)
-    _expect(score, ('gnl_graddev', 'corr'), lo=0.99)
-    _expect(score, ('gnl_graddev', 'slope'), 0.95, 1.05)
+    _expect(score, ('gnl_graddev', 'corr'), lo=0.9999)
+    _expect(score, ('gnl_graddev', 'slope'), 0.99, 1.01)
     _expect(
         score,
         ('gnl_graddev', 'rms_residual'),
-        hi=0.1 * score['gnl_graddev']['rms_truth_dev'],
-        note='10% of the true gradient deviation',
+        hi=0.01 * score['gnl_graddev']['rms_truth_dev'],
+        note='1% of the true gradient deviation',
     )
 
 
