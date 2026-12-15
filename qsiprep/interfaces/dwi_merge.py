@@ -55,6 +55,14 @@ class MergeDWIsInputSpec(BaseInterfaceInputSpec):
         mandatory=False,
         desc='list of original (pre-HMC) bvec files, used for the merged raw-QC gradients',
     )
+    acquired_bvec_files = InputMultiObject(
+        File(exists=True),
+        mandatory=False,
+        desc=(
+            'one FSL-layout bvec file per input, the acquired (pre-HMC) b-vectors in the '
+            'frame of bvec_files, for the sampling-scheme report'
+        ),
+    )
     merged_prefix = traits.Str(
         desc='name stem for the merged working files (the caller knows the '
         'output name; without it the first input file names them)'
@@ -77,6 +85,13 @@ class MergeDWIsOutputSpec(TraitedSpec):
     merged_raw_dwi = File(exists=True, mandatory=False)
     merged_raw_bvec = File(exists=True, mandatory=False)
     merged_carpetplot_data = File(exists=True)
+    acquired_bvec = File(
+        exists=True,
+        desc='the acquired b-vectors, one per volume of out_dwi (only with acquired_bvec_files)',
+    )
+    acquired_original_images = traits.List(
+        desc='the source file of each volume of out_dwi (only with acquired_bvec_files)',
+    )
 
 
 class MergeDWIs(SimpleInterface):
@@ -175,6 +190,15 @@ class MergeDWIs(SimpleInterface):
             raise NotImplementedError("Can't handle multiple carpetplots in merging")
         if len(self.inputs.carpetplot_data) == 1:
             self._results['merged_carpetplot_data'] = self.inputs.carpetplot_data[0]
+
+        # Concatenation keeps every volume in order, so the acquired b-vectors line
+        # up with out_dwi as they are.
+        if isdefined(self.inputs.acquired_bvec_files):
+            self._results['acquired_bvec'] = combine_bvecs(
+                self.inputs.acquired_bvec_files,
+                output_file=op.join(runtime.cwd, 'acquired.bvec'),
+            )
+            self._results['acquired_original_images'] = self._results['original_images']
 
         if num_dwis == 1:
             return runtime
@@ -324,6 +348,18 @@ class AveragePEPairs(SimpleInterface):
         out_raw_bvec = op.join(runtime.cwd, 'merged_raw.bvec')
         self._results['merged_raw_bvec'] = combine_bvecs(averaged_raw_bvec, out_raw_bvec)
 
+        if isdefined(self.inputs.acquired_bvec_files):
+            acquired, acquired_images = acquired_for_pairs(
+                self.inputs.acquired_bvec_files,
+                self.inputs.bids_dwi_files,
+                image_pairs,
+            )
+            self._results['acquired_bvec'] = combine_bvecs(
+                acquired,
+                op.join(runtime.cwd, 'acquired.bvec'),
+            )
+            self._results['acquired_original_images'] = acquired_images
+
         # Make a new b=0 template
         b0_indices = np.flatnonzero(bvals < self.inputs.b0_threshold)
         b0_ref = ants.AverageImages(
@@ -467,6 +503,34 @@ def find_image_pairs(original_bvecs, bvals, assignments):
         raise Exception('Bvecs do not match - ensure matching bvecs')
 
     return pairs, bvecs
+
+
+def acquired_for_pairs(acquired_bvec_files, bids_dwi_files, image_pairs):
+    """Select the acquired b-vector and source file of each averaged volume.
+
+    Each averaged volume comes from a pair whose members were acquired with the
+    same b-vector (:func:`find_image_pairs` refuses any other), so the first
+    member stands for the pair, as it does for ``merged_raw_bvec``.
+
+    Parameters
+    ----------
+    acquired_bvec_files : list of str
+        FSL-layout bvec files whose columns, concatenated, are the input volumes.
+    bids_dwi_files : list of str
+        The source file of each input volume.
+    image_pairs : list of tuple of int
+        The input volumes averaged into each output volume, in output order.
+
+    Returns
+    -------
+    acquired : (3, N) array
+        The acquired b-vector of each output volume.
+    images : list of str
+        The source file of each output volume.
+    """
+    firsts = [index1 for index1, _ in image_pairs]
+    acquired = combined_bvec_array(acquired_bvec_files)[:, firsts]
+    return acquired, [bids_dwi_files[index] for index in firsts]
 
 
 def angle_between(v1, v2):

@@ -394,7 +394,9 @@ class InteractiveReport(SummaryInterface):
 
 class GradientPlotInputSpec(BaseInterfaceInputSpec):
     orig_bvec_files = InputMultiObject(
-        File(exists=True), mandatory=True, desc='bvecs from DWISplit'
+        File(exists=True),
+        mandatory=True,
+        desc='the acquired bvecs, before head motion correction, in the LPS+ world frame',
     )
     orig_bval_files = InputMultiObject(
         File(exists=True), mandatory=True, desc='bvals from DWISplit'
