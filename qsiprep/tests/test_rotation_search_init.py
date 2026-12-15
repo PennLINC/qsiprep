@@ -171,6 +171,26 @@ def test_search_runs_on_downsampled_images():
     assert 'moving_image' in _incoming_fields(wf, 'rotation_search')
 
 
+def test_one_volume_4d_images_reach_the_search_as_3d(tmp_path, monkeypatch):
+    """Test that a 4D file of one volume, like eddy's b=0 reference, is squeezed."""
+    import nibabel as nb
+    import numpy as np
+
+    from qsiprep.workflows.dwi.registration import _as_3d, init_rotation_search_wf
+
+    monkeypatch.chdir(tmp_path)
+    for shape in ((4, 4, 4), (4, 4, 4, 1)):
+        path = str(tmp_path / f'{len(shape)}d.nii.gz')
+        nb.Nifti1Image(np.ones(shape, 'float32'), np.eye(4)).to_filename(path)
+        assert nb.load(_as_3d(path)).shape == (4, 4, 4)
+
+    _config()
+    wf = init_rotation_search_wf(name='squeeze_search')
+    for side in ('fixed', 'moving'):
+        edge = wf._graph.get_edge_data(wf.get_node(f'{side}_3d'), wf.get_node(f'res_{side}'))
+        assert edge['connect'] == [('out_file', 'in_file')]
+
+
 def _search_edges(wf, registration):
     edges = {
         (src.name, dest.name): meta['connect'] for src, dest, meta in wf._graph.edges(data=True)

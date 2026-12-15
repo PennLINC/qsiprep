@@ -207,6 +207,9 @@ def init_rotation_search_wf(transform='Rigid', name='rotation_search_wf'):
     )
     outputnode = pe.Node(niu.IdentityInterface(fields=['initial_transform']), name='outputnode')
 
+    # Some b=0 references are 4D files of one volume, which RegridToZooms cannot smooth
+    fixed_3d = pe.Node(niu.Function(function=_as_3d, output_names=['out_file']), name='fixed_3d')
+    moving_3d = pe.Node(niu.Function(function=_as_3d, output_names=['out_file']), name='moving_3d')
     res_fixed = pe.Node(RegridToZooms(zooms=(4.0, 4.0, 4.0), smooth=True), name='res_fixed')
     res_moving = pe.Node(RegridToZooms(zooms=(4.0, 4.0, 4.0), smooth=True), name='res_moving')
 
@@ -241,8 +244,10 @@ def init_rotation_search_wf(transform='Rigid', name='rotation_search_wf'):
         )
 
     workflow.connect([
-        (inputnode, res_fixed, [('fixed_image', 'in_file')]),
-        (inputnode, res_moving, [('moving_image', 'in_file')]),
+        (inputnode, fixed_3d, [('fixed_image', 'in_file')]),
+        (inputnode, moving_3d, [('moving_image', 'in_file')]),
+        (fixed_3d, res_fixed, [('out_file', 'in_file')]),
+        (moving_3d, res_moving, [('out_file', 'in_file')]),
         (res_fixed, rotation_search, [('out_file', 'fixed_image')]),
         (res_moving, rotation_search, [('out_file', 'moving_image')]),
         (rotation_search, outputnode, [('output_transform', 'initial_transform')]),
@@ -703,6 +708,20 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
         ])  # fmt:skip
 
     return workflow
+
+
+def _as_3d(in_file):
+    """Drop the fourth dimension of a one-volume file; a 3D file is returned as is."""
+    from pathlib import Path
+
+    import nibabel as nb
+
+    img = nb.load(in_file)
+    if len(img.shape) == 3:
+        return in_file
+    out_file = str(Path.cwd() / 'image_3d.nii.gz')
+    nb.squeeze_image(img).to_filename(out_file)
+    return out_file
 
 
 def _format_masks(mask_file):
