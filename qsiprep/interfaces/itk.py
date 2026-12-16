@@ -280,7 +280,9 @@ class FieldmapMotion(SimpleInterface):
     def _run_interface(self, runtime):
         transform = linear_transform_matrix(self.inputs.transform)
         mask = nb.load(self.inputs.brain_mask)
-        voxels = np.argwhere(np.asanyarray(mask.dataobj) > 0)
+        inside = np.asanyarray(mask.dataobj) > 0
+        # Without a brain mask, average over the whole image rather than over nothing
+        voxels = np.argwhere(inside if inside.any() else np.ones_like(inside))
         points = nb.affines.apply_affine(mask.affine, voxels) * [-1.0, -1.0, 1.0]  # LPS
         displacement = float(
             np.linalg.norm(nb.affines.apply_affine(transform, points) - points, axis=1).mean()
@@ -309,7 +311,12 @@ def _describe_motion(transform, displacement):
 
 
 class _ReversePEMotionInputSpec(BaseInterfaceInputSpec):
-    dwi_file = File(exists=True, mandatory=True, desc='DWI series the fieldmaps correct')
+    forward_files = InputMultiObject(
+        File(exists=True),
+        mandatory=True,
+        desc='images with the phase encoding of the DWI, in order of preference: the first one '
+        'that has a b=0 is the reference',
+    )
     reverse_files = InputMultiObject(
         File(exists=True),
         mandatory=True,
@@ -323,7 +330,8 @@ class _ReversePEMotionInputSpec(BaseInterfaceInputSpec):
 
 class _ReversePEMotionOutputSpec(TraitedSpec):
     motion = traits.List(
-        traits.Dict(), desc='rotation_deg, displacement_mm and large_motion of each reverse file'
+        traits.Dict(),
+        desc='rotation_deg, displacement_mm and large_motion of each reverse file with a b=0',
     )
 
 
@@ -335,7 +343,8 @@ class ReversePEMotion(SimpleInterface):
     registered rigidly to that of the DWI: with FLIRT in workflows that already depend on FSL,
     otherwise with DIPY at 4 mm. Both are good to a few degrees, but DIPY only searches from
     the centers of mass and can misjudge turns of more than about 30 degrees. The movement is
-    only reported: no data is resampled with it.
+    only reported: no data is resampled with it, and files without a b=0 (the high-b shells of
+    a scan split by shell, for example) are left out.
     """
 
     input_spec = _ReversePEMotionInputSpec
@@ -343,21 +352,34 @@ class ReversePEMotion(SimpleInterface):
 
     def _run_interface(self, runtime):
         threshold = self.inputs.b0_threshold
-        fixed = _first_b0(self.inputs.dwi_file, threshold)
+        self._results['motion'] = []
+        forward = (_first_b0(path, threshold) for path in self.inputs.forward_files)
+        fixed = next((image for image in forward if image is not None), None)
+        if fixed is None:
+            LOGGER.warning(
+                'None of the images with the phase encoding of the DWI has a b=0: the head '
+                'movement of the reverse phase-encoded images is not measured.'
+            )
+            return runtime
         values = np.asanyarray(fixed.dataobj)
         head = np.argwhere(values > values.mean())[::50]
         points = nb.affines.apply_affine(fixed.affine, head)
         register = _register_with_flirt if self.inputs.use_flirt else _register_with_dipy
-        self._results['motion'] = []
         for reverse_file in self.inputs.reverse_files:
-            matrix = register(fixed, _first_b0(reverse_file, threshold), runtime.cwd)
+            moving = _first_b0(reverse_file, threshold)
+            if moving is None:
+                LOGGER.warning(
+                    '%s has no b=0: its head movement is not measured.', op.basename(reverse_file)
+                )
+                continue
+            matrix = register(fixed, moving, runtime.cwd)
             displacement = np.linalg.norm(nb.affines.apply_affine(matrix, points) - points, axis=1)
             self._results['motion'].append(_describe_motion(matrix, float(displacement.mean())))
         return runtime
 
 
 def _first_b0(in_file, b0_threshold):
-    """Read the first b=0 volume of a DWI series or EPI fieldmap."""
+    """Read the first b=0 volume of a DWI series or EPI fieldmap, or None if it has none."""
     image = nb.load(in_file)
     data = image.dataobj
     if len(image.shape) > 3:
@@ -366,14 +388,17 @@ def _first_b0(in_file, b0_threshold):
         if bval_file is not None:
             b0s = np.flatnonzero(np.loadtxt(bval_file, ndmin=1) < b0_threshold)
             if not b0s.size:
-                raise ValueError(f'{in_file} has no volume below b={b0_threshold}')
+                return None
             index = int(b0s[0])
         data = data[..., index]
-    return nb.Nifti1Image(np.asarray(data, dtype='float32'), image.affine)
+    data = np.asarray(data, dtype='float32')
+    if data.min() == data.max():  # a blank volume cannot be registered
+        return None
+    return nb.Nifti1Image(data, image.affine)
 
 
 def _register_with_flirt(fixed, moving, cwd):
-    """Register two images with FLIRT and return the RAS matrix from moving to fixed."""
+    """Register two images with FLIRT and return the RAS matrix from fixed to moving."""
     from nipype.interfaces import fsl
 
     paths, to_world = [], []
@@ -396,7 +421,8 @@ def _register_with_flirt(fixed, moving, cwd):
         out_file=op.join(cwd, 'moving_to_fixed.nii.gz'),
         output_type='NIFTI_GZ',
     ).run(cwd=cwd)
-    return to_world[0] @ np.loadtxt(out_matrix) @ np.linalg.inv(to_world[1])
+    # FLIRT's matrix takes the moving image to the fixed one
+    return to_world[1] @ np.linalg.inv(np.loadtxt(out_matrix)) @ np.linalg.inv(to_world[0])
 
 
 def _register_with_dipy(fixed, moving, cwd=None):

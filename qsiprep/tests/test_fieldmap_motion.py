@@ -199,33 +199,36 @@ def _epi_unit(tmp_path, epi_dirs=('j',)):
     )
 
 
-def test_only_reverse_encoded_files_are_measured(tmp_path):
+def test_files_are_split_by_phase_encoding(tmp_path):
     from qsiprep.tests import test_workflows_gradwarp as helpers
-    from qsiprep.workflows.fieldmap.pepolar import reverse_pe_files
+    from qsiprep.workflows.fieldmap.pepolar import pepolar_files_by_polarity
 
-    # The epi with the DWI's own polarity is TOPUP input, not the reverse side
+    # The epi with the DWI's own polarity only stands in for a DWI without a b=0
     unit, epis = _epi_unit(tmp_path, ('j-', 'j'))
-    assert reverse_pe_files(unit) == [epis[1]]
+    assert pepolar_files_by_polarity(unit) == ([unit.dwi_files[0], epis[0]], [epis[1]])
     unit = helpers._rpe_unit(tmp_path)
-    assert reverse_pe_files(unit) == [unit.dwi_files[1]]
-    assert reverse_pe_files(helpers._phasediff_unit()) == []
+    assert pepolar_files_by_polarity(unit) == ([unit.dwi_files[0]], [unit.dwi_files[1]])
+    assert pepolar_files_by_polarity(helpers._phasediff_unit()) == ([], [])
 
 
 def _turned_head(path, angle=0.0, shift=(0.0, 0.0, 0.0), volumes=None):
-    """Write an asymmetric head, moved by a rotation about x and a shift in its header."""
-    grid = np.stack(np.meshgrid(*[np.arange(48) - 23.5] * 3, indexing='ij'), -1) * 4.0
+    """Write an asymmetric head, rotated about x and shifted inside a fixed grid.
+
+    The head moves in the voxels, not in the header: FLIRT ignores the header's position.
+    """
+    angle = np.radians(angle)
+    rotation = np.eye(3)
+    rotation[1:, 1:] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+    grid = np.stack(np.meshgrid(*[np.arange(64) - 31.5] * 3, indexing='ij'), -1) * 4.0
+    grid = (grid - shift) @ rotation
     data = (np.linalg.norm(grid / [60, 80, 65], axis=-1) < 1).astype('float32')
     data += 2 * (np.linalg.norm((grid - [0, 30, 20]) / [25, 15, 20], axis=-1) < 1)
     data += 3 * (np.linalg.norm((grid - [20, -40, -10]) / [12, 20, 15], axis=-1) < 1)
     affine = np.diag([4.0, 4.0, 4.0, 1.0])
-    affine[:3, 3] = -23.5 * 4
-    angle = np.radians(angle)
-    move = np.eye(4)
-    move[1:3, 1:3] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
-    move[:3, 3] = shift
+    affine[:3, 3] = -31.5 * 4
     if volumes:
         data = data[..., None] * np.asarray(volumes, dtype='float32')
-    nb.Nifti1Image(data, move @ affine).to_filename(path)
+    nb.Nifti1Image(data, affine).to_filename(path)
     return str(path)
 
 
@@ -248,7 +251,7 @@ def test_reverse_pe_movement_is_measured(tmp_path, use_flirt):
     ]
     dwi = _turned_head(tmp_path / 'sub-01_dwi.nii.gz')
     still, turned, shifted = (
-        ReversePEMotion(dwi_file=dwi, reverse_files=files, use_flirt=use_flirt)
+        ReversePEMotion(forward_files=dwi, reverse_files=files, use_flirt=use_flirt)
         .run(cwd=str(tmp_path))
         .outputs.motion
     )
@@ -271,6 +274,71 @@ def test_first_b0_is_taken_from_the_gradient_table(tmp_path):
     np.testing.assert_allclose(
         _first_b0(dwi, 100).get_fdata(), reference.get_fdata() * 10, rtol=1e-3
     )
+
+
+def _shell(path, bvals, **kwargs):
+    """Write a series of the head with one volume per b-value."""
+    out_file = _turned_head(path, volumes=[1.0] * len(bvals), **kwargs)
+    bval_file = path.with_name(path.name.replace('.nii.gz', '.bval'))
+    bval_file.write_text(' '.join(map(str, bvals)))
+    return out_file
+
+
+def test_files_without_a_b0_do_not_stop_the_measurement(tmp_path):
+    """Test a scan split by shell, whose high-b files have no b=0 of their own."""
+    from qsiprep.interfaces.itk import ReversePEMotion
+
+    high_ap = _shell(tmp_path / 'sub-01_acq-b2000_dir-AP_dwi.nii.gz', [2000, 2000], angle=40)
+    low_ap = _shell(tmp_path / 'sub-01_acq-b1000_dir-AP_dwi.nii.gz', [0, 1000])
+    high_pa = _shell(tmp_path / 'sub-01_acq-b2000_dir-PA_dwi.nii.gz', [2000, 2000], angle=40)
+    low_pa = _shell(tmp_path / 'sub-01_acq-b1000_dir-PA_dwi.nii.gz', [0, 1000])
+    blank = str(tmp_path / 'sub-01_dir-PA_epi.nii.gz')
+    nb.Nifti1Image(np.zeros((8, 8, 8), 'float32'), np.eye(4)).to_filename(blank)
+
+    def measure(forward, reverse):
+        node = ReversePEMotion(forward_files=forward, reverse_files=reverse)
+        return node.run(cwd=str(tmp_path)).outputs.motion
+
+    (motion,) = measure([high_ap, low_ap], [high_pa, blank, low_pa])
+    assert motion['rotation_deg'] < 1
+    assert measure([high_ap], [low_pa]) == []
+    assert measure([low_ap], [high_pa]) == []
+
+
+def test_movement_is_a_number_without_a_brain_mask(tmp_path):
+    import SimpleITK as sitk
+
+    from qsiprep.interfaces.itk import FieldmapMotion
+
+    mask = tmp_path / 'mask.nii.gz'
+    nb.Nifti1Image(np.zeros((4, 4, 4), dtype='uint8'), np.eye(4)).to_filename(mask)
+    transform = tmp_path / 'transform.txt'
+    sitk.WriteTransform(sitk.TranslationTransform(3, (0.0, 0.0, 12.0)), str(transform))
+    node = FieldmapMotion(transform=str(transform), brain_mask=str(mask))
+    motion = node.run(cwd=str(tmp_path)).outputs.motion
+    assert motion['displacement_mm'] == pytest.approx(12)
+    assert motion['large_motion'] is True
+
+
+@pytest.mark.parametrize(
+    'register',
+    [
+        '_register_with_dipy',
+        pytest.param(
+            '_register_with_flirt',
+            marks=pytest.mark.skipif(not shutil.which('flirt'), reason='needs FLIRT'),
+        ),
+    ],
+)
+def test_both_registrations_map_fixed_points_to_moving_ones(tmp_path, register):
+    from qsiprep.interfaces import itk
+
+    fixed = nb.load(_turned_head(tmp_path / 'fixed.nii.gz'))
+    moving = nb.load(_turned_head(tmp_path / 'moving.nii.gz', angle=20, shift=(5, 12, -8)))
+    matrix = getattr(itk, register)(fixed, moving, str(tmp_path))
+    angle = np.degrees(np.arctan2(matrix[2, 1], matrix[1, 1]))
+    assert angle == pytest.approx(20, abs=1.5)
+    np.testing.assert_allclose(matrix[:3, 3], (5, 12, -8), atol=1.5)
 
 
 @pytest.mark.parametrize(('tool', 'use_flirt'), [('eddy', True), ('tortoise', False)])

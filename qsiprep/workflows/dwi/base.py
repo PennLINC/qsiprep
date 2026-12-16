@@ -26,7 +26,7 @@ from ...utils.misc import DWI2ANAT_DOF_TO_TRANSFORM
 from ...utils.sdc import eddy_applies_topup
 from ..fieldmap.base import unpile_has_gre_prior
 from ..fieldmap.drbuddi import seeds_from_gre
-from ..fieldmap.pepolar import init_extended_pepolar_report_wf, reverse_pe_files
+from ..fieldmap.pepolar import init_extended_pepolar_report_wf, pepolar_files_by_polarity
 
 # dwi workflows
 from ..fieldmap.unwarp import init_fmap_unwarp_report_wf
@@ -474,11 +474,11 @@ def init_dwi_preproc_wf(
         (hmc_wf, fieldmap_motion, [('outputnode.fieldmap_motion', 'in1')]),
         (fieldmap_motion, outputnode, [('out', 'fieldmap_motion')]),
     ])  # fmt:skip
-    reverse_files = reverse_pe_files(unit)
+    forward_files, reverse_files = pepolar_files_by_polarity(unit)
     if reverse_files:
         reverse_pe_motion = pe.Node(
             ReversePEMotion(
-                dwi_file=unit.dwi_files[0],
+                forward_files=forward_files,
                 reverse_files=reverse_files,
                 b0_threshold=config.workflow.b0_threshold,
                 # The eddy workflow already runs FSL tools; the others should not need them

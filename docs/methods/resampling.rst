@@ -56,9 +56,19 @@ search initializes the T2w-to-T1w registration in the anatomical workflow,
 the alignment of a T2w into the b=0 frame before DRBUDDI and unpile, and the
 registrations of the GRE fieldmap and SyN corrections.
 
-With ``--anat-modality none`` the reference is registered to the template
-instead, with a similarity transform in the rotation search since the scale
-is unknown, and only the rigid part of the result is kept.
+The b=0 reference is prepared before it is registered
+(:func:`qsiprep.workflows.dwi.registration.init_registration_input_wf`). It is
+corrected for intensity nonuniformity with ``N4BiasFieldCorrection``, and the
+registration metric is restricted to its SynthStrip brain mask grown by 5 mm,
+which leaves out most of the skull and scalp that the anatomical reference no
+longer has. SynthStrip can cut off part of a strongly turned brain, so it runs
+on a copy turned upright with the result of the rotation search. Only the b=0
+side is masked. The corrected copy is used for registration only: the
+resampled data come from the uncorrected images.
+
+With ``--anat-modality none`` the reference is prepared in the same way and
+registered to the template instead, with a similarity transform in the rotation
+search since the scale is unknown, and only the rigid part of the result is kept.
 
 .. workflow::
     :graph2use: orig
@@ -76,7 +86,10 @@ Subject-level DWI reference
 With ``--dwiref-definition subject``, the references of all the subject's
 distortion groups are first combined into one mid-point template, using the
 transform and number of iterations from ``--dwiref-construction-transform``
-and ``--dwiref-construction-iters``. The starting template is built by
+and ``--dwiref-construction-iters``. Each reference is first corrected with
+``N4BiasFieldCorrection``, and the linear registrations are restricted to the
+first reference's SynthStrip brain mask grown by 5 mm. This mask is made
+without turning the head upright. The starting template is built by
 registering every reference to the first one (with the requested transform for
 ``Rigid`` and ``Affine``, rigidly for ``BSplineSyN`` and ``SyN``) and averaging
 them after resampling each once to their mean position. ``Rigid`` and ``Affine``

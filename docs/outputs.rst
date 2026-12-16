@@ -397,6 +397,11 @@ reference and registered once::
   sub-<label>_from-ACPC_to-subject_mode-image_desc-coreg_xfm.mat
   sub-<label>_desc-templateQC_dwiref.tsv
 
+A reference built from two or more groups is the average of b=0 images that were
+corrected for intensity nonuniformity with N4. The reference of a subject with one
+group, and one built with ``--force t2w-based-dwiref``, come from b=0 images without
+that correction, so their intensities are not comparable with the others.
+
 The per-group ``from-distortiongroup_to-subject`` transform is written only
 when ``--dwiref-construction-transform`` is ``Rigid`` or ``Affine``. The
 nonlinear template builds produce an affine and a warp per group, which do
@@ -506,8 +511,8 @@ phase-encoded images (an ``epi`` fieldmap or a DWI series), the first b=0 of eac
 registered to the first b=0 of the DWI for this purpose only, with FLIRT when
 ``--hmc-method eddy`` is used and with DIPY otherwise. Both are good to a few degrees;
 DIPY can misjudge turns of more than about 30 degrees. The columns are present when
-one of these corrected the distortion, and report the largest values when there are several
-fieldmaps or the output combines several distortion groups:
+one of these corrected the distortion and both sides have a b=0, and report the largest
+values when there are several fieldmaps or the output combines several distortion groups:
 
 ``fieldmap_rotation_deg``
     The rotation of the head, in degrees.
@@ -519,6 +524,12 @@ fieldmaps or the output combines several distortion groups:
     moved, and the field was measured with the head in another position, or the
     registration of the fieldmap failed; the distortion correction may be inaccurate
     in both cases. Check the distortion correction figures in the report.
+
+Small values do not mean that the head moved. The reverse phase-encoded images are compared
+before distortion correction, so their opposite distortions and the error of the registration
+add to the reading: 21 pairs of scans acquired without a known movement read up to 3 degrees
+and 3 mm. GRE fieldmaps are measured differently, so do not compare small values between the
+two kinds of fieldmap.
 
 ``b0_tsnr_median``, ``_mean``, ``_standard_deviation``, ``_p05`` and ``_p95``
 summarize the ``stat-tsnr`` map in the ``ACPC`` brain mask: each voxel's mean

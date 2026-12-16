@@ -129,8 +129,36 @@ def test_direct_acpc_moves_the_prepared_b0():
         ('outputnode.metric_mask', 'moving_image_masks'),
         ('outputnode.out_file', 'moving_image'),
     ]
+    # The search sees the b=0 as it came, and its result turns the head upright for the mask
+    assert ('ref_b0_brain', 'inputnode.moving_image') in _connect(
+        wf, 'inputnode', 'rotation_search_wf'
+    )
+    assert ('t1_brain', 'inputnode.upright_reference') in _connect(
+        wf, 'inputnode', 'moving_input_wf'
+    )
+    assert _connect(wf, 'rotation_search_wf', 'moving_input_wf') == [
+        ('outputnode.initial_transform', 'inputnode.upright_transform')
+    ]
     to_reg = _connect(wf, 'inputnode', 'acpc_reg')
     assert [dst for _, dst in to_reg] == ['fixed_image', 'fixed_image_masks']
+
+
+@pytest.mark.parametrize('target', ['invt1w', 'synb0'])
+def test_syn_affine_moves_the_prepared_b0(target):
+    """Test that only the affine gets the prepared b=0: SyN has to warp the image as it is."""
+    from qsiprep.workflows.fieldmap.syn import init_syn_sdc_wf
+
+    _config()
+    wf = init_syn_sdc_wf(bold_pe='j', target=target)
+    assert sorted(_connect(wf, 'moving_input_wf', 'ref_2_t1')) == [
+        ('outputnode.metric_mask', 'moving_image_masks'),
+        ('outputnode.out_file', 'moving_image'),
+    ]
+    assert _connect(wf, 'inputnode', 'ref_2_t1') == []
+    assert _connect(wf, 'rotation_search_wf', 'moving_input_wf') == [
+        ('outputnode.initial_transform', 'inputnode.upright_transform')
+    ]
+    assert ('bold_ref', 'moving_image') in _connect(wf, 'inputnode', 'syn')
 
 
 # --- b=0 templates

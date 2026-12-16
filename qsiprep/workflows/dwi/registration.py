@@ -654,7 +654,7 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
     rotation_search_wf = init_rotation_search_wf(transform='Similarity')
 
     # The b=0 prepared as for the anatomical coregistration
-    moving_input_wf = init_registration_input_wf(name='moving_input_wf')
+    moving_input_wf = init_registration_input_wf(upright=True, name='moving_input_wf')
 
     # Extract the rigid components of the transform
     itk_to_rigid = pe.Node(AffineToRigid(), name='itk_to_rigid')
@@ -667,9 +667,18 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
         ants.ApplyTransforms(dimension=3, interpolation='BSpline'), name='rigid_warp'
     )
     workflow.connect([
-        (inputnode, moving_input_wf, [('ref_b0_brain', 'inputnode.in_file')]),
-        (inputnode, rotation_search_wf, [('t1_brain', 'inputnode.fixed_image')]),
-        (moving_input_wf, rotation_search_wf, [('outputnode.out_file', 'inputnode.moving_image')]),
+        # The search sees the b=0 as it came: its result is what turns the head upright
+        (inputnode, rotation_search_wf, [
+            ('t1_brain', 'inputnode.fixed_image'),
+            ('ref_b0_brain', 'inputnode.moving_image'),
+        ]),
+        (inputnode, moving_input_wf, [
+            ('ref_b0_brain', 'inputnode.in_file'),
+            ('t1_brain', 'inputnode.upright_reference'),
+        ]),
+        (rotation_search_wf, moving_input_wf, [
+            ('outputnode.initial_transform', 'inputnode.upright_transform'),
+        ]),
         (rotation_search_wf, acpc_reg, [
             ('outputnode.initial_transform', 'initial_moving_transform'),
         ]),

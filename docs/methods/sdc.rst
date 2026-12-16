@@ -303,7 +303,9 @@ the synthetic b=0 above (``synb0``, no inversion needed), with the
 deformation constrained to the phase encoding axis and regularized by an
 average fieldmap template :footcite:p:`fieldmapless3`. The affine that
 brings the T1w and the template onto the b=0 starts from an ``antsAI`` rotation
-search (see :ref:`b0_reg`). It runs after any head motion backend.
+search and uses a b=0 prepared as for the coregistration, with N4 and a brain mask
+(see :ref:`b0_reg`); the deformable step gets the b=0 as it is. It runs after any
+head motion backend.
 
 
 .. _jacobian_methods:
