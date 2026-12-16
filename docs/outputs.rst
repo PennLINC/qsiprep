@@ -503,8 +503,9 @@ the DWI brain mask and the anatomical brain mask.
 Three columns record how far the head moved between a fieldmap and the DWI. For a GRE
 fieldmap the movement comes from its registration to the b=0 reference. For reverse
 phase-encoded images (an ``epi`` fieldmap or a DWI series), the first b=0 of each is
-registered to the first b=0 of the DWI for this purpose only. This measurement
-is good to a few degrees, and underestimates turns of more than about 20 degrees. The columns are present when
+registered to the first b=0 of the DWI for this purpose only, with FLIRT when
+``--hmc-method eddy`` is used and with DIPY otherwise. Both are good to a few degrees;
+DIPY can misjudge turns of more than about 30 degrees. The columns are present when
 one of these corrected the distortion, and report the largest values when there are several
 fieldmaps or the output combines several distortion groups:
 

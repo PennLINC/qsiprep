@@ -5,6 +5,8 @@ measured with the head in another position. A large movement therefore has to be
 automated checks (``desc-image_qc.tsv``), not only in the HTML report.
 """
 
+import shutil
+
 import nibabel as nb
 import numpy as np
 import pandas as pd
@@ -227,7 +229,16 @@ def _turned_head(path, angle=0.0, shift=(0.0, 0.0, 0.0), volumes=None):
     return str(path)
 
 
-def test_reverse_pe_movement_is_measured(tmp_path):
+@pytest.mark.parametrize(
+    'use_flirt',
+    [
+        False,
+        pytest.param(
+            True, marks=pytest.mark.skipif(not shutil.which('flirt'), reason='needs FLIRT')
+        ),
+    ],
+)
+def test_reverse_pe_movement_is_measured(tmp_path, use_flirt):
     from qsiprep.interfaces.itk import ReversePEMotion
 
     moves = [(0, (0, 0, 0)), (15, (0, 0, 0)), (0, (0, 0, 20))]
@@ -237,7 +248,9 @@ def test_reverse_pe_movement_is_measured(tmp_path):
     ]
     dwi = _turned_head(tmp_path / 'sub-01_dwi.nii.gz')
     still, turned, shifted = (
-        ReversePEMotion(dwi_file=dwi, reverse_files=files).run(cwd=str(tmp_path)).outputs.motion
+        ReversePEMotion(dwi_file=dwi, reverse_files=files, use_flirt=use_flirt)
+        .run(cwd=str(tmp_path))
+        .outputs.motion
     )
     assert still['rotation_deg'] < 1
     assert still['displacement_mm'] < 1
@@ -250,17 +263,32 @@ def test_reverse_pe_movement_is_measured(tmp_path):
 
 
 def test_first_b0_is_taken_from_the_gradient_table(tmp_path):
-    import SimpleITK as sitk
-
-    from qsiprep.interfaces.itk import _lowres_first_b0
+    from qsiprep.interfaces.itk import _first_b0
 
     dwi = _turned_head(tmp_path / 'sub-01_dwi.nii.gz', volumes=(1, 10, 100))
     (tmp_path / 'sub-01_dwi.bval').write_text('1000 5 0\n')
-    first_b0 = sitk.GetArrayFromImage(_lowres_first_b0(dwi, 100))
-    reference = sitk.GetArrayFromImage(
-        _lowres_first_b0(_turned_head(tmp_path / 'sub-02_epi.nii.gz'), 100)
+    reference = _first_b0(_turned_head(tmp_path / 'sub-02_epi.nii.gz'), 100)
+    np.testing.assert_allclose(
+        _first_b0(dwi, 100).get_fdata(), reference.get_fdata() * 10, rtol=1e-3
     )
-    np.testing.assert_allclose(first_b0, reference * 10, rtol=1e-3, atol=1e-2)
+
+
+@pytest.mark.parametrize(('tool', 'use_flirt'), [('eddy', True), ('tortoise', False)])
+def test_flirt_is_only_used_with_eddy(tmp_path, monkeypatch, tool, use_flirt):
+    from qsiprep.tests import test_workflows_gradwarp as helpers
+    from qsiprep.workflows.dwi.base import init_dwi_preproc_wf
+
+    monkeypatch.setenv('FSLDIR', '/tmp/fakefsl')
+    helpers._dwi_preproc_cfg(tmp_path)
+    if tool == 'eddy':
+        helpers._cfg_for_fsl(tmp_path, 'topup')
+    else:
+        helpers._cfg_for_diffprep(tmp_path)
+    unit = helpers._rpe_unit(tmp_path)
+    wf = init_dwi_preproc_wf(
+        unit, t2w_sdc=False, output_prefix='sub-01', source_file=unit.dwi_files[0]
+    )
+    assert wf.get_node('reverse_pe_motion').inputs.use_flirt is use_flirt
 
 
 def test_no_fieldmap_leaves_the_qc_table_alone(tmp_path, monkeypatch):

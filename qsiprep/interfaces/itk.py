@@ -25,6 +25,7 @@ from nipype.interfaces.base import (
 )
 from nipype.utils.filemanip import fname_presuffix
 from niworkflows.viz.utils import compose_view
+from scipy import ndimage
 
 from ..utils.bids import find_bval
 from ..viz.utils import plot_acpc
@@ -315,6 +316,9 @@ class _ReversePEMotionInputSpec(BaseInterfaceInputSpec):
         desc='DWI series or EPI fieldmaps with the reverse phase encoding',
     )
     b0_threshold = traits.CInt(100, usedefault=True, desc='volumes below this are b=0s')
+    use_flirt = traits.Bool(
+        False, usedefault=True, desc='register with FLIRT instead of DIPY (requires FSL)'
+    )
 
 
 class _ReversePEMotionOutputSpec(TraitedSpec):
@@ -326,52 +330,34 @@ class _ReversePEMotionOutputSpec(TraitedSpec):
 class ReversePEMotion(SimpleInterface):
     """Measure how far the head moved between a DWI series and its reverse-PE images.
 
-    TOPUP and DRBUDDI estimate this movement along with the field, but their estimate is least
-    reliable after the large movements that matter here. The first b=0 of each file is
-    registered rigidly to that of the DWI, at 4 mm and from the scanner coordinates. The images
-    share a contrast, so the metric is their correlation; mutual information accepted turned
-    heads that had not moved. The measurement takes about a second and is good to a few
-    degrees. It underestimates turns of more than about 20 degrees, but not below the limit. It
-    is only reported: no data is resampled with it.
+    TOPUP also estimates this movement, but it loses track of large turns and cannot see
+    shifts along the phase encoding direction. The first b=0 of each file is therefore
+    registered rigidly to that of the DWI: with FLIRT in workflows that already depend on FSL,
+    otherwise with DIPY at 4 mm. Both are good to a few degrees, but DIPY only searches from
+    the centers of mass and can misjudge turns of more than about 30 degrees. The movement is
+    only reported: no data is resampled with it.
     """
 
     input_spec = _ReversePEMotionInputSpec
     output_spec = _ReversePEMotionOutputSpec
 
     def _run_interface(self, runtime):
-        fixed = _lowres_first_b0(self.inputs.dwi_file, self.inputs.b0_threshold)
-        values = sitk.GetArrayViewFromImage(fixed)
-        head = np.argwhere(values > values.mean())[:, ::-1]
-        points = np.array(
-            [fixed.TransformIndexToPhysicalPoint(voxel.tolist()) for voxel in head[::10]]
-        )
+        threshold = self.inputs.b0_threshold
+        fixed = _first_b0(self.inputs.dwi_file, threshold)
+        values = np.asanyarray(fixed.dataobj)
+        head = np.argwhere(values > values.mean())[::50]
+        points = nb.affines.apply_affine(fixed.affine, head)
+        register = _register_with_flirt if self.inputs.use_flirt else _register_with_dipy
         self._results['motion'] = []
         for reverse_file in self.inputs.reverse_files:
-            moving = _lowres_first_b0(reverse_file, self.inputs.b0_threshold)
-            transform = sitk.Euler3DTransform()
-            transform.SetCenter(points.mean(axis=0).tolist())
-            registration = sitk.ImageRegistrationMethod()
-            registration.SetNumberOfThreads(1)
-            registration.SetMetricAsCorrelation()
-            registration.SetMetricSamplingStrategy(registration.NONE)
-            registration.SetInterpolator(sitk.sitkLinear)
-            registration.SetOptimizerAsRegularStepGradientDescent(
-                learningRate=2.0, minStep=1e-3, numberOfIterations=200, relaxationFactor=0.6
-            )
-            registration.SetOptimizerScalesFromPhysicalShift()
-            registration.SetShrinkFactorsPerLevel([2, 1])
-            registration.SetSmoothingSigmasPerLevel([6, 0])
-            registration.SetSmoothingSigmasAreSpecifiedInPhysicalUnits(True)
-            registration.SetInitialTransform(transform, inPlace=True)
-            registration.Execute(fixed, moving)
-            matrix = linear_transform_matrix(transform)
+            matrix = register(fixed, _first_b0(reverse_file, threshold), runtime.cwd)
             displacement = np.linalg.norm(nb.affines.apply_affine(matrix, points) - points, axis=1)
             self._results['motion'].append(_describe_motion(matrix, float(displacement.mean())))
         return runtime
 
 
-def _lowres_first_b0(in_file, b0_threshold, spacing=4.0):
-    """Read the first b=0 volume of a DWI series or EPI fieldmap at a low resolution."""
+def _first_b0(in_file, b0_threshold):
+    """Read the first b=0 volume of a DWI series or EPI fieldmap."""
     image = nb.load(in_file)
     data = image.dataobj
     if len(image.shape) > 3:
@@ -383,26 +369,78 @@ def _lowres_first_b0(in_file, b0_threshold, spacing=4.0):
                 raise ValueError(f'{in_file} has no volume below b={b0_threshold}')
             index = int(b0s[0])
         data = data[..., index]
-    out = sitk.GetImageFromArray(np.asarray(data, dtype='float32').T)
-    zooms = nb.affines.voxel_sizes(image.affine)
-    lps = np.diag([-1.0, -1.0, 1.0]) @ image.affine[:3]
-    out.SetSpacing(zooms.tolist())
-    out.SetOrigin(lps[:, 3].tolist())
-    # ITK only takes orthonormal directions, which an oblique NIfTI affine may miss by rounding
-    left, _, right = np.linalg.svd(lps[:, :3] / zooms)
-    out.SetDirection((left @ right).ravel().tolist())
-    out = sitk.SmoothingRecursiveGaussian(out, spacing / 2)
-    size = [int(np.ceil(n * zoom / spacing)) for n, zoom in zip(out.GetSize(), zooms, strict=True)]
-    return sitk.Resample(
-        out,
-        size,
-        sitk.Transform(),
-        sitk.sitkLinear,
-        out.GetOrigin(),
-        [spacing] * 3,
-        out.GetDirection(),
-        0.0,
+    return nb.Nifti1Image(np.asarray(data, dtype='float32'), image.affine)
+
+
+def _register_with_flirt(fixed, moving, cwd):
+    """Register two images with FLIRT and return the RAS matrix from moving to fixed."""
+    from nipype.interfaces import fsl
+
+    paths, to_world = [], []
+    for name, image in (('fixed', fixed), ('moving', moving)):
+        # FLIRT's coordinates are the scaled voxel indices only for a left-handed image
+        ornt = nb.orientations.ornt_transform(
+            nb.io_orientation(image.affine), nb.orientations.axcodes2ornt('LAS')
+        )
+        image = image.as_reoriented(ornt)
+        paths.append(op.join(cwd, f'{name}_b0.nii.gz'))
+        image.to_filename(paths[-1])
+        scale = np.diag([*nb.affines.voxel_sizes(image.affine), 1.0])
+        to_world.append(image.affine @ np.linalg.inv(scale))
+    out_matrix = op.join(cwd, 'moving_to_fixed.mat')
+    fsl.FLIRT(
+        reference=paths[0],
+        in_file=paths[1],
+        dof=6,
+        out_matrix_file=out_matrix,
+        out_file=op.join(cwd, 'moving_to_fixed.nii.gz'),
+        output_type='NIFTI_GZ',
+    ).run(cwd=cwd)
+    return to_world[0] @ np.loadtxt(out_matrix) @ np.linalg.inv(to_world[1])
+
+
+def _register_with_dipy(fixed, moving, cwd=None):
+    """Register two images with DIPY and return the RAS matrix from fixed to moving."""
+    from dipy.align.imaffine import (
+        AffineRegistration,
+        MutualInformationMetric,
+        transform_centers_of_mass,
     )
+    from dipy.align.transforms import RigidTransform3D, TranslationTransform3D
+
+    fixed_data, fixed_affine = _lowres(fixed)
+    moving_data, moving_affine = _lowres(moving)
+    registration = AffineRegistration(
+        metric=MutualInformationMetric(nbins=32),
+        level_iters=[200, 100, 50],
+        sigmas=[3, 1, 0],
+        factors=[4, 2, 1],
+        verbosity=0,
+    )
+    matrix = transform_centers_of_mass(fixed_data, fixed_affine, moving_data, moving_affine).affine
+    for transform in (TranslationTransform3D(), RigidTransform3D()):
+        matrix = registration.optimize(
+            fixed_data,
+            moving_data,
+            transform,
+            None,
+            static_grid2world=fixed_affine,
+            moving_grid2world=moving_affine,
+            starting_affine=matrix,
+        ).affine
+    return matrix
+
+
+def _lowres(image, spacing=4.0):
+    """Smooth an image and resample it to a coarser grid with the same axes."""
+    zooms = nb.affines.voxel_sizes(image.affine)
+    factors = spacing / zooms
+    data = ndimage.gaussian_filter(
+        np.asarray(image.dataobj, dtype='float64'), spacing / 2 / zooms, mode='nearest'
+    )
+    shape = [int(np.ceil(n / factor)) for n, factor in zip(data.shape, factors, strict=True)]
+    data = ndimage.affine_transform(data, np.diag(factors), output_shape=shape, order=1)
+    return data, image.affine @ np.diag([*factors, 1.0])
 
 
 class _AffineToRigidInputSpec(BaseInterfaceInputSpec):

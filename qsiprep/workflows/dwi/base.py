@@ -481,6 +481,8 @@ def init_dwi_preproc_wf(
                 dwi_file=unit.dwi_files[0],
                 reverse_files=reverse_files,
                 b0_threshold=config.workflow.b0_threshold,
+                # The eddy workflow already runs FSL tools; the others should not need them
+                use_flirt=hmc_tool == 'eddy',
             ),
             name='reverse_pe_motion',
         )
