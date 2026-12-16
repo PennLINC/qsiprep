@@ -26,6 +26,7 @@ from nipype.interfaces.base import (
 from nipype.utils.filemanip import fname_presuffix
 from niworkflows.viz.utils import compose_view
 
+from ..utils.bids import find_bval
 from ..viz.utils import plot_acpc
 
 LOGGER = logging.getLogger('nipype.interface')
@@ -283,26 +284,125 @@ class FieldmapMotion(SimpleInterface):
         displacement = float(
             np.linalg.norm(nb.affines.apply_affine(transform, points) - points, axis=1).mean()
         )
-        cos_angle = (np.trace(transform[:3, :3]) - 1) / 2
-        rotation = float(np.degrees(np.arccos(np.clip(cos_angle, -1, 1))))
-        large = rotation > FIELDMAP_MAX_ROTATION_DEG or displacement > FIELDMAP_MAX_DISPLACEMENT_MM
-        if large:
-            LOGGER.warning(
-                'The fieldmap was registered to the b=0 reference with a rotation of %.1f deg '
-                'and a displacement of %.1f mm (limits: %g deg, %g mm). Either the head moved '
-                'between the two scans or the registration failed; in both cases the distortion '
-                'correction may be inaccurate.',
-                rotation,
-                displacement,
-                FIELDMAP_MAX_ROTATION_DEG,
-                FIELDMAP_MAX_DISPLACEMENT_MM,
-            )
-        self._results['motion'] = {
-            'rotation_deg': rotation,
-            'displacement_mm': displacement,
-            'large_motion': large,
-        }
+        self._results['motion'] = _describe_motion(transform, displacement)
         return runtime
+
+
+def _describe_motion(transform, displacement):
+    """Summarize a fieldmap-to-DWI movement, and warn when it is large."""
+    cos_angle = (np.trace(transform[:3, :3]) - 1) / 2
+    rotation = float(np.degrees(np.arccos(np.clip(cos_angle, -1, 1))))
+    large = rotation > FIELDMAP_MAX_ROTATION_DEG or displacement > FIELDMAP_MAX_DISPLACEMENT_MM
+    if large:
+        LOGGER.warning(
+            'The fieldmap was registered to the b=0 reference with a rotation of %.1f deg '
+            'and a displacement of %.1f mm (limits: %g deg, %g mm). Either the head moved '
+            'between the two scans or the registration failed; in both cases the distortion '
+            'correction may be inaccurate.',
+            rotation,
+            displacement,
+            FIELDMAP_MAX_ROTATION_DEG,
+            FIELDMAP_MAX_DISPLACEMENT_MM,
+        )
+    return {'rotation_deg': rotation, 'displacement_mm': displacement, 'large_motion': large}
+
+
+class _ReversePEMotionInputSpec(BaseInterfaceInputSpec):
+    dwi_file = File(exists=True, mandatory=True, desc='DWI series the fieldmaps correct')
+    reverse_files = InputMultiObject(
+        File(exists=True),
+        mandatory=True,
+        desc='DWI series or EPI fieldmaps with the reverse phase encoding',
+    )
+    b0_threshold = traits.CInt(100, usedefault=True, desc='volumes below this are b=0s')
+
+
+class _ReversePEMotionOutputSpec(TraitedSpec):
+    motion = traits.List(
+        traits.Dict(), desc='rotation_deg, displacement_mm and large_motion of each reverse file'
+    )
+
+
+class ReversePEMotion(SimpleInterface):
+    """Measure how far the head moved between a DWI series and its reverse-PE images.
+
+    TOPUP and DRBUDDI estimate this movement along with the field, but their estimate is least
+    reliable after the large movements that matter here. The first b=0 of each file is
+    registered rigidly to that of the DWI, at 4 mm and from the scanner coordinates. The images
+    share a contrast, so the metric is their correlation; mutual information accepted turned
+    heads that had not moved. The measurement takes about a second and is good to a few
+    degrees. It underestimates turns of more than about 20 degrees, but not below the limit. It
+    is only reported: no data is resampled with it.
+    """
+
+    input_spec = _ReversePEMotionInputSpec
+    output_spec = _ReversePEMotionOutputSpec
+
+    def _run_interface(self, runtime):
+        fixed = _lowres_first_b0(self.inputs.dwi_file, self.inputs.b0_threshold)
+        values = sitk.GetArrayViewFromImage(fixed)
+        head = np.argwhere(values > values.mean())[:, ::-1]
+        points = np.array(
+            [fixed.TransformIndexToPhysicalPoint(voxel.tolist()) for voxel in head[::10]]
+        )
+        self._results['motion'] = []
+        for reverse_file in self.inputs.reverse_files:
+            moving = _lowres_first_b0(reverse_file, self.inputs.b0_threshold)
+            transform = sitk.Euler3DTransform()
+            transform.SetCenter(points.mean(axis=0).tolist())
+            registration = sitk.ImageRegistrationMethod()
+            registration.SetNumberOfThreads(1)
+            registration.SetMetricAsCorrelation()
+            registration.SetMetricSamplingStrategy(registration.NONE)
+            registration.SetInterpolator(sitk.sitkLinear)
+            registration.SetOptimizerAsRegularStepGradientDescent(
+                learningRate=2.0, minStep=1e-3, numberOfIterations=200, relaxationFactor=0.6
+            )
+            registration.SetOptimizerScalesFromPhysicalShift()
+            registration.SetShrinkFactorsPerLevel([2, 1])
+            registration.SetSmoothingSigmasPerLevel([6, 0])
+            registration.SetSmoothingSigmasAreSpecifiedInPhysicalUnits(True)
+            registration.SetInitialTransform(transform, inPlace=True)
+            registration.Execute(fixed, moving)
+            matrix = linear_transform_matrix(transform)
+            displacement = np.linalg.norm(nb.affines.apply_affine(matrix, points) - points, axis=1)
+            self._results['motion'].append(_describe_motion(matrix, float(displacement.mean())))
+        return runtime
+
+
+def _lowres_first_b0(in_file, b0_threshold, spacing=4.0):
+    """Read the first b=0 volume of a DWI series or EPI fieldmap at a low resolution."""
+    image = nb.load(in_file)
+    data = image.dataobj
+    if len(image.shape) > 3:
+        bval_file = find_bval(in_file)
+        index = 0
+        if bval_file is not None:
+            b0s = np.flatnonzero(np.loadtxt(bval_file, ndmin=1) < b0_threshold)
+            if not b0s.size:
+                raise ValueError(f'{in_file} has no volume below b={b0_threshold}')
+            index = int(b0s[0])
+        data = data[..., index]
+    out = sitk.GetImageFromArray(np.asarray(data, dtype='float32').T)
+    zooms = nb.affines.voxel_sizes(image.affine)
+    lps = np.diag([-1.0, -1.0, 1.0]) @ image.affine[:3]
+    out.SetSpacing(zooms.tolist())
+    out.SetOrigin(lps[:, 3].tolist())
+    # ITK only takes orthonormal directions, which an oblique NIfTI affine may miss by rounding
+    left, _, right = np.linalg.svd(lps[:, :3] / zooms)
+    out.SetDirection((left @ right).ravel().tolist())
+    out = sitk.SmoothingRecursiveGaussian(out, spacing / 2)
+    size = [int(np.ceil(n * zoom / spacing)) for n, zoom in zip(out.GetSize(), zooms, strict=True)]
+    return sitk.Resample(
+        out,
+        size,
+        sitk.Transform(),
+        sitk.sitkLinear,
+        out.GetOrigin(),
+        [spacing] * 3,
+        out.GetDirection(),
+        0.0,
+    )
 
 
 class _AffineToRigidInputSpec(BaseInterfaceInputSpec):

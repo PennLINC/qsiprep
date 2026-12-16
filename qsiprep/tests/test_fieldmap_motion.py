@@ -1,4 +1,4 @@
-"""Head movement between a GRE fieldmap and the DWI reaches the QC table, log and report.
+"""Head movement between a fieldmap and the DWI reaches the QC table, log and report.
 
 Registering a fieldmap aligns it with the b=0 but does not update the field, which was
 measured with the head in another position. A large movement therefore has to be visible to
@@ -170,3 +170,100 @@ def test_every_backend_hands_out_the_movement(tmp_path, monkeypatch, backend, us
     assert field == 'outputnode.fieldmap_motion'
     inner = wf.get_node(name)
     assert any(node.name == 'fieldmap_motion' for node in inner._get_all_nodes())
+
+
+# --- Reverse phase-encoded fieldmaps
+
+
+def _epi_unit(tmp_path, epi_dirs=('j',)):
+    """Build a ``j-`` DWI corrected with one epi fieldmap per direction in ``epi_dirs``."""
+    from qsiplan.models import CorrectionMethod
+
+    from qsiprep.tests.gradient_fixtures import write_dwi_with_gradients
+    from qsiprep.tests.preproc_factory import make_preproc_unit
+
+    dwi = write_dwi_with_gradients(tmp_path / 'sub-01_dir-AP_dwi.nii.gz')
+    epis = [str(tmp_path / f'sub-01_run-{i}_epi.nii.gz') for i in range(len(epi_dirs))]
+    for path in epis:
+        nb.Nifti1Image(np.ones((4, 4, 4), 'float32'), np.eye(4)).to_filename(path)
+    return (
+        make_preproc_unit(
+            [dwi],
+            method=CorrectionMethod.PEPOLAR,
+            pe_dirs={dwi: 'j-', **dict(zip(epis, epi_dirs, strict=True))},
+            estimation_sources=[dwi, *epis],
+        ),
+        epis,
+    )
+
+
+def test_only_reverse_encoded_files_are_measured(tmp_path):
+    from qsiprep.tests import test_workflows_gradwarp as helpers
+    from qsiprep.workflows.fieldmap.pepolar import reverse_pe_files
+
+    # The epi with the DWI's own polarity is TOPUP input, not the reverse side
+    unit, epis = _epi_unit(tmp_path, ('j-', 'j'))
+    assert reverse_pe_files(unit) == [epis[1]]
+    unit = helpers._rpe_unit(tmp_path)
+    assert reverse_pe_files(unit) == [unit.dwi_files[1]]
+    assert reverse_pe_files(helpers._phasediff_unit()) == []
+
+
+def _turned_head(path, angle=0.0, shift=(0.0, 0.0, 0.0), volumes=None):
+    """Write an asymmetric head, moved by a rotation about x and a shift in its header."""
+    grid = np.stack(np.meshgrid(*[np.arange(48) - 23.5] * 3, indexing='ij'), -1) * 4.0
+    data = (np.linalg.norm(grid / [60, 80, 65], axis=-1) < 1).astype('float32')
+    data += 2 * (np.linalg.norm((grid - [0, 30, 20]) / [25, 15, 20], axis=-1) < 1)
+    data += 3 * (np.linalg.norm((grid - [20, -40, -10]) / [12, 20, 15], axis=-1) < 1)
+    affine = np.diag([4.0, 4.0, 4.0, 1.0])
+    affine[:3, 3] = -23.5 * 4
+    angle = np.radians(angle)
+    move = np.eye(4)
+    move[1:3, 1:3] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+    move[:3, 3] = shift
+    if volumes:
+        data = data[..., None] * np.asarray(volumes, dtype='float32')
+    nb.Nifti1Image(data, move @ affine).to_filename(path)
+    return str(path)
+
+
+def test_reverse_pe_movement_is_measured(tmp_path):
+    from qsiprep.interfaces.itk import ReversePEMotion
+
+    moves = [(0, (0, 0, 0)), (15, (0, 0, 0)), (0, (0, 0, 20))]
+    files = [
+        _turned_head(tmp_path / f'sub-01_run-{i}_epi.nii.gz', *move)
+        for i, move in enumerate(moves)
+    ]
+    dwi = _turned_head(tmp_path / 'sub-01_dwi.nii.gz')
+    still, turned, shifted = (
+        ReversePEMotion(dwi_file=dwi, reverse_files=files).run(cwd=str(tmp_path)).outputs.motion
+    )
+    assert still['rotation_deg'] < 1
+    assert still['displacement_mm'] < 1
+    assert not still['large_motion']
+    assert turned['rotation_deg'] == pytest.approx(15, abs=1.5)
+    assert turned['large_motion']
+    assert shifted['displacement_mm'] == pytest.approx(20, abs=1.5)
+    assert shifted['rotation_deg'] < 1
+    assert shifted['large_motion']
+
+
+def test_first_b0_is_taken_from_the_gradient_table(tmp_path):
+    import SimpleITK as sitk
+
+    from qsiprep.interfaces.itk import _lowres_first_b0
+
+    dwi = _turned_head(tmp_path / 'sub-01_dwi.nii.gz', volumes=(1, 10, 100))
+    (tmp_path / 'sub-01_dwi.bval').write_text('1000 5 0\n')
+    first_b0 = sitk.GetArrayFromImage(_lowres_first_b0(dwi, 100))
+    reference = sitk.GetArrayFromImage(
+        _lowres_first_b0(_turned_head(tmp_path / 'sub-02_epi.nii.gz'), 100)
+    )
+    np.testing.assert_allclose(first_b0, reference * 10, rtol=1e-3, atol=1e-2)
+
+
+def test_no_fieldmap_leaves_the_qc_table_alone(tmp_path, monkeypatch):
+    """Test the empty list that an output without a fieldmap hands to SeriesQC."""
+    table, _ = _series_qc(tmp_path, monkeypatch, [])
+    assert not [column for column in table if column.startswith('fieldmap_')]

@@ -122,10 +122,10 @@ QC_WARNINGS_TEMPLATE = """\t<div class="alert alert-warning" role="alert">
 
 FIELDMAP_MOTION_TEMPLATE = """\t<div class="alert alert-warning" role="alert">
 \t\t<strong>Large movement between the fieldmap and the DWI.</strong>
-\t\tRegistering the GRE fieldmap to the DWI took a rotation of {rotation:.1f}&deg; and a
+\t\tRegistering the fieldmap to the DWI took a rotation of {rotation:.1f}&deg; and a
 \t\tdisplacement of {displacement:.1f} mm. Either the head moved between the two scans, in
 \t\twhich case the field itself also changed, or the registration failed. In both cases the
-\t\tdistortion correction may be inaccurate: check the fieldmap registration figure. See
+\t\tdistortion correction may be inaccurate: check the distortion correction figures. See
 \t\t<code>fieldmap_rotation_deg</code>,
 \t\t<code>fieldmap_displacement_mm</code> and <code>fieldmap_large_motion</code> in
 \t\t<code>desc-image_qc.tsv</code>.
@@ -628,8 +628,8 @@ class _SeriesQCInputSpec(BaseInterfaceInputSpec):
     mni_dice_score = traits.Float()
     fieldmap_motion = InputMultiObject(
         traits.Dict(),
-        desc='head movement between the GRE fieldmap and the b=0 (FieldmapMotion), for each '
-        'distortion group of the output',
+        desc='head movement between the DWI and each of its GRE or reverse phase-encoded '
+        'fieldmaps (FieldmapMotion), over the distortion groups of the output',
     )
     grad_dev_file = File(exists=True, desc='gradient deviation tensor map in t1 space')
     gradwarp_field = File(exists=True, desc='applied gradwarp displacement field')
@@ -666,7 +666,7 @@ class _SeriesQCOutputSpec(TraitedSpec):
     qc_warnings_report = File(
         exists=True,
         desc='HTML reportlet naming QC stages DSI Studio or cs_dmri could not measure, and '
-        'warning of a large head movement between the GRE fieldmap and the DWI. Undefined '
+        'warning of a large head movement between a fieldmap and the DWI. Undefined '
         'when there is nothing to warn about.',
     )
 
@@ -704,7 +704,7 @@ class SeriesQC(SimpleInterface):
 
         warning_reports = []
         if isdefined(self.inputs.fieldmap_motion) and self.inputs.fieldmap_motion:
-            # The worst of the output's distortion groups
+            # The worst of the output's fieldmaps
             groups = self.inputs.fieldmap_motion
             rotation = max(group['rotation_deg'] for group in groups)
             displacement = max(group['displacement_mm'] for group in groups)

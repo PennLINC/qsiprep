@@ -18,6 +18,7 @@ from qsiplan.models import CorrectionMethod
 from ... import config
 from ...interfaces import DerivativesDataSink, DerivativesMaybeDataSink
 from ...interfaces.confounds import DMRISummary
+from ...interfaces.itk import ReversePEMotion
 from ...interfaces.reports import DiffusionSummary
 from ...interfaces.utils import TestInput
 from ...utils.eddy_config import eddy_applies_gre
@@ -25,7 +26,7 @@ from ...utils.misc import DWI2ANAT_DOF_TO_TRANSFORM
 from ...utils.sdc import eddy_applies_topup
 from ..fieldmap.base import unpile_has_gre_prior
 from ..fieldmap.drbuddi import seeds_from_gre
-from ..fieldmap.pepolar import init_extended_pepolar_report_wf
+from ..fieldmap.pepolar import init_extended_pepolar_report_wf, reverse_pe_files
 
 # dwi workflows
 from ..fieldmap.unwarp import init_fmap_unwarp_report_wf
@@ -245,7 +246,7 @@ def init_dwi_preproc_wf(
                 'raw_concatenated',
                 'carpetplot_data',
                 'fieldmap_hz',
-                # Only defined when a GRE fieldmap was used
+                # One entry per GRE or reverse phase-encoded fieldmap, empty without one
                 'fieldmap_motion',
                 # Only written out by the TORTOISE/DIFFPREP backend.
                 'ec_jacobian_images',
@@ -468,7 +469,22 @@ def init_dwi_preproc_wf(
             (fmap_unwarp_report_wf, ds_report_sdc, [('outputnode.report', 'in_file')]),
         ])  # fmt:skip
 
-    workflow.connect([(hmc_wf, outputnode, [('outputnode.fieldmap_motion', 'fieldmap_motion')])])
+    fieldmap_motion = pe.Node(niu.Merge(2), name='fieldmap_motion', run_without_submitting=True)
+    workflow.connect([
+        (hmc_wf, fieldmap_motion, [('outputnode.fieldmap_motion', 'in1')]),
+        (fieldmap_motion, outputnode, [('out', 'fieldmap_motion')]),
+    ])  # fmt:skip
+    reverse_files = reverse_pe_files(unit)
+    if reverse_files:
+        reverse_pe_motion = pe.Node(
+            ReversePEMotion(
+                dwi_file=unit.dwi_files[0],
+                reverse_files=reverse_files,
+                b0_threshold=config.workflow.b0_threshold,
+            ),
+            name='reverse_pe_motion',
+        )
+        workflow.connect([(reverse_pe_motion, fieldmap_motion, [('motion', 'in2')])])
 
     if eddy_applies_topup(unit) or eddy_applies_gre(unit):
         workflow.connect([(hmc_wf, outputnode, [('outputnode.fieldmap_hz', 'fieldmap_hz')])])

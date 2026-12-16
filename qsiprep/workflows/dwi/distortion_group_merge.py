@@ -76,8 +76,8 @@ def init_distortion_group_merge_wf(
         (``outputnode.hmc_optimization_data`` of its ``dwi_preproc_wf``); only
         consumed when the run writes the ``hmcOptimization`` derivative
     ``[workflow_name]_fieldmap_motion``
-        One input for each input image. The head movement between the unit's GRE
-        fieldmap and its DWI, undefined without one
+        One input for each input image. The head movements between the unit's
+        fieldmaps and its DWI, empty without a fieldmap
     ``[workflow_name]_confounds``
         One input for each input image. Path to the confounds files
     ``[workflow_name]_b0_ref``

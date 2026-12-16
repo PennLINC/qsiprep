@@ -115,7 +115,7 @@ sections:
   reportlets:
   - bids: {datatype: figures, desc: summary, suffix: dwi}
   # Written by SeriesQC only when DSI Studio or cs_dmri could not compute a QC stage, or
-  # when the head moved far between the GRE fieldmap and the DWI.
+  # when the head moved far between a fieldmap and the DWI.
   - bids: {datatype: figures, desc: qcwarnings, suffix: dwi}
     subtitle: Quality control warnings
   # XXX: Appears to have no producer. Check.

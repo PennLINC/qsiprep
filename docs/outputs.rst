@@ -500,10 +500,13 @@ The motion summaries are ``mean_fd`` and ``max_fd``, ``max_translation`` and
 and ``max_rel_rotation``. ``t1_dice_distance`` is the Dice distance between
 the DWI brain mask and the anatomical brain mask.
 
-Three columns record how far the head moved between a GRE fieldmap and the DWI,
-according to the registration of the fieldmap to the b=0 reference. They are present only
-when a GRE fieldmap was used, and an output that combines several distortion groups
-reports the largest values among them:
+Three columns record how far the head moved between a fieldmap and the DWI. For a GRE
+fieldmap the movement comes from its registration to the b=0 reference. For reverse
+phase-encoded images (an ``epi`` fieldmap or a DWI series), the first b=0 of each is
+registered to the first b=0 of the DWI for this purpose only. This measurement
+is good to a few degrees, and underestimates turns of more than about 20 degrees. The columns are present when
+one of these corrected the distortion, and report the largest values when there are several
+fieldmaps or the output combines several distortion groups:
 
 ``fieldmap_rotation_deg``
     The rotation of the head, in degrees.
@@ -514,7 +517,7 @@ reports the largest values among them:
     then also writes a warning to its log and to the HTML report. Either the head
     moved, and the field was measured with the head in another position, or the
     registration of the fieldmap failed; the distortion correction may be inaccurate
-    in both cases. Check the fieldmap registration figure in the report.
+    in both cases. Check the distortion correction figures in the report.
 
 ``b0_tsnr_median``, ``_mean``, ``_standard_deviation``, ``_p05`` and ``_p95``
 summarize the ``stat-tsnr`` map in the ``ACPC`` brain mask: each voxel's mean

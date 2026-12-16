@@ -359,7 +359,7 @@ def init_dwi_finalize_wf(
                 'carpetplot_data',
                 # Only written out if TOPUP was used
                 'fieldmap_hz',
-                # Only defined when a GRE fieldmap was used
+                # One entry per GRE or reverse phase-encoded fieldmap, empty without one
                 'fieldmap_motion',
                 # Transforms to ACPC space, in the order they apply
                 'sdc_transform_files',
