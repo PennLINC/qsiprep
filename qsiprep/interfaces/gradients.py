@@ -400,13 +400,15 @@ class ComposeTransformsOutputSpec(TraitedSpec):
         traits.List(File(exists=True)),
         desc="each volume's ANTs-ordered transforms to output_grid",
     )
+    # nipype turns a relative value into a path when it reloads saved outputs, unless
+    # the trait also accepts a string. An Enum does not count as one.
     sdc_warp_transforms = OutputMultiObject(
-        traits.Either(File(exists=True), traits.Enum('identity')),
+        traits.Either(File(exists=True), traits.String(regex='^identity$')),
         desc='ANTs-ordered transforms that move the SDC displacement field from the '
         'corrected DWI frame to the output (ACPC) grid, for volume 0',
     )
     hmc_corrected_transforms = OutputMultiObject(
-        traits.Either(File(exists=True), traits.Enum('identity')),
+        traits.Either(File(exists=True), traits.String(regex='^identity$')),
         desc='ANTs-ordered transforms that move an image already in the head-motion-'
         'corrected DWI frame (such as the SHORELine CNR map) to the output grid, '
         'for volume 0',

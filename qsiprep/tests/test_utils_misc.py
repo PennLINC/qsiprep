@@ -167,6 +167,29 @@ def test_check_denoise_window_warns_when_unused(caplog, denoise_method, window, 
         assert expected in messages
 
 
+@pytest.mark.parametrize(
+    ('denoise_method', 'warns'),
+    [
+        ('patch2self', True),
+        ('dwidenoise', False),
+        ('dwidenoise2', False),
+        ('svht', False),
+        ('none', False),
+    ],
+)
+def test_check_denoise_method_discourages_patch2self(caplog, denoise_method, warns):
+    """Test that only patch2self draws the warning about misplaced trailing volumes (#1213)."""
+    from qsiprep.cli.parser import check_denoise_method
+
+    with caplog.at_level(logging.WARNING, logger='cli'):
+        check_denoise_method(denoise_method)
+
+    messages = ' '.join(record.message for record in caplog.records)
+    assert ('not recommended' in messages) is warns
+    if warns:
+        assert 'issues/1213' in messages
+
+
 def test_check_denoise_window_errors_for_patch2self(caplog):
     """Test that an explicit window is an error for patch2self, which never had a window."""
     from qsiprep.cli.parser import check_denoise_window

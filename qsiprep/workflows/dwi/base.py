@@ -18,6 +18,7 @@ from qsiplan.models import CorrectionMethod
 from ... import config
 from ...interfaces import DerivativesDataSink, DerivativesMaybeDataSink
 from ...interfaces.confounds import DMRISummary
+from ...interfaces.itk import ReversePEMotion
 from ...interfaces.reports import DiffusionSummary
 from ...interfaces.utils import TestInput
 from ...utils.eddy_config import eddy_applies_gre
@@ -25,7 +26,7 @@ from ...utils.misc import DWI2ANAT_DOF_TO_TRANSFORM
 from ...utils.sdc import eddy_applies_topup
 from ..fieldmap.base import unpile_has_gre_prior
 from ..fieldmap.drbuddi import seeds_from_gre
-from ..fieldmap.pepolar import init_extended_pepolar_report_wf
+from ..fieldmap.pepolar import init_extended_pepolar_report_wf, pepolar_files_by_polarity
 
 # dwi workflows
 from ..fieldmap.unwarp import init_fmap_unwarp_report_wf
@@ -232,6 +233,7 @@ def init_dwi_preproc_wf(
                 'bval_files',
                 'bvec_files',
                 'b0_ref_image',
+                'dwiref_anchor_image',
                 'b0_indices',
                 'dwi_mask',
                 'hmc_xforms',
@@ -244,6 +246,8 @@ def init_dwi_preproc_wf(
                 'raw_concatenated',
                 'carpetplot_data',
                 'fieldmap_hz',
+                # One entry per GRE or reverse phase-encoded fieldmap, empty without one
+                'fieldmap_motion',
                 # Only written out by the TORTOISE/DIFFPREP backend.
                 'ec_jacobian_images',
                 # Only written out when DRBUDDI ran: TORTOISE's LSR ratios.
@@ -381,11 +385,30 @@ def init_dwi_preproc_wf(
                 ]),
             ])  # fmt:skip
 
+    # --force t2w-based-dwiref: where DRBUDDI placed the T2w on this group's
+    # b=0, that T2w (the anchor) decides where the group goes; reports and
+    # outputs keep the b=0.
+    uses_drbuddi = unit.run.stage_with('drbuddi') is not None
+    anchored = bool(
+        config.workflow.force_t2w_based_dwiref and uses_drbuddi and t2w_sdc and not dwi_only
+    )
+    if config.workflow.force_t2w_based_dwiref and not uses_drbuddi:
+        config.loggers.workflow.warning(
+            '--force t2w-based-dwiref has no effect on %s: it is not corrected with '
+            'DRBUDDI, so it is anchored to its own b=0, unlike groups that are.',
+            ', '.join(str(f) for f in unit.dwi_files),
+        )
+    # Every DRBUDDI branch sets dwiref_anchor; leaving it unset would fail the
+    # registration rather than quietly anchor this group to its b=0.
+    anchor_field = 'outputnode.dwiref_anchor' if anchored else 'outputnode.b0_template'
+    workflow.connect([(hmc_wf, outputnode, [(anchor_field, 'dwiref_anchor_image')])])
+
     if not dwi_only:
         # calculate dwi registration to T1w
         b0_coreg_wf = init_b0_to_anat_registration_wf(
             write_report=True,
             transform_type=DWI2ANAT_DOF_TO_TRANSFORM[config.workflow.dwi2anat_dof],
+            anchored=anchored,
         )
     else:
         b0_coreg_wf = init_direct_b0_acpc_wf(write_report=True)
@@ -445,6 +468,25 @@ def init_dwi_preproc_wf(
             ]),
             (fmap_unwarp_report_wf, ds_report_sdc, [('outputnode.report', 'in_file')]),
         ])  # fmt:skip
+
+    fieldmap_motion = pe.Node(niu.Merge(2), name='fieldmap_motion', run_without_submitting=True)
+    workflow.connect([
+        (hmc_wf, fieldmap_motion, [('outputnode.fieldmap_motion', 'in1')]),
+        (fieldmap_motion, outputnode, [('out', 'fieldmap_motion')]),
+    ])  # fmt:skip
+    forward_files, reverse_files = pepolar_files_by_polarity(unit)
+    if reverse_files:
+        reverse_pe_motion = pe.Node(
+            ReversePEMotion(
+                forward_files=forward_files,
+                reverse_files=reverse_files,
+                b0_threshold=config.workflow.b0_threshold,
+                # The eddy workflow already runs FSL tools; the others should not need them
+                use_flirt=hmc_tool == 'eddy',
+            ),
+            name='reverse_pe_motion',
+        )
+        workflow.connect([(reverse_pe_motion, fieldmap_motion, [('motion', 'in2')])])
 
     if eddy_applies_topup(unit) or eddy_applies_gre(unit):
         workflow.connect([(hmc_wf, outputnode, [('outputnode.fieldmap_hz', 'fieldmap_hz')])])
@@ -554,7 +596,7 @@ def init_dwi_preproc_wf(
             ('subjects_dir', 'inputnode.subjects_dir'),
             ('subject_id', 'inputnode.subject_id'),
         ]),
-        (hmc_wf, b0_coreg_wf, [('outputnode.b0_template', 'inputnode.ref_b0_brain')]),
+        (hmc_wf, b0_coreg_wf, [(anchor_field, 'inputnode.ref_b0_brain')]),
         (hmc_wf, summary, [('outputnode.sdc_method', 'distortion_correction')]),
         (b0_coreg_wf, ds_report_coreg, [('outputnode.report', 'in_file')]),
         (b0_coreg_wf, outputnode, [
@@ -563,6 +605,10 @@ def init_dwi_preproc_wf(
             ('outputnode.coreg_metric', 'coreg_score'),
         ]),
     ])  # fmt:skip
+    if anchored:
+        workflow.connect(
+            [(hmc_wf, b0_coreg_wf, [('outputnode.b0_template', 'inputnode.report_b0')])]
+        )
 
     # Compute and gather confounds
     confounds_wf = init_dwi_confs_wf()

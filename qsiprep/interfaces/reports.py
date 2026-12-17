@@ -120,6 +120,18 @@ QC_WARNINGS_TEMPLATE = """\t<div class="alert alert-warning" role="alert">
 \t</div>
 """
 
+FIELDMAP_MOTION_TEMPLATE = """\t<div class="alert alert-warning" role="alert">
+\t\t<strong>Large movement between the fieldmap and the DWI.</strong>
+\t\tRegistering the fieldmap to the DWI took a rotation of {rotation:.1f}&deg; and a
+\t\tdisplacement of {displacement:.1f} mm. Either the head moved between the two scans, in
+\t\twhich case the field itself also changed, or the registration failed. In both cases the
+\t\tdistortion correction may be inaccurate: check the distortion correction figures. See
+\t\t<code>fieldmap_rotation_deg</code>,
+\t\t<code>fieldmap_displacement_mm</code> and <code>fieldmap_large_motion</code> in
+\t\t<code>desc-image_qc.tsv</code>.
+\t</div>
+"""
+
 INTERACTIVE_TEMPLATE = """
 <script src="https://unpkg.com/vue"></script>
 <script src="https://nipreps.github.io/dmriprep-viewer/dmriprepReport.umd.min.js"></script>
@@ -614,6 +626,11 @@ class _SeriesQCInputSpec(BaseInterfaceInputSpec):
     t1_tsnr_file = File(exists=True, desc='b=0 temporal SNR map in t1 space')
     t1_dice_score = traits.Float()
     mni_dice_score = traits.Float()
+    fieldmap_motion = InputMultiObject(
+        traits.Dict(),
+        desc='head movement between the DWI and each of its GRE or reverse phase-encoded '
+        'fieldmaps (FieldmapMotion), over the distortion groups of the output',
+    )
     grad_dev_file = File(exists=True, desc='gradient deviation tensor map in t1 space')
     gradwarp_field = File(exists=True, desc='applied gradwarp displacement field')
     gradwarp_mask_file = File(exists=True, desc='brain mask in the space of gradwarp_field')
@@ -648,8 +665,9 @@ class _SeriesQCOutputSpec(TraitedSpec):
     series_qc_file = File(exists=True)
     qc_warnings_report = File(
         exists=True,
-        desc='HTML reportlet naming QC stages DSI Studio or cs_dmri could not measure. '
-        'Undefined when every stage succeeded.',
+        desc='HTML reportlet naming QC stages DSI Studio or cs_dmri could not measure, and '
+        'warning of a large head movement between a fieldmap and the DWI. Undefined '
+        'when there is nothing to warn about.',
     )
 
 
@@ -683,6 +701,21 @@ class SeriesQC(SimpleInterface):
             image_qc['t1_dice_distance'] = [self.inputs.t1_dice_score]
         if isdefined(self.inputs.mni_dice_score):
             image_qc['mni_dice_distance'] = [self.inputs.mni_dice_score]
+
+        warning_reports = []
+        if isdefined(self.inputs.fieldmap_motion) and self.inputs.fieldmap_motion:
+            # The worst of the output's fieldmaps
+            groups = self.inputs.fieldmap_motion
+            rotation = max(group['rotation_deg'] for group in groups)
+            displacement = max(group['displacement_mm'] for group in groups)
+            large_motion = any(group['large_motion'] for group in groups)
+            image_qc['fieldmap_rotation_deg'] = [rotation]
+            image_qc['fieldmap_displacement_mm'] = [displacement]
+            image_qc['fieldmap_large_motion'] = [large_motion]
+            if large_motion:
+                warning_reports.append(
+                    FIELDMAP_MOTION_TEMPLATE.format(rotation=rotation, displacement=displacement)
+                )
 
         if isdefined(self.inputs.t1_mask_file):
             if isdefined(self.inputs.t1_cnr_file):
@@ -742,13 +775,16 @@ class SeriesQC(SimpleInterface):
         self._results['series_qc_file'] = output
 
         if qc_warnings:
-            report = op.join(runtime.cwd, 'qc_warnings.html')
             items = '\n'.join(
                 f'\t\t\t<li>{html.escape(label)}: {html.escape(message)}</li>'
                 for label, message in qc_warnings
             )
+            warning_reports.append(QC_WARNINGS_TEMPLATE.format(items=items))
+
+        if warning_reports:
+            report = op.join(runtime.cwd, 'qc_warnings.html')
             with open(report, 'w') as fobj:
-                fobj.write(QC_WARNINGS_TEMPLATE.format(items=items))
+                fobj.write('\n'.join(warning_reports))
             self._results['qc_warnings_report'] = report
 
         return runtime

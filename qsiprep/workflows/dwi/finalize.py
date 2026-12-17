@@ -359,6 +359,8 @@ def init_dwi_finalize_wf(
                 'carpetplot_data',
                 # Only written out if TOPUP was used
                 'fieldmap_hz',
+                # One entry per GRE or reverse phase-encoded fieldmap, empty without one
+                'fieldmap_motion',
                 # Transforms to ACPC space, in the order they apply
                 'sdc_transform_files',
                 # Native denoiser maps, their written paths and the denoiser's
@@ -939,7 +941,7 @@ def init_dwi_finalize_wf(
             run_without_submitting=True,
             mem_gb=DEFAULT_MEMORY_MIN_GB,
         )
-        # Only written when DSI Studio or cs_dmri could not measure a QC stage; see SeriesQC.
+        # Only written when there is something to warn about; see SeriesQC.
         ds_report_qc_warnings = pe.Node(
             DerivativesMaybeDataSink(
                 datatype='figures',
@@ -1044,15 +1046,9 @@ def init_dwi_finalize_wf(
                     ]),
                 ])  # fmt:skip
 
-            # Known approximation: the tool orients the L matrix with a rigid
-            # transform it estimates itself from these two images
-            # (``rigid_trans = RigidRegisterImages(final_b0, initial_b0)`` in
-            # CreateGradientNonlinearityBMatrix.cxx), rather than with
-            # ``itk_b0_to_t1`` -- the affine qsiprep actually resampled the data
-            # with. HCP instead reuses its real ``diff2str.mat``. Matching TORTOISE
-            # was the deliberate choice here, and TORTOISE likewise does not
-            # propagate the nonlinear SDC part into the L matrix, but the two
-            # transforms are not guaranteed identical. Recorded in the sidecar.
+            # Given the chain the data were resampled with, from the output grid
+            # back to the corrected native frame, the tool does not register the
+            # two b=0 images itself.
             grad_dev = pe.Node(
                 CreateGradientNonlinearityBMatrix(
                     nonlinearity=gradwarp_plan.coeff_file,
@@ -1081,17 +1077,11 @@ def init_dwi_finalize_wf(
                         # resolved is whether TORTOISE's GE code path was taken.
                         'GradientCoefficientIsGE': gradwarp_plan.is_ge,
                         'GradientCorrectionBasis': gradwarp_plan.basis,
-                        # CreateGradientNonlinearityBMatrix re-derives its own rigid
-                        # initial->final transform rather than consuming qsiprep's
-                        # coregistration affine, so the L matrix is oriented by a
-                        # transform close to, but not identical to, the one that
-                        # actually resampled the data. See the note on the node
-                        # below.
                         'GradientDeviationOrientation': (
-                            'Oriented by a rigid registration estimated internally by '
-                            "TORTOISE's CreateGradientNonlinearityBMatrix between the raw "
-                            f'native b=0 and the final {space} b=0, not by the coregistration '
-                            'transform QSIPrep applied to the data.'
+                            'Placed and rotated with the transforms QSIPrep resampled the '
+                            f'data with, from the {space} grid to the motion-, gradient-'
+                            'nonlinearity- and susceptibility-corrected native frame. '
+                            'Nonlinear stages move the sampling positions only.'
                         ),
                     },
                     **res_entities,
@@ -1102,6 +1092,7 @@ def init_dwi_finalize_wf(
             workflow.connect([
                 (grad_dev_initial_ref, grad_dev, [('out_file', 'initial_image')]),
                 (final_denoise_wf, grad_dev, [('outputnode.t1_b0_ref', 'final_image')]),
+                (dwi_trans_wf, grad_dev, [('outputnode.sdc_warp_transforms', 'transforms')]),
                 (grad_dev, ds_grad_dev, [('grad_dev', 'in_file')]),
             ])  # fmt:skip
 
@@ -1119,6 +1110,7 @@ def init_dwi_finalize_wf(
             (inputnode, series_qc, [
                 ('raw_qc_file', 'pre_qc'),
                 ('confounds', 'confounds_file'),
+                ('fieldmap_motion', 'fieldmap_motion'),
             ]),
             (inputnode, ds_carpetplot_data, [('carpetplot_data', 'in_file')]),
             (t1_dice_calc, series_qc, [('outputnode.dice_score', 't1_dice_score')]),
@@ -1280,15 +1272,10 @@ def _noise_map_node(unit, fieldmap_in_eddy, kind='noise', name='resample_noise')
 def _extract_first_b0(in_file, b0_indices, newpath=None):
     """Pull the first b=0 volume off a (possibly 4D) raw DWI series.
 
-    ``-i`` is the native-space image that ``-f`` (the final b=0, in ACPC space)
-    is related back to. In TORTOISE's in-process equivalent
-    (``FINALDATA::ComputeLImgFromField``) that pairing uses a rigid
-    b0-to-structural transform it already holds; the standalone binary is given
-    only the two images, so it has to derive that transform from them. Volume 0
-    of the raw series is not guaranteed to be a b=0, which would make the
-    derivation cross-contrast and a bad transform would give a silently wrong
-    ``L`` map. Picking the first b=0 costs nothing -- same grid, same affine --
-    and removes the hazard.
+    ``-i`` is the native image the ``--transform`` chain ends in. The tool
+    takes the GE z recentering and the grid of the gradwarp field it writes
+    from it. Should the tool ever fall back to registering ``-f`` to ``-i``, a
+    b=0 keeps that registration within one contrast.
 
     ``b0_indices`` indexes volumes of the merged series, the same ordering
     ``raw_concatenated`` has. Nipype ``Function`` nodes run in a fresh

@@ -140,7 +140,9 @@ def init_gre_seed_wf(unit, has_gradwarp, source_file, use):
         name='inputnode',
     )
     outputnode = pe.Node(
-        niu.IdentityInterface(fields=['out_warp', 'fieldmap_hz', 'b0_ref', 'b0_mask']),
+        niu.IdentityInterface(
+            fields=['out_warp', 'fieldmap_hz', 'fieldmap_motion', 'b0_ref', 'b0_mask']
+        ),
         name='outputnode',
     )
 
@@ -155,6 +157,7 @@ def init_gre_seed_wf(unit, has_gradwarp, source_file, use):
         (sdc_wf, outputnode, [
             ('outputnode.out_warp', 'out_warp'),
             ('outputnode.fieldmap_hz', 'fieldmap_hz'),
+            ('outputnode.fieldmap_motion', 'fieldmap_motion'),
             ('outputnode.b0_ref', 'b0_ref'),
         ]),
         (b0_ref_wf, outputnode, [('outputnode.dwi_mask', 'b0_mask')]),
@@ -325,7 +328,15 @@ def init_sdc_wf(unit, gradwarp=False, use='apply', source_file=None):
 
     outputnode = pe.Node(
         niu.IdentityInterface(
-            fields=['b0_ref', 'b0_mask', 'out_warp', 'syn_b0_ref', 'method', 'fieldmap_hz']
+            fields=[
+                'b0_ref',
+                'b0_mask',
+                'out_warp',
+                'syn_b0_ref',
+                'method',
+                'fieldmap_hz',
+                'fieldmap_motion',
+            ]
         ),
         name='outputnode',
     )
@@ -413,7 +424,10 @@ def init_sdc_wf(unit, gradwarp=False, use='apply', source_file=None):
                 ('b0_ref_brain', 'inputnode.in_reference_brain'),
                 ('b0_mask', 'inputnode.in_mask'),
             ]),
-            (sdc_unwarp_wf, outputnode, [('outputnode.out_hz', 'fieldmap_hz')]),
+            (sdc_unwarp_wf, outputnode, [
+                ('outputnode.out_hz', 'fieldmap_hz'),
+                ('outputnode.fieldmap_motion', 'fieldmap_motion'),
+            ]),
         ])  # fmt:skip
 
         workflow.__postdesc__ = _gre_boilerplate(gradwarp, use)
@@ -477,6 +491,7 @@ def init_sdc_wf(unit, gradwarp=False, use='apply', source_file=None):
                     ('t1_2_mni_reverse_transform', 'inputnode.t1_2_mni_reverse_transform'),
                 ]),
                 (gre_seed_wf, unpile_wf, [('outputnode.fieldmap_hz', 'inputnode.fieldmap_hz')]),
+                (gre_seed_wf, outputnode, [('outputnode.fieldmap_motion', 'fieldmap_motion')]),
             ])  # fmt:skip
         if unpile_to == 'synb0' and source_file is not None:
             add_synb0_outputs(workflow, unpile_wf, source_file)

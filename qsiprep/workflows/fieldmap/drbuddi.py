@@ -130,7 +130,11 @@ def init_drbuddi_wf(
     unit : :class:`~qsiplan.adapters.PreprocUnit`
         The reverse-PE DWI series (and any epi fieldmaps) to correct
     t2w_sdc : bool
-        Should a T2w image be included in the DRBUDDI run?
+        Should a T2w image be included in the DRBUDDI run? With
+        ``--force t2w-based-dwiref`` (``config.workflow.force_t2w_based_dwiref``)
+        a run that includes one hands on the T2w, as DRBUDDI's rigid registration
+        placed it, as its ``dwiref_anchor``, and DRBUDDI always runs the
+        multistart search for that rigid (structural rigid tolerance 0).
     use_cuda : bool, optional
         Run ``DRBUDDI_cuda`` instead of ``DRBUDDI``. The GPU must be exposed to
         the container. Results differ from the CPU build, so this is not purely
@@ -176,7 +180,11 @@ def init_drbuddi_wf(
     Outputs
     -------
     b0_ref
-        An unwarped b0 reference
+        An unwarped b0 reference (DRBUDDI's corrected b=0)
+    dwiref_anchor
+        The image that places this run relative to the subject's other runs and
+        the anatomical: ``b0_ref``, or under ``--force t2w-based-dwiref`` the
+        T2w as DRBUDDI placed it on the corrected b=0. For alignment only.
     b0_mask
         The corresponding new mask after unwarping
     sdc_warps
@@ -206,6 +214,7 @@ def init_drbuddi_wf(
         niu.IdentityInterface(
             fields=[
                 'b0_ref',
+                'dwiref_anchor',
                 'b0_mask',
                 'sdc_warps',
                 'sdc_scaling_images',
@@ -235,11 +244,21 @@ def init_drbuddi_wf(
     fieldmap_type = unit.pepolar_fieldmap_type
     epi_fmaps = list(unit.minus_files) if unit.has_bidirectional_dwi else list(unit.extra_b0)
 
+    # --force t2w-based-dwiref acts only where DRBUDDI incorporates a T2w.
+    t2w_dwiref = bool(t2w_sdc and config.workflow.force_t2w_based_dwiref)
+    if config.workflow.force_t2w_based_dwiref and not t2w_sdc:
+        config.loggers.workflow.warning(
+            '--force t2w-based-dwiref has no effect on %s: DRBUDDI uses no T2w for it, '
+            'so it is anchored to its corrected b=0, unlike runs that have a T2w.',
+            ', '.join(str(f) for f in unit.dwi_files),
+        )
+
     workflow.__desc__ = generate_drbuddi_boilerplate(
         fieldmap_type=fieldmap_type,
         t2w_sdc=t2w_sdc,
         with_topup=unit.run.stage_with('topup') is not None,
         initialized=initialize_from_field,
+        t2w_dwiref=t2w_dwiref,
     )
 
     outputnode.inputs.method = f'PEB/PEPOLAR (phase-encoding based / PE-POLARity): {fieldmap_type}'
@@ -273,6 +292,10 @@ def init_drbuddi_wf(
         name='drbuddi',
         n_procs=config.nipype.omp_nthreads,
     )
+    if t2w_dwiref:
+        # The T2w's placement becomes the run's anchor, so never take DRBUDDI's
+        # shortcut of keeping the CC or MI rigid when the two roughly agree.
+        drbuddi.inputs.structural_rigid_tolerance = 0.0
 
     if initialize_from_field:
         drbuddi.inputs.keep_initial_transform_fixed = True
@@ -291,7 +314,8 @@ def init_drbuddi_wf(
         ])  # fmt:skip
 
     aggregate_drbuddi = pe.Node(
-        DRBUDDIAggregateOutputs(fieldmap_type=fieldmap_type), name='aggregate_drbuddi'
+        DRBUDDIAggregateOutputs(fieldmap_type=fieldmap_type, anchor_from_structural=t2w_dwiref),
+        name='aggregate_drbuddi',
     )
 
     workflow.connect([
@@ -341,6 +365,7 @@ def init_drbuddi_wf(
             ('up_fa_corrected_image', 'up_fa_corrected_image'),
             ('down_fa_corrected_image', 'down_fa_corrected_image'),
             ('b0_ref', 'b0_ref'),
+            ('dwiref_anchor', 'dwiref_anchor'),
         ]),
     ])  # fmt:skip
 

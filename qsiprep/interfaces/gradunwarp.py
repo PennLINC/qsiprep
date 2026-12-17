@@ -32,6 +32,7 @@ from nipype.interfaces.base import (
     CommandLine,
     CommandLineInputSpec,
     File,
+    InputMultiObject,
     SimpleInterface,
     TraitedSpec,
     traits,
@@ -214,6 +215,13 @@ class _CreateGradientNonlinearityBMatrixInputSpec(CommandLineInputSpec):
         exists=True,
         argstr='-i %s',
         desc='Raw native-space b=0. Omitted means the final image is native.',
+    )
+    transforms = InputMultiObject(
+        traits.Either(File(exists=True), traits.Enum('identity')),
+        argstr='--transform %s...',
+        requires=['initial_image'],
+        desc='Transforms that map final-image points to initial-image points, in '
+        'antsApplyTransforms order. Without them the tool registers the two images.',
     )
     is_ge = traits.Bool(False, usedefault=True, argstr='--isGE %d', desc='Scanner is GE')
 

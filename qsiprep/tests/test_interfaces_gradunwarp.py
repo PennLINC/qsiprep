@@ -160,6 +160,51 @@ def test_bmatrix_cmdline_flags(tmp_path):
     assert f'-g {coeff}' in cmd
 
 
+def test_bmatrix_passes_each_transform_in_order(tmp_path):
+    """Test that the transforms reach the tool as repeated flags, in the order given.
+
+    The tool composes them in antsApplyTransforms order, so the order is part of
+    what the list means. A single transform arrives as a bare path when the
+    upstream output collapses a one-item list.
+    """
+    from qsiprep.interfaces.gradunwarp import CreateGradientNonlinearityBMatrix
+
+    coeff = write_siemens_grad(tmp_path / 'coeff.grad')
+    final = write_dwi_with_gradients(tmp_path / 'final_b0.nii.gz')
+    initial = write_dwi_with_gradients(tmp_path / 'initial_b0.nii.gz')
+    first = tmp_path / 'first.mat'
+    second = tmp_path / 'second.txt'
+    first.write_text('')
+    second.write_text('')
+
+    cmd = CreateGradientNonlinearityBMatrix(
+        final_image=final,
+        initial_image=initial,
+        nonlinearity=str(coeff),
+        transforms=[str(first), 'identity', str(second)],
+    ).cmdline
+    assert f'--transform {first} --transform identity --transform {second}' in cmd
+
+    cmd = CreateGradientNonlinearityBMatrix(
+        final_image=final, initial_image=initial, nonlinearity=str(coeff), transforms=str(first)
+    ).cmdline
+    assert cmd.count('--transform') == 1
+    assert f'--transform {first}' in cmd
+
+
+def test_bmatrix_transforms_require_the_initial_image(tmp_path):
+    """Test that transforms are refused without the native image they end in."""
+    from qsiprep.interfaces.gradunwarp import CreateGradientNonlinearityBMatrix
+
+    coeff = write_siemens_grad(tmp_path / 'coeff.grad')
+    final = write_dwi_with_gradients(tmp_path / 'final_b0.nii.gz')
+    iface = CreateGradientNonlinearityBMatrix(
+        final_image=final, nonlinearity=str(coeff), transforms='identity'
+    )
+    with pytest.raises(ValueError, match='initial_image'):
+        _ = iface.cmdline
+
+
 def test_bmatrix_final_image_is_staged_with_copyfile():
     """Test that the BMatrix interface stages final_image with copyfile.
 
