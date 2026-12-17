@@ -879,15 +879,8 @@ was used to restrict the nonlinear registration to the template. """
         # is the image DRBUDDI and unpile actually register to. They
         # are different images, so both are written. They exist only in ACPC, so
         # the written copies are moved onto the anatomical-resolution grid as is.
-        written_t2_preproc = pe.Node(
-            ants.ApplyTransforms(
-                input_image_type=0,
-                float=True,
-                interpolation=_resample_interpolation(),
-                transforms=['identity'],
-            ),
-            name='written_t2_preproc',
-        )
+        # With --anat-modality T2w the primary anatomical already is the
+        # space-ACPC_desc-preproc_T2w output, so only t2w_unfatsat is written.
         written_t2w_unfatsat = pe.Node(
             ants.ApplyTransforms(
                 input_image_type=0,
@@ -901,17 +894,30 @@ was used to restrict the nonlinear registration to the template. """
             (inputnode, anat_derivatives_wf, [('t2w', 'inputnode.t2w_source_files')]),
             # From outputnode, not t2w_preproc_wf: with --anat-modality T2w the
             # T2w is the primary anatomical and t2w_preproc_wf does not exist.
-            (outputnode, written_t2_preproc, [('t2_preproc', 'input_image')]),
             (outputnode, written_t2w_unfatsat, [('t2w_unfatsat', 'input_image')]),
-            (acpc_anat_grid, written_t2_preproc, [('out_file', 'reference_image')]),
             (acpc_anat_grid, written_t2w_unfatsat, [('out_file', 'reference_image')]),
-            (written_t2_preproc, anat_derivatives_wf, [
-                ('output_image', 'inputnode.t2_preproc'),
-            ]),
             (written_t2w_unfatsat, anat_derivatives_wf, [
                 ('output_image', 'inputnode.t2w_unfatsat'),
             ]),
         ])  # fmt:skip
+
+        if anat_modality != 'T2w':
+            written_t2_preproc = pe.Node(
+                ants.ApplyTransforms(
+                    input_image_type=0,
+                    float=True,
+                    interpolation=_resample_interpolation(),
+                    transforms=['identity'],
+                ),
+                name='written_t2_preproc',
+            )
+            workflow.connect([
+                (outputnode, written_t2_preproc, [('t2_preproc', 'input_image')]),
+                (acpc_anat_grid, written_t2_preproc, [('out_file', 'reference_image')]),
+                (written_t2_preproc, anat_derivatives_wf, [
+                    ('output_image', 'inputnode.t2_preproc'),
+                ]),
+            ])  # fmt:skip
 
     workflow.__desc__ = desc
     return workflow
@@ -2129,9 +2135,15 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
         size. An ``anat`` or ``dwiref`` space also writes the anatomical, brain
         mask and dseg once in the anatomical frame, with no ``space-`` entity.
     has_t2w : bool, optional
-        Whether a T2w template and its unfatsat variant are written.
+        Whether a T2w template and its unfatsat variant are written. With
+        ``--anat-modality T2w`` only the unfatsat variant is: the primary
+        anatomical already is ``space-ACPC_desc-preproc_T2w``.
     """
     workflow = Workflow(name='anat_derivatives_wf')
+    # With T2w as the primary anatomical, ds_t1_preproc writes the bias-corrected
+    # T2w reference as space-ACPC_desc-preproc_T2w. A second T2w preproc sink would
+    # resolve to the same path with a different image.
+    write_t2_preproc = has_t2w and config.workflow.anat_modality != 'T2w'
     standard_specs = [spec for spec in output_spaces if spec.is_template]
     write_native_anat = any(spec.space in NATIVE_FRAMES for spec in output_spaces)
 
@@ -2192,18 +2204,6 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
             config.workflow.subject_anatomical_reference == 'sessionwise'
         )
         t2_name.inputs.anatomical_contrast = 'T2w'
-
-        ds_t2_preproc = pe.Node(
-            DerivativesDataSink(
-                compress=True,
-                base_directory=config.execution.output_dir,
-                space='ACPC',
-                desc='preproc',
-                keep_dtype=True,
-            ),
-            name='ds_t2_preproc',
-            run_without_submitting=True,
-        )
 
         ds_t2w_unfatsat = pe.Node(
             DerivativesDataSink(
@@ -2325,10 +2325,25 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
     if has_t2w:
         workflow.connect([
             (inputnode, t2_name, [('t2w_source_files', 'in_files')]),
-            (inputnode, ds_t2_preproc, [('t2_preproc', 'in_file')]),
             (inputnode, ds_t2w_unfatsat, [('t2w_unfatsat', 'in_file')]),
-            (t2_name, ds_t2_preproc, [('out', 'source_file')]),
             (t2_name, ds_t2w_unfatsat, [('out', 'source_file')]),
+        ])  # fmt:skip
+
+    if write_t2_preproc:
+        ds_t2_preproc = pe.Node(
+            DerivativesDataSink(
+                compress=True,
+                base_directory=config.execution.output_dir,
+                space='ACPC',
+                desc='preproc',
+                keep_dtype=True,
+            ),
+            name='ds_t2_preproc',
+            run_without_submitting=True,
+        )
+        workflow.connect([
+            (inputnode, ds_t2_preproc, [('t2_preproc', 'in_file')]),
+            (t2_name, ds_t2_preproc, [('out', 'source_file')]),
         ])  # fmt:skip
 
     if write_native_anat:
