@@ -37,6 +37,7 @@ from niworkflows.engine.workflows import LiterateWorkflow as Workflow
 from ... import config
 from ...data import load as load_data
 from ...utils.versions import versioned
+from ..dwi.registration import init_registration_input_wf, init_rotation_search_wf
 
 DEFAULT_MEMORY_MIN_GB = 0.01
 
@@ -185,6 +186,9 @@ average field map template [@fieldmapless3].
     ref_2_t1 = pe.Node(
         ants.Registration(from_file=affine_transform), name='ref_2_t1', n_procs=omp_nthreads
     )
+    rotation_search_wf = init_rotation_search_wf(transform='Rigid')
+    # The b=0 prepared as for the anatomical coregistration, for this affine only
+    moving_input_wf = init_registration_input_wf(upright=True, name='moving_input_wf')
     t1_2_ref = pe.Node(
         ants.ApplyTransforms(invert_transform_flags=[True]), name='t1_2_ref', n_procs=omp_nthreads
     )
@@ -226,7 +230,24 @@ average field map template [@fieldmapless3].
             ('t1_brain', 'in_file'),
             ('bold_ref', 'ref_file'),
         ]),
-        (inputnode, ref_2_t1, [('bold_ref', 'moving_image')]),
+        (inputnode, rotation_search_wf, [
+            ('t1_brain', 'inputnode.fixed_image'),
+            ('bold_ref', 'inputnode.moving_image'),
+        ]),
+        (rotation_search_wf, ref_2_t1, [
+            ('outputnode.initial_transform', 'initial_moving_transform'),
+        ]),
+        (inputnode, moving_input_wf, [
+            ('bold_ref', 'inputnode.in_file'),
+            ('t1_brain', 'inputnode.upright_reference'),
+        ]),
+        (rotation_search_wf, moving_input_wf, [
+            ('outputnode.initial_transform', 'inputnode.upright_transform'),
+        ]),
+        (moving_input_wf, ref_2_t1, [
+            ('outputnode.out_file', 'moving_image'),
+            ('outputnode.metric_mask', 'moving_image_masks'),
+        ]),
         (invert_t1w, ref_2_t1, [('out_file', 'fixed_image')]),
         (inputnode, t1_2_ref, [('bold_ref', 'reference_image')]),
         (invert_t1w, t1_2_ref, [('out_file', 'input_image')]),

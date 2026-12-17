@@ -3,6 +3,7 @@
 """Image tools interfaces."""
 
 import os
+import warnings
 from tempfile import NamedTemporaryFile
 
 import nibabel as nb
@@ -200,6 +201,78 @@ class Merge(SimpleInterface):
 
         new_nii.to_filename(self._results['out_file'])
 
+        return runtime
+
+
+class _MaskWithinDWIFieldOfViewInputSpec(BaseInterfaceInputSpec):
+    in_mask = File(exists=True, mandatory=True, desc='candidate brain mask')
+    b0_image = File(
+        exists=True,
+        mandatory=True,
+        desc='b=0 image on the same grid as in_mask, used to constrain the mask',
+    )
+    b0_threshold = traits.Float(
+        1e-6,
+        usedefault=True,
+        desc='b=0 intensity that a voxel must exceed to stay in the mask',
+    )
+
+
+class _MaskWithinDWIFieldOfViewOutputSpec(TraitedSpec):
+    out_mask = File(exists=True, desc='brain mask constrained to voxels with b=0 signal')
+
+
+class MaskWithinDWIFieldOfView(SimpleInterface):
+    """Remove brain mask voxels that have no b=0 signal.
+
+    SynthStrip runs on a padded image and can predict brain beyond the edge of the
+    acquired field of view, so its mask can include voxels where the b=0 image is zero.
+    This keeps only mask voxels whose b=0 value is finite and greater than
+    ``b0_threshold``. A 4D ``b0_image`` is averaged over volumes first, ignoring NaNs.
+    The two images must share a voxel grid (qsiplan's ``'match'``).
+    """
+
+    input_spec = _MaskWithinDWIFieldOfViewInputSpec
+    output_spec = _MaskWithinDWIFieldOfViewOutputSpec
+
+    def _run_interface(self, runtime):
+        mask_img = nb.load(self.inputs.in_mask)
+        b0_img = nb.load(self.inputs.b0_image)
+
+        relation = _grid_info(mask_img).compare(_grid_info(b0_img))
+        if relation != 'match':
+            raise ValueError(
+                f'b0_image is not on the same voxel grid as in_mask (relation: {relation})'
+            )
+
+        mask_data = np.asanyarray(mask_img.dataobj) > 0
+        b0_data = np.asanyarray(b0_img.dataobj, dtype=np.float32)
+        if b0_data.ndim == 4:
+            with np.errstate(invalid='ignore'), warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                b0_data = np.nanmean(b0_data, axis=3)
+
+        threshold = self.inputs.b0_threshold
+        refined_mask = (mask_data & np.isfinite(b0_data) & (b0_data > threshold)).astype(
+            np.uint8,
+        )
+        removed_voxels = int(mask_data.sum() - refined_mask.sum())
+        if removed_voxels:
+            LOGGER.info(
+                'Removed %d of %d brain mask voxels with b=0 intensity at or below %g.',
+                removed_voxels,
+                int(mask_data.sum()),
+                threshold,
+            )
+
+        self._results['out_mask'] = fname_presuffix(
+            self.inputs.in_mask,
+            suffix='_dwisupport',
+            newpath=runtime.cwd,
+        )
+        out_img = nb.Nifti1Image(refined_mask, mask_img.affine, mask_img.header)
+        out_img.set_data_dtype(np.uint8)
+        out_img.to_filename(self._results['out_mask'])
         return runtime
 
 

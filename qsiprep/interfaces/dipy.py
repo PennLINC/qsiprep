@@ -74,6 +74,22 @@ class Patch2Self(SeriesPreprocReport, SimpleInterface):
         noisy_arr = noisy_img.get_fdata()
         bvals = np.loadtxt(bval_file)
 
+        # DIPY 1.10.0 through 1.12.1 put other volumes' output in the last n % 5 volumes
+        # (dipy/dipy#3968). Remove this when the DIPY pin moves to a release with the fix.
+        n_volumes = noisy_arr.shape[3] if noisy_arr.ndim == 4 else 1
+        n_misplaced = n_volumes % 5
+        if n_misplaced:
+            LOGGER.warning(
+                'Patch2Self is not recommended in this version of QSIPrep. %s has %d volumes, '
+                'which is not a multiple of 5, so a bug in the DIPY release it is built on '
+                'writes the wrong data into its last %d volume(s) '
+                '(https://github.com/PennLINC/qsiprep/issues/1213). '
+                'Use another denoising method for this series.',
+                in_file,
+                n_volumes,
+                n_misplaced,
+            )
+
         denoised_arr = patch2self(
             data=noisy_arr,
             bvals=bvals,

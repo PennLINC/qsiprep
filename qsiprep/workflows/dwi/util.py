@@ -22,6 +22,7 @@ from niworkflows.engine.workflows import LiterateWorkflow as Workflow
 
 from ... import config
 from ...interfaces import DerivativesDataSink
+from ...interfaces.nilearn import MaskWithinDWIFieldOfView
 from ...utils.spaces import ACPC, res_entities_for
 from ..anatomical import init_synthstrip_wf
 
@@ -163,7 +164,8 @@ def init_dwi_reference_wf(
     ref_image_brain
         Skull-stripped reference image
     dwi_mask
-        Skull-stripping (rough) mask of reference image
+        Skull-stripping (rough) mask of reference image, restricted to voxels
+        with b=0 signal
     validation_report
         HTML reportlet indicating whether ``dwi_file`` had a valid affine
 
@@ -197,6 +199,14 @@ def init_dwi_reference_wf(
     # Use synthstrip to extract the brain
     synthstrip_wf = init_synthstrip_wf(do_padding=True, name='synthstrip_wf')
 
+    # SynthStrip runs on a padded image and can extend the mask past the edge of
+    # the acquired field of view, where the b=0 image is zero (#1072).
+    mask_to_fov = pe.Node(
+        MaskWithinDWIFieldOfView(),
+        name='mask_to_fov',
+        mem_gb=DEFAULT_MEMORY_MIN_GB,
+    )
+
     workflow.connect([
         # (inputnode, t1_mask_to_b0, [
         #     ('t1_mask', 'input_image'),
@@ -207,10 +217,10 @@ def init_dwi_reference_wf(
             ('b0_template', 'ref_image'),
         ]),
         (inputnode, synthstrip_wf, [('b0_template', 'inputnode.original_image')]),
-        (synthstrip_wf, outputnode, [
-            ('outputnode.brain_image', 'ref_image_brain'),
-            ('outputnode.brain_mask', 'dwi_mask'),
-        ]),
+        (inputnode, mask_to_fov, [('b0_template', 'b0_image')]),
+        (synthstrip_wf, mask_to_fov, [('outputnode.brain_mask', 'in_mask')]),
+        (synthstrip_wf, outputnode, [('outputnode.brain_image', 'ref_image_brain')]),
+        (mask_to_fov, outputnode, [('out_mask', 'dwi_mask')]),
     ])  # fmt:skip
 
     if gen_report:
@@ -234,10 +244,8 @@ def init_dwi_reference_wf(
 
         workflow.connect([
             (inputnode, b0ref_reportlet, [('b0_template', 'before')]),
-            (synthstrip_wf, b0ref_reportlet, [
-                ('outputnode.brain_image', 'after'),
-                ('outputnode.brain_mask', 'wm_seg'),
-            ]),
+            (synthstrip_wf, b0ref_reportlet, [('outputnode.brain_image', 'after')]),
+            (mask_to_fov, b0ref_reportlet, [('out_mask', 'wm_seg')]),
             (b0ref_reportlet, outputnode, [('out_report', 'validation_report')]),
             (b0ref_reportlet, ds_report_b0_mask, [('out_report', 'in_file')]),
         ])  # fmt:skip

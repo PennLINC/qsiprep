@@ -67,7 +67,7 @@ Susceptibility distortion was corrected with a directly measured field map. The
 field map was masked with a brain mask derived from its magnitude image, unwrapped
 with the ROMEO algorithm [@romeo] as implemented in {niimath} [@niimath],
 median-filtered and coregistered to the *b*=0 reference by rigidly registering its
-magnitude image.{second_pass}
+magnitude image, initialized by a global search over rotations with `antsAI`.{second_pass}
 """
     inputnode = pe.Node(niu.IdentityInterface(fields=['magnitude', 'fieldmap']), name='inputnode')
     outputnode = pe.Node(

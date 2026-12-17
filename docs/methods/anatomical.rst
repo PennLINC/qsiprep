@@ -69,14 +69,10 @@ chosen, the steps are:
    skull-desaturated copy (``desc-unfatsat_T2w``) that DRBUDDI and unpile
    register to.
 
-   A T2w and a T1w from the same session (matched by the ``ses`` entity)
-   share the head position, and the merge has already found where the T1w
-   of that session lies. The registration starts from that T1w's transforms,
-   carried to the T2w reference by the T2w's own merge transform, so it only
-   has to remove the motion between the two scans. When no T2w shares a
-   session with a T1w it starts from an ``antsAI`` rotation search instead.
-   Every session's dMRI uses the same subject-level T2w, sessions without
-   anatomical images included.
+   The registration always starts from an ``antsAI`` rotation search (see
+   :ref:`b0_reg`), because the head can move by a large angle or distance
+   between two scans of one session. Every session's dMRI uses the same
+   subject-level T2w, sessions without anatomical images included.
 
    The run stops with an error if the T2w covers less than 95% of the T1w
    brain mask, or if its own brain mask overlaps the T1w's with a Dice
@@ -173,9 +169,7 @@ with the same niworkflows interface *QSIPrep* uses. For every template in
 Templates the derivatives do not cover are registered as in steps 5 and 6,
 starting from the precomputed reference. With
 ``--subject-anatomical-reference sessionwise``, a reference from the session
-being processed is preferred to one without a session entity. A T2w used for
-distortion correction is registered to the T1w with a rotation search,
-because the session anchoring of step 4 relies on *QSIPrep*'s own merge.
+being processed is preferred to one without a session entity.
 
 *******
 Lesions

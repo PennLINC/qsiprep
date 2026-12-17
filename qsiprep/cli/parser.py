@@ -161,6 +161,26 @@ def _build_parser(**kwargs):
             namespace.force_sdc_anat_reference = 'sdc-anat-reference' in (namespace.force or [])
             namespace.force_nocsf_synthstrip = 'no-csf-synthstrip' in (namespace.force or [])
             namespace.two_pass_sdc = 'one-pass-sdc' not in (namespace.force or [])
+            namespace.force_t2w_based_dwiref = 't2w-based-dwiref' in (namespace.force or [])
+            if namespace.force_t2w_based_dwiref:
+                ignored = set(namespace.ignore or [])
+                if ignored & {'t2w', 'sdc'}:
+                    self.error(
+                        '--force t2w-based-dwiref needs DRBUDDI to use a T2w: it cannot '
+                        'be combined with --ignore ' + ' '.join(sorted(ignored & {'t2w', 'sdc'}))
+                    )
+                if namespace.sdc_method == 'topup':
+                    self.error(
+                        '--force t2w-based-dwiref needs DRBUDDI, and --sdc-method is topup '
+                        '(the default with --hmc-method eddy): use --sdc-method '
+                        'topup+drbuddi, or --hmc-method tortoise or shoreline'
+                    )
+                if namespace.anat_modality == 'none':
+                    self.error(
+                        '--force t2w-based-dwiref needs the anatomical workflow, which '
+                        'prepares the T2w DRBUDDI uses: it cannot be combined with '
+                        '--anat-modality none'
+                    )
             if namespace.force_sdc_anat_reference and namespace.sdc_anat_reference == 'none':
                 self.error(
                     '--force sdc-anat-reference requires an anatomical SDC '
@@ -554,6 +574,7 @@ def _build_parser(**kwargs):
             'one-pass-sdc',
             'gre-sdc-after-eddy',
             'no-csf-synthstrip',
+            't2w-based-dwiref',
         ],
         help=(
             'Force selected corrections on, overriding what the input metadata implies '
@@ -580,7 +601,18 @@ def _build_parser(**kwargs):
             '"no-csf-synthstrip" restricts the nonlinear registration to the template '
             'with a SynthStrip --no-csf brain mask, which excludes CSF and dura at the '
             'brain border, for brains (e.g. with atrophy) where the default mask is '
-            'looser than the template mask. Saved brain masks are unaffected.'
+            'looser than the template mask. Saved brain masks are unaffected. '
+            '"t2w-based-dwiref" places each DWI group by the T2w wherever DRBUDDI '
+            "includes a T2w in its correction: the T2w, as DRBUDDI's rigid registration "
+            'placed it on the corrected b=0, rather than the b=0 itself, is what the '
+            'subject template and the registration to the anatomical are estimated from, '
+            'and DRBUDDI always runs its multistart search for that rigid. Runs of one '
+            'subject then align through a single T2w rather than through b=0s whose '
+            'contrast and shading can differ between sessions. Saved images and reports '
+            'still show the b=0s. Groups without a T2w in DRBUDDI are placed by their '
+            'b=0 (with a warning). It needs DRBUDDI, a T2w and the anatomical '
+            'workflow, so it cannot be combined with --ignore t2w, --ignore sdc, '
+            '--sdc-method topup or --anat-modality none.'
         ),
     )
 
@@ -662,6 +694,9 @@ def _build_parser(**kwargs):
         help=(
             'Image-based denoising method: "dwidenoise" (MRtrix3), "dwidenoise2", '
             '"patch2self" (DIPY), "svht" (svht_denoise), or "none". '
+            '"patch2self" is not recommended until DIPY releases a fix for a bug that writes '
+            'the wrong data into the last volumes of a series whose number of volumes is not '
+            'a multiple of 5. '
             'dwidenoise and dwidenoise2 are restricted to non-commercial use; svht is not. '
             'Settings for dwidenoise2 and svht are given with --denoise-config.'
         ),
@@ -1263,6 +1298,27 @@ discourage its usage.""",
     return parser
 
 
+PATCH2SELF_WARNING = (
+    'Patch2Self (--denoise-method patch2self) is not recommended in this version of QSIPrep. '
+    'The DIPY release it is built on writes the wrong data into the last volumes of any '
+    'series whose number of volumes is not a multiple of 5, without raising an error '
+    '(https://github.com/PennLINC/qsiprep/issues/1213). '
+    'Use "dwidenoise", "dwidenoise2" or "svht" instead. '
+    'Patch2Self will be recommended again once a DIPY release includes the fix.'
+)
+
+
+def check_denoise_method(denoise_method):
+    """Warn when the selected denoising method has a known defect.
+
+    Patch2Self version 3 in DIPY 1.10.0 through 1.12.1 puts other volumes' output in the last
+    ``n % 5`` volumes of a series (dipy/dipy#3968, fixed by dipy/dipy#3976 after 1.12.1).
+    Remove this warning when the DIPY pin moves to a release that includes the fix.
+    """
+    if denoise_method == 'patch2self':
+        config.loggers.cli.warning(PATCH2SELF_WARNING)
+
+
 def check_denoise_window(denoise_method, dwidenoise_window):
     """Report a ``--dwidenoise-window`` that the selected denoising method will ignore.
 
@@ -1466,6 +1522,7 @@ def parse_args(args=None, namespace=None):
         )
 
     # Validate the tricky options here
+    check_denoise_method(config.workflow.denoise_method)
     check_denoise_window(config.workflow.denoise_method, config.workflow.dwidenoise_window)
 
     bids_dir = config.execution.bids_dir

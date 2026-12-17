@@ -275,5 +275,31 @@ def test_t2w_as_the_anatomical_modality_still_builds_the_sinks():
     wf = _build(1, 't2w_primary', anat_modality='T2w')
     names = _names(wf)
     assert not any('t2w_preproc_wf' in n for n in names)
-    assert any('ds_t2_preproc' in n for n in names)
     assert any('ds_t2w_unfatsat' in n for n in names)
+
+
+def test_t2w_as_the_anatomical_modality_writes_one_preproc_t2w():
+    """Test that ``--anat-modality T2w`` with T2w SDC writes one ``desc-preproc_T2w``.
+
+    ``ds_t1_preproc`` already writes the primary anatomical, the bias-corrected T2w
+    reference, as ``space-ACPC_desc-preproc_T2w``. A second T2w preproc sink resolved
+    to the same path with the unbiased head image, so whichever sink ran last decided
+    the file on disk (#1218).
+    """
+    wf = _build(1, 't2w_single_preproc', anat_modality='T2w')
+    names = _names(wf)
+    assert not any(n.endswith('ds_t2_preproc') for n in names)
+    assert not any(n.endswith('written_t2_preproc') for n in names)
+
+    preproc_sinks = [
+        node
+        for node in wf._get_all_nodes()
+        if node.name.startswith('ds_')
+        and isdefined(getattr(node.inputs, 'space', None))
+        and node.inputs.space == 'ACPC'
+        and getattr(node.inputs, 'desc', None) == 'preproc'
+    ]
+    assert [node.name for node in preproc_sinks] == ['ds_t1_preproc']
+
+    t1_name = next(n for n in wf._get_all_nodes() if n.name == 't1_name')
+    assert t1_name.inputs.anatomical_contrast == 'T2w'
