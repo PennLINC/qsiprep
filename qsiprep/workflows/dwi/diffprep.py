@@ -310,6 +310,8 @@ def init_diffprep_hmc_wf(
                 'to_dwi_ref_warps',
                 'sdc_scaling_images',
                 'fieldmap_type',
+                # Only defined when a GRE fieldmap was used
+                'fieldmap_motion',
                 'b0_up_image',
                 'b0_up_corrected_image',
                 'b0_down_image',
@@ -751,6 +753,7 @@ def init_diffprep_hmc_wf(
                     ('gradwarp_field', 'inputnode.gradwarp_field'),
                 ]),
                 (gre_seed_wf, drbuddi_wf, [('outputnode.out_warp', 'inputnode.initial_field')]),
+                (gre_seed_wf, outputnode, [('outputnode.fieldmap_motion', 'fieldmap_motion')]),
             ])  # fmt:skip
         return workflow
 
@@ -800,6 +803,7 @@ def init_diffprep_hmc_wf(
                 ('outputnode.method', 'sdc_method'),
                 ('outputnode.b0_ref', 'b0_template'),
                 ('outputnode.out_warp', 'to_dwi_ref_warps'),
+                ('outputnode.fieldmap_motion', 'fieldmap_motion'),
             ]),
         ])  # fmt:skip
         return workflow

@@ -133,7 +133,7 @@ def test_structural_alignment_dilates_a_supplied_brain_mask():
     """
     from qsiprep import config
     from qsiprep.workflows.dwi.registration import (
-        FIXED_MASK_MARGIN_MM,
+        METRIC_MASK_MARGIN_MM,
         init_structural_to_b0_alignment_wf,
     )
 
@@ -149,7 +149,7 @@ def test_structural_alignment_dilates_a_supplied_brain_mask():
     assert not any(
         e[2:] == ('refine_alignment', 'fixed_image_masks') and e[0] == 'inputnode' for e in edges
     )
-    assert wf.get_node('dilate_mask').inputs.margin_mm == FIXED_MASK_MARGIN_MM
+    assert wf.get_node('dilate_mask').inputs.margin_mm == METRIC_MASK_MARGIN_MM
 
 
 def test_dilate_mask_mm_uses_millimetres_on_the_coarsest_needed_axis(tmp_path, monkeypatch):

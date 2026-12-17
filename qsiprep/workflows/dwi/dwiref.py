@@ -19,7 +19,7 @@ from ...interfaces.images import ExtractWM
 from ...interfaces.template_qc import TemplateQC
 from ...utils.misc import DWI2ANAT_DOF_TO_TRANSFORM
 from .hmc import init_b0_hmc_wf, linear_alignment_workflow
-from .registration import init_b0_to_anat_registration_wf
+from .registration import init_b0_to_anat_registration_wf, init_registration_input_wf
 from .util import _list_squeeze
 
 DEFAULT_MEMORY_MIN_GB = 0.01
@@ -223,9 +223,24 @@ def _init_template_construction(
         The template the anatomical registration is estimated from, and the b=0
         template that is written out and shown (the same one unless ``anchored``).
     """
+    # Each input is prepared as every b=0 registration's input is: N4 (references from
+    # different runs sit differently in the receive field) and a grown brain mask, of which
+    # the first input's restricts the metric, as in the anatomical merge.
+    workflow.__desc__ += (
+        'Each reference was corrected for intensity nonuniformity with '
+        '`N4BiasFieldCorrection` [@n4] first, and the registrations were restricted to the '
+        'head around the SynthStrip [@synthstrip] brain mask of the first reference. '
+    )
     merge_inputs = pe.Node(niu.Merge(len(anchor_names)), name='merge_inputs')
+    input_wfs = []
     for input_num, input_name in enumerate(anchor_names):
-        workflow.connect([(inputnode, merge_inputs, [(input_name, f'in{input_num + 1}')])])
+        input_wf = init_registration_input_wf(name=f'template_input_{input_num:02d}_wf')
+        input_wfs.append(input_wf)
+        workflow.connect([
+            (inputnode, input_wf, [(input_name, 'inputnode.in_file')]),
+            (input_wf, merge_inputs, [('outputnode.out_file', f'in{input_num + 1}')]),
+        ])  # fmt:skip
+    first_mask = (input_wfs[0], 'outputnode.metric_mask')
 
     rename_inputs = pe.MapNode(
         niu.Rename(keep_ext=True),
@@ -267,10 +282,12 @@ def _init_template_construction(
             initialize_com=True,
             boilerplate=False,
             settings='unbiased_template',
+            use_masks=True,
             name='dwiref_linear_template',
         )
         workflow.connect([
             (rename_inputs, linear_template_wf, [('out_file', 'inputnode.b0_images')]),
+            (first_mask[0], linear_template_wf, [(first_mask[1], 'inputnode.template_mask')]),
             (linear_template_wf, split_outputs, [
                 (('outputnode.forward_transforms', _list_squeeze), 'inlist'),
             ]),
@@ -288,6 +305,7 @@ def _init_template_construction(
         )
         seed_template_wf = linear_alignment_workflow(
             omp_nthreads=omp_nthreads,
+            use_masks=True,
             initialize_com=True,
             settings='unbiased_template',
             seed_from_first=True,
@@ -301,6 +319,8 @@ def _init_template_construction(
                 dimension=3,
                 iteration_limit=num_iterations,
                 transform=transform,
+                # The inputs are already corrected (above), as on the linear path
+                n4_bias_correct=False,
                 **runtime_opts,
             ),
             name='ants_mvtc2',
@@ -308,6 +328,7 @@ def _init_template_construction(
         )
         workflow.connect([
             (rename_inputs, seed_template_wf, [('out_file', 'inputnode.image_paths')]),
+            (first_mask[0], seed_template_wf, [(first_mask[1], 'inputnode.template_mask')]),
             (seed_template_wf, ants_mvtc2, [('outputnode.updated_template', 'initial_template')]),
             (rename_inputs, ants_mvtc2, [('out_file', 'input_images')]),
             (ants_mvtc2, split_outputs, [('forward_transforms', 'inlist')]),
