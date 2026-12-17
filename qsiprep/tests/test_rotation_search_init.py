@@ -1,20 +1,17 @@
 """antsAI rotation-search initialization for inter-modality coregistrations.
 
-The b=0 -> anat, b=0 -> template AC-PC, and T2w -> T1w registrations previously
-started from a center(-of-mass) alignment only. A Mattes registration recovers
+The b=0 -> anat, b=0 -> template AC-PC, T2w -> T1w, GRE magnitude -> b=0 and SyN's
+b=0 -> T1w registrations previously started from the headers or a center(-of-mass)
+alignment only. A Mattes registration recovers
 rotations of a few tens of degrees at most, so a subject positioned very
 differently for the dMRI than for the anatomical (common in infant studies,
 where the head can be rotated toward sideways between scans) converges to a
 rotated local optimum. Each of these registrations now starts from the best
 candidate of an ``antsAI`` grid search over rotations (+-81 degrees per axis,
 so that a 20-degree grid point lands next to identity) run on 4 mm resamples
-of the inputs. A T2w with a T1w from its own session starts from that T1w's
-transforms instead (test_t2w_session_anchoring.py).
+of the inputs.
 
-The b=0 dwiref registrations and the SyN fieldmap registration are
-deliberately untouched: their inputs share an orientation by construction, and
-``affine.json`` (shared with the fieldmap workflow) must keep its
-center-of-mass initialization.
+The b=0 dwiref registrations are untouched: their inputs share a contrast.
 
 The structural image handed to TORTOISE gets the same protection one layer
 down: DRBUDDI rigidly registers its
@@ -94,7 +91,6 @@ def test_t2w_coreg_is_initialized_by_rotation_search():
 
     search = _node(wf, 'rotation_search')
     assert search.inputs.transform[0] == 'Rigid'
-    # A T2w without a T1w from its session (see test_t2w_session_anchoring.py)
     assert 'initial_moving_transform' in _incoming_fields(wf, 't2_brain_to_t1_brain')
 
     coreg = _node(wf, 't2_brain_to_t1_brain')
@@ -175,24 +171,65 @@ def test_search_runs_on_downsampled_images():
     assert 'moving_image' in _incoming_fields(wf, 'rotation_search')
 
 
-def test_shared_affine_settings_keep_com_for_the_fieldmap_workflow():
-    """Test that the shared affine settings keep COM initialization for the fieldmap workflow.
+def test_one_volume_4d_images_reach_the_search_as_3d(tmp_path, monkeypatch):
+    """Test that a 4D file of one volume, like eddy's b=0 reference, is squeezed."""
+    import nibabel as nb
+    import numpy as np
 
-    affine.json is also loaded by qsiprep.workflows.fieldmap.syn.
+    from qsiprep.workflows.dwi.registration import _as_3d, init_rotation_search_wf
 
-    The T2w workflow clears the center-of-mass initialization on its node
-    instead of editing the file, so the file must keep the setting.
-    """
-    import json
+    monkeypatch.chdir(tmp_path)
+    for shape in ((4, 4, 4), (4, 4, 4, 1)):
+        path = str(tmp_path / f'{len(shape)}d.nii.gz')
+        nb.Nifti1Image(np.ones(shape, 'float32'), np.eye(4)).to_filename(path)
+        assert nb.load(_as_3d(path)).shape == (4, 4, 4)
 
-    from qsiprep.data import load as load_data
+    _config()
+    wf = init_rotation_search_wf(name='squeeze_search')
+    for side in ('fixed', 'moving'):
+        edge = wf._graph.get_edge_data(wf.get_node(f'{side}_3d'), wf.get_node(f'res_{side}'))
+        assert edge['connect'] == [('out_file', 'in_file')]
 
-    cfg = json.loads(load_data('affine.json').read_text())
-    assert cfg.get('initial_moving_transform_com') == 1
+
+def _search_edges(wf, registration):
+    edges = {
+        (src.name, dest.name): meta['connect'] for src, dest, meta in wf._graph.edges(data=True)
+    }
+    return edges[('inputnode', 'rotation_search_wf')], edges[('rotation_search_wf', registration)]
 
 
-def test_intermodal_acpc_settings_carry_no_initialization():
-    """Test that the intermodal AC-PC settings carry no initialization.
+@pytest.mark.parametrize('two_pass', [True, False])
+def test_gre_fieldmap_coreg_is_initialized_by_rotation_search(monkeypatch, two_pass):
+    """Test that the first GRE registration starts from the search, two passes or one."""
+    from qsiprep.workflows.fieldmap.unwarp import init_sdc_unwarp_wf
+
+    config = _config()
+    monkeypatch.setenv('FSLDIR', '/opt/fsl')
+    monkeypatch.setattr(config.workflow, 'two_pass_sdc', two_pass)
+    inputs, initial = _search_edges(init_sdc_unwarp_wf(name='gre_search'), 'fmap2ref_reg')
+    assert dict(inputs) == {
+        'in_reference': 'inputnode.fixed_image',
+        'fmap_ref': 'inputnode.moving_image',
+    }
+    assert initial == [('outputnode.initial_transform', 'initial_moving_transform')]
+
+
+@pytest.mark.parametrize('target', ['invt1w', 'synb0'])
+def test_syn_affine_is_initialized_by_rotation_search(target):
+    from qsiprep.workflows.fieldmap.syn import init_syn_sdc_wf
+
+    _config()
+    inputs, initial = _search_edges(init_syn_sdc_wf(bold_pe='j', target=target), 'ref_2_t1')
+    assert dict(inputs) == {
+        't1_brain': 'inputnode.fixed_image',
+        'bold_ref': 'inputnode.moving_image',
+    }
+    assert initial == [('outputnode.initial_transform', 'initial_moving_transform')]
+
+
+@pytest.mark.parametrize('settings', ['intermodal_ACPC.json', 'affine.json'])
+def test_searched_settings_carry_no_initialization(settings):
+    """Test that the settings of searched registrations carry no initialization.
 
     The com key would collide (xor) with the connected initial transform.
     """
@@ -200,7 +237,7 @@ def test_intermodal_acpc_settings_carry_no_initialization():
 
     from qsiprep.data import load as load_data
 
-    cfg = json.loads(load_data('intermodal_ACPC.json').read_text())
+    cfg = json.loads(load_data(settings).read_text())
     assert 'initial_moving_transform_com' not in cfg
 
 

@@ -23,6 +23,8 @@ every output that includes it reuses that result.
    complex signal :footcite:p:`cordero2019complex`, and ``svht_denoise``
    denoises its rotation onto the real axis :footcite:p:`nordic`; either
    removes the noise floor.
+   ``patch2self`` is not recommended until the next DIPY release fixes a bug
+   that misplaces the last volumes of a series (:ref:`details <patch2self_warning>`).
 2. **Gibbs unringing**, off by default: ``mrdegibbs`` :footcite:p:`mrdegibbs`
    for full Fourier acquisitions, TORTOISE's ``rpg`` :footcite:p:`pfgibbs`
    for partial Fourier, or ``svht_denoise``, which covers full Fourier and

@@ -161,8 +161,9 @@ def _coreg_wf(anchored):
 
 def test_anchored_coreg_report_shows_the_b0():
     wf = _coreg_wf(anchored=True)
-    # Estimated from the anchor ...
-    assert ('ref_b0_brain', 'moving_image') in _connect(wf, 'inputnode', 'b0_to_anat')
+    # Estimated from the anchor (prepared like any moving image) ...
+    assert ('ref_b0_brain', 'inputnode.in_file') in _connect(wf, 'inputnode', 'moving_input_wf')
+    assert ('outputnode.out_file', 'moving_image') in _connect(wf, 'moving_input_wf', 'b0_to_anat')
     # ... but the report's DWI panel is the b=0 moved by that estimate
     assert _connect(wf, 'b0_to_anat', 'coreg_rpt') == []
     assert _connect(wf, 'report_b0_to_anat', 'coreg_rpt') == [('output_image', 'after')]
@@ -203,8 +204,11 @@ def _dwiref_wf(transform, anchored, groups=('group_a', 'group_b')):
 def test_anchored_template_is_built_from_anchors_and_written_from_b0s(transform):
     wf = _dwiref_wf(transform, anchored=True)
     estimator = 'dwiref_linear_template' if transform == 'Rigid' else 'ants_mvtc2'
-    to_merge = _connect(wf, 'inputnode', 'merge_inputs')
-    assert sorted(to_merge) == [('group_a_anchor', 'in1'), ('group_b_anchor', 'in2')]
+    # The anchors, each prepared like any template input, are what the template is built from
+    for num, group in enumerate(('group_a', 'group_b')):
+        input_wf = f'template_input_{num:02d}_wf'
+        assert _connect(wf, 'inputnode', input_wf) == [(f'{group}_anchor', 'inputnode.in_file')]
+        assert _connect(wf, input_wf, 'merge_inputs') == [('outputnode.out_file', f'in{num + 1}')]
     to_b0s = _connect(wf, 'inputnode', 'merge_b0_refs')
     assert sorted(to_b0s) == [('group_a_b0_template', 'in1'), ('group_b_b0_template', 'in2')]
 

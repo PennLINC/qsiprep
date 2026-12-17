@@ -112,6 +112,8 @@ def init_qsiprep_hmcsdc_wf(
                 't2w_image',
                 # Will not be defined
                 'fieldmap_hz',
+                # Only defined when a GRE fieldmap was used
+                'fieldmap_motion',
             ],
         ),
         name='outputnode',
@@ -283,6 +285,7 @@ def init_qsiprep_hmcsdc_wf(
                     ('gradwarp_field', 'inputnode.gradwarp_field'),
                 ]),
                 (gre_seed_wf, drbuddi_wf, [('outputnode.out_warp', 'inputnode.initial_field')]),
+                (gre_seed_wf, outputnode, [('outputnode.fieldmap_motion', 'fieldmap_motion')]),
             ])  # fmt:skip
 
         return workflow
@@ -358,6 +361,7 @@ def init_qsiprep_hmcsdc_wf(
             ('outputnode.method', 'sdc_method'),
             ('outputnode.b0_ref', 'b0_template'),
             ('outputnode.out_warp', 'to_dwi_ref_warps'),
+            ('outputnode.fieldmap_motion', 'fieldmap_motion'),
         ]),
     ])  # fmt:skip
 

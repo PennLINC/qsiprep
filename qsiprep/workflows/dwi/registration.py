@@ -12,14 +12,154 @@ from packaging.version import Version
 
 from ... import config
 from ...data import load as load_data
+from ...interfaces.ants import ImageMath
 from ...interfaces.images import ExtractWM, ReferenceGridAtSpacing
 from ...interfaces.itk import ACPCReport, AffineToRigid
 from ...utils.versions import versioned
 
-# Slack added around a brain mask before it restricts a structural -> b=0 rigid
-FIXED_MASK_MARGIN_MM = 10.0
+# Slack added around a brain mask before it restricts a registration metric: the margin
+# keeps the head boundary in the metric, which a mask clipped to the brain would hide
+METRIC_MASK_MARGIN_MM = 10.0
+# The same slack for a b=0 moving image. Smaller, because what lies outside the brain in a
+# b=0 (CSF, dura, scalp) has no counterpart in the skull-stripped image it is registered to.
+B0_MASK_MARGIN_MM = 5.0
 
 DEFAULT_MEMORY_MIN_GB = 0.01
+
+
+def init_registration_input_wf(bias_correct=True, upright=False, name='registration_input_wf'):
+    """Prepare an EPI image (a b=0 reference or template) to enter a registration.
+
+    Every registration that moves a b=0 image gets it through this workflow, so they all
+    see the same thing: an image corrected for intensity nonuniformity and a metric mask.
+
+    The brain mask comes from SynthStrip (niimath's surface stripper under ``--sloppy``) on
+    the image itself, since the masks made upstream predate distortion correction or are
+    missing for subject templates. N4 follows the anatomical recipe: the field is fitted on
+    a copy with its intensity tails clipped (near-zero voxels are huge outliers in N4's
+    log-domain fit), weighted by the brain mask, and the original image is divided by it.
+    The metric mask is the brain mask grown by ``B0_MASK_MARGIN_MM``.
+
+    Parameters
+    ----------
+    bias_correct : bool, optional
+        Run N4 (default). Without it ``out_file`` is the input, for images that are only
+        registered to others from the same acquisition (the b=0 volumes of one run share
+        one receive field).
+    upright : bool, optional
+        Run SynthStrip on ``in_file`` resampled through ``upright_transform`` and bring the
+        mask back. SynthStrip cuts off part of a strongly turned brain.
+    name : str, optional
+        Name of workflow (default: ``registration_input_wf``)
+
+    Inputs
+    ------
+    in_file
+        The 3D image to prepare
+    upright_transform, upright_reference
+        (``upright`` only) an approximate transform from ``in_file`` to an image with the
+        head upright, and that image
+
+    Outputs
+    -------
+    out_file
+        The whole-head image, bias corrected unless ``bias_correct`` is False
+    brain_mask
+        SynthStrip brain mask of ``in_file``
+    metric_mask
+        ``brain_mask`` grown by ``B0_MASK_MARGIN_MM``
+    """
+    # Deferred: anatomical.volume imports this module
+    from ..anatomical import init_synthstrip_wf
+
+    workflow = Workflow(name=name)
+    inputnode = pe.Node(
+        niu.IdentityInterface(fields=['in_file', 'upright_transform', 'upright_reference']),
+        name='inputnode',
+    )
+    outputnode = pe.Node(
+        niu.IdentityInterface(fields=['out_file', 'brain_mask', 'metric_mask']),
+        name='outputnode',
+    )
+
+    synthstrip_wf = init_synthstrip_wf(do_padding=True, name='synthstrip_wf')
+    grow_mask = pe.Node(
+        niu.Function(function=_dilate_mask_mm, output_names=['out_file']),
+        name='grow_mask',
+    )
+    grow_mask.inputs.margin_mm = B0_MASK_MARGIN_MM
+
+    if upright:
+        to_upright = pe.Node(
+            ants.ApplyTransforms(dimension=3, interpolation='Linear', float=True),
+            name='to_upright',
+        )
+        from_upright = pe.Node(
+            ants.ApplyTransforms(
+                dimension=3, interpolation='NearestNeighbor', invert_transform_flags=[True]
+            ),
+            name='from_upright',
+        )
+        workflow.connect([
+            (inputnode, to_upright, [
+                ('in_file', 'input_image'),
+                ('upright_reference', 'reference_image'),
+                ('upright_transform', 'transforms'),
+            ]),
+            (to_upright, synthstrip_wf, [('output_image', 'inputnode.original_image')]),
+            (synthstrip_wf, from_upright, [('outputnode.brain_mask', 'input_image')]),
+            (inputnode, from_upright, [
+                ('in_file', 'reference_image'),
+                ('upright_transform', 'transforms'),
+            ]),
+        ])  # fmt:skip
+        mask_source = (from_upright, 'output_image')
+    else:
+        workflow.connect([(inputnode, synthstrip_wf, [('in_file', 'inputnode.original_image')])])
+        mask_source = (synthstrip_wf, 'outputnode.brain_mask')
+
+    workflow.connect([
+        (mask_source[0], grow_mask, [(mask_source[1], 'in_file')]),
+        (mask_source[0], outputnode, [(mask_source[1], 'brain_mask')]),
+        (grow_mask, outputnode, [('out_file', 'metric_mask')]),
+    ])  # fmt:skip
+
+    if not bias_correct:
+        workflow.connect([(inputnode, outputnode, [('in_file', 'out_file')])])  # fmt:skip
+        return workflow
+
+    truncate = pe.Node(
+        ImageMath(dimension=3, operation='TruncateImageIntensity', secondary_arg='0.01 0.999 256'),
+        name='truncate',
+    )
+    # dwibiascorrect's N4 settings, which the DWIs themselves are corrected with
+    n4 = pe.Node(
+        ants.N4BiasFieldCorrection(
+            dimension=3,
+            copy_header=True,
+            save_bias=True,
+            n_iterations=[1000],
+            convergence_threshold=0.0,
+            shrink_factor=4,
+            bspline_fitting_distance=100.0,
+            num_threads=config.nipype.omp_nthreads,
+        ),
+        name='n4',
+        n_procs=config.nipype.omp_nthreads,
+    )
+    apply_bias = pe.Node(
+        ImageMath(dimension=3, operation='/', out_file='inu_corrected.nii.gz'),
+        name='apply_bias',
+    )
+    workflow.connect([
+        (inputnode, truncate, [('in_file', 'in_file')]),
+        (truncate, n4, [('out_file', 'input_image')]),
+        (mask_source[0], n4, [(mask_source[1], 'weight_image')]),
+        (inputnode, apply_bias, [('in_file', 'in_file')]),
+        (n4, apply_bias, [('bias_image', 'secondary_file')]),
+        (apply_bias, outputnode, [('out_file', 'out_file')]),
+    ])  # fmt:skip
+    return workflow
 
 
 def init_rotation_search_wf(transform='Rigid', name='rotation_search_wf'):
@@ -67,6 +207,9 @@ def init_rotation_search_wf(transform='Rigid', name='rotation_search_wf'):
     )
     outputnode = pe.Node(niu.IdentityInterface(fields=['initial_transform']), name='outputnode')
 
+    # Some b=0 references are 4D files of one volume, which RegridToZooms cannot smooth
+    fixed_3d = pe.Node(niu.Function(function=_as_3d, output_names=['out_file']), name='fixed_3d')
+    moving_3d = pe.Node(niu.Function(function=_as_3d, output_names=['out_file']), name='moving_3d')
     res_fixed = pe.Node(RegridToZooms(zooms=(4.0, 4.0, 4.0), smooth=True), name='res_fixed')
     res_moving = pe.Node(RegridToZooms(zooms=(4.0, 4.0, 4.0), smooth=True), name='res_moving')
 
@@ -101,8 +244,10 @@ def init_rotation_search_wf(transform='Rigid', name='rotation_search_wf'):
         )
 
     workflow.connect([
-        (inputnode, res_fixed, [('fixed_image', 'in_file')]),
-        (inputnode, res_moving, [('moving_image', 'in_file')]),
+        (inputnode, fixed_3d, [('fixed_image', 'in_file')]),
+        (inputnode, moving_3d, [('moving_image', 'in_file')]),
+        (fixed_3d, res_fixed, [('out_file', 'in_file')]),
+        (moving_3d, res_moving, [('out_file', 'in_file')]),
         (res_fixed, rotation_search, [('out_file', 'fixed_image')]),
         (res_moving, rotation_search, [('out_file', 'moving_image')]),
         (rotation_search, outputnode, [('output_transform', 'initial_transform')]),
@@ -128,7 +273,7 @@ def init_structural_to_b0_alignment_wf(name='structural_to_b0_alignment_wf', mas
         Name of workflow (default: ``structural_to_b0_alignment_wf``)
     masked : bool, optional
         Restrict the rigid registration to ``b0_mask``, dilated by
-        ``FIXED_MASK_MARGIN_MM`` (default: False, no mask)
+        ``METRIC_MASK_MARGIN_MM`` (default: False, no mask)
 
     Inputs
     ------
@@ -189,7 +334,7 @@ def init_structural_to_b0_alignment_wf(name='structural_to_b0_alignment_wf', mas
             niu.Function(function=_dilate_mask_mm, output_names=['out_file']),
             name='dilate_mask',
         )
-        dilate_mask.inputs.margin_mm = FIXED_MASK_MARGIN_MM
+        dilate_mask.inputs.margin_mm = METRIC_MASK_MARGIN_MM
         workflow.connect([
             (inputnode, dilate_mask, [('b0_mask', 'in_file')]),
             (dilate_mask, refine_alignment, [('out_file', 'fixed_image_masks')]),
@@ -323,6 +468,16 @@ def init_b0_to_anat_registration_wf(
     )
     if anchored:
         workflow.__desc__ += 'The *b*=0 reference followed it into the anatomical reference. '
+    workflow.__desc__ += (
+        'Before registration the moving image was corrected for intensity nonuniformity with '
+        '`N4BiasFieldCorrection` [@n4], and the metric was restricted to its SynthStrip '
+        f'brain mask [@synthstrip] grown by {B0_MASK_MARGIN_MM:g} mm. '
+    )
+
+    # The moving image as every b=0 registration sees it: N4 and a grown brain mask.
+    # Only the moving side is masked: with a mask on the T1w, the coarse levels can
+    # leave the b=0 about 1 cm low (#979).
+    moving_input_wf = init_registration_input_wf(upright=True, name='moving_input_wf')
 
     # Defines a coregistration operation
     coreg = ants.Registration()
@@ -353,16 +508,25 @@ def init_b0_to_anat_registration_wf(
     rotation_search_wf = init_rotation_search_wf(transform='Rigid')
 
     workflow.connect([
+        # The search sees the b=0 as it came: its result is what turns the head upright
         (inputnode, rotation_search_wf, [
             ('t1_brain', 'inputnode.fixed_image'),
             ('ref_b0_brain', 'inputnode.moving_image'),
         ]),
+        (inputnode, moving_input_wf, [
+            ('ref_b0_brain', 'inputnode.in_file'),
+            ('t1_brain', 'inputnode.upright_reference'),
+        ]),
+        (rotation_search_wf, moving_input_wf, [
+            ('outputnode.initial_transform', 'inputnode.upright_transform'),
+        ]),
         (rotation_search_wf, b0_to_anat, [
             ('outputnode.initial_transform', 'initial_moving_transform'),
         ]),
-        (inputnode, b0_to_anat, [
-            ('t1_brain', 'fixed_image'),
-            ('ref_b0_brain', 'moving_image'),
+        (inputnode, b0_to_anat, [('t1_brain', 'fixed_image')]),
+        (moving_input_wf, b0_to_anat, [
+            ('outputnode.out_file', 'moving_image'),
+            ('outputnode.metric_mask', 'moving_image_masks'),
         ]),
         (b0_to_anat, outputnode, [
             ('forward_transforms', 'itk_b0_to_t1'),
@@ -489,6 +653,9 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
     # The template is another subject at another age, so scale is unknown
     rotation_search_wf = init_rotation_search_wf(transform='Similarity')
 
+    # The b=0 prepared as for the anatomical coregistration
+    moving_input_wf = init_registration_input_wf(upright=True, name='moving_input_wf')
+
     # Extract the rigid components of the transform
     itk_to_rigid = pe.Node(AffineToRigid(), name='itk_to_rigid')
 
@@ -500,17 +667,29 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
         ants.ApplyTransforms(dimension=3, interpolation='BSpline'), name='rigid_warp'
     )
     workflow.connect([
+        # The search sees the b=0 as it came: its result is what turns the head upright
         (inputnode, rotation_search_wf, [
             ('t1_brain', 'inputnode.fixed_image'),
             ('ref_b0_brain', 'inputnode.moving_image'),
+        ]),
+        (inputnode, moving_input_wf, [
+            ('ref_b0_brain', 'inputnode.in_file'),
+            ('t1_brain', 'inputnode.upright_reference'),
+        ]),
+        (rotation_search_wf, moving_input_wf, [
+            ('outputnode.initial_transform', 'inputnode.upright_transform'),
         ]),
         (rotation_search_wf, acpc_reg, [
             ('outputnode.initial_transform', 'initial_moving_transform'),
         ]),
         (inputnode, acpc_reg, [
             ('t1_brain', 'fixed_image'),
+            # Per stage: the Similarity stage unmasked, the Affine stage masked
             (('t1_seg', _format_masks), 'fixed_image_masks'),
-            ('ref_b0_brain', 'moving_image'),
+        ]),
+        (moving_input_wf, acpc_reg, [
+            ('outputnode.out_file', 'moving_image'),
+            ('outputnode.metric_mask', 'moving_image_masks'),
         ]),
         (acpc_reg, itk_to_rigid, [('forward_transforms', 'affine_transform')]),
         (itk_to_rigid, rigid_warp, [('rigid_transform', 'transforms')]),
@@ -540,6 +719,20 @@ def init_direct_b0_acpc_wf(write_report=True, name='b0_anat_coreg'):
     return workflow
 
 
+def _as_3d(in_file):
+    """Drop the fourth dimension of a one-volume file; a 3D file is returned as is."""
+    from pathlib import Path
+
+    import nibabel as nb
+
+    img = nb.load(in_file)
+    if len(img.shape) == 3:
+        return in_file
+    out_file = str(Path.cwd() / 'image_3d.nii.gz')
+    nb.squeeze_image(img).to_filename(out_file)
+    return out_file
+
+
 def _format_masks(mask_file):
     return ['NULL', mask_file]
 
@@ -553,8 +746,13 @@ def _dilate_mask_mm(in_file, margin_mm):
     from scipy import ndimage
 
     img = nb.load(in_file)
-    iterations = max(1, int(np.ceil(margin_mm / min(img.header.get_zooms()[:3]))))
-    dilated = ndimage.binary_dilation(np.asanyarray(img.dataobj) > 0, iterations=iterations)
+    mask = np.asanyarray(img.dataobj) > 0
+    if not mask.any():
+        # An empty metric mask leaves antsRegistration no samples; fall back to no restriction
+        dilated = np.ones(mask.shape, dtype=bool)
+    else:
+        iterations = max(1, int(np.ceil(margin_mm / min(img.header.get_zooms()[:3]))))
+        dilated = ndimage.binary_dilation(mask, iterations=iterations)
     out_file = str(Path.cwd() / 'dilated_mask.nii.gz')
     out = nb.Nifti1Image(dilated.astype('uint8'), img.affine, img.header)
     out.set_data_dtype('uint8')

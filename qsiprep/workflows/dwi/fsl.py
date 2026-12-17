@@ -159,6 +159,7 @@ def init_fsl_hmc_wf(
                 # From SDC
                 'fieldmap_type',
                 'fieldmap_hz',
+                'fieldmap_motion',
                 'b0_up_image',
                 'b0_up_corrected_image',
                 'b0_down_image',
@@ -728,6 +729,7 @@ def init_fsl_hmc_wf(
                     ('gradwarp_field', 'inputnode.gradwarp_field'),
                 ]),
                 (gre_seed_wf, drbuddi_wf, [('outputnode.out_warp', 'inputnode.initial_field')]),
+                (gre_seed_wf, outputnode, [('outputnode.fieldmap_motion', 'fieldmap_motion')]),
             ])  # fmt:skip
 
         return workflow
@@ -746,6 +748,9 @@ def init_fsl_hmc_wf(
             use='eddy' if gre_to_eddy else 'apply',
             source_file=source_file,
         )
+        workflow.connect([
+            (b0_sdc_wf, outputnode, [('outputnode.fieldmap_motion', 'fieldmap_motion')]),
+        ])  # fmt:skip
 
         if gre_to_eddy:
             # Register the field's reference to eddy's first volume for --field_mat.

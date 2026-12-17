@@ -139,7 +139,11 @@ converted to a field in Hz :footcite:p:`jezzard1995`; a Hz fieldmap is
 masked, median-filtered and extrapolated beyond the brain mask (the distorted
 EPI brain reaches past the undistorted fieldmap brain, where the field is
 strongest). The magnitude image is rigidly registered to the distorted b=0
-reference. A rigid fit to a distorted image is pulled along the phase encoding
+reference, starting from an ``antsAI`` rotation search (see :ref:`b0_reg`) in
+case the head moved between the two scans. The search aligns the images; it
+cannot correct the field itself, which changes with the orientation of the head
+in the scanner, so a fieldmap acquired before a large rotation stays inaccurate.
+A rigid fit to a distorted image is pulled along the phase encoding
 axis, so a second registration follows against the reference unwarped with the
 field the first brought in, and whichever pass scores better on its own unwarped
 reference is kept (``--force one-pass-sdc`` skips the second pass). The field is resampled
@@ -297,7 +301,10 @@ fMRIPrep :footcite:p:`fieldmapless1,fieldmapless2` registers the b=0 to
 the T1w with its intensity inverted (``--sdc-anat-reference invt1w``) or to
 the synthetic b=0 above (``synb0``, no inversion needed), with the
 deformation constrained to the phase encoding axis and regularized by an
-average fieldmap template :footcite:p:`fieldmapless3`. It runs after any
+average fieldmap template :footcite:p:`fieldmapless3`. The affine that
+brings the T1w and the template onto the b=0 starts from an ``antsAI`` rotation
+search and uses a b=0 prepared as for the coregistration, with N4 and a brain mask
+(see :ref:`b0_reg`); the deformable step gets the b=0 as it is. It runs after any
 head motion backend.
 
 
