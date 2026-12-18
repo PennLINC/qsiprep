@@ -78,13 +78,17 @@ search since the scale is unknown, and only the rigid part of the result is kept
 
     wf = init_b0_to_anat_registration_wf()
 
-Subject-level DWI reference
-===========================
+Session- and subject-level DWI reference
+========================================
 
 :func:`qsiprep.workflows.dwi.dwiref.init_dwiref_wf`
 
 With ``--dwiref-definition subject``, the references of all the subject's
-distortion groups are first combined into one mid-point template, using the
+distortion groups are first combined into one mid-point template. With
+``--dwiref-definition session``, the same is done once per session, from that
+session's groups, and each session's template is registered to the anatomical
+on its own; data without sessions get the subject-level template. The
+description below is of one template, using the
 transform and number of iterations from ``--dwiref-construction-transform``
 and ``--dwiref-construction-iters``. Each reference is first corrected with
 ``N4BiasFieldCorrection``, and the linear registrations are restricted to the
@@ -102,10 +106,10 @@ anatomical once, and every group inherits the result, so preprocessed data
 from different groups (for example different sessions) are directly
 comparable. The agreement between each group's reference and the template
 is written as a QC table and shown in the report. With a single distortion
-group no template is built: that group's reference is the subject reference,
-reached by an identity transform, and it is registered to the anatomical in
-the same way. Which transforms are written in each case is listed in
-:ref:`transforms`.
+group no template is built: that group's reference is the subject (or
+session) reference, reached by an identity transform, and it is registered to
+the anatomical in the same way. Which transforms are written in each case is
+listed in :ref:`transforms`.
 
 .. _dwiref_t2w:
 

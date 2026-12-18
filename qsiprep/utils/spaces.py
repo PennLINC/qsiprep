@@ -327,7 +327,7 @@ def bids_space(spec, dwiref_level='distortiongroup') -> str:
     """Return the ``space-`` entity value for a DWI spec.
 
     ``acpc`` is written ``ACPC``. ``dwiref`` is named by the level its frame was built
-    at (``distortiongroup`` or ``subject``), so the DWI lands beside the
+    at (``distortiongroup``, ``session`` or ``subject``), so the DWI lands beside the
     ``space-<level>_dwiref`` reference image it was resampled into.
     """
     if spec.space == DWIREF:

@@ -377,8 +377,8 @@ def _build_parser(**kwargs):
             'The preprocessed DWI is resampled into the DWI spaces: "acpc" (the AC-PC '
             'aligned anatomical frame, the only one QSIRecon reads), "anat" (the '
             'anatomical frame before AC-PC alignment) and "dwiref" (the DWI reference '
-            'frame --dwiref-definition chose, named space-distortiongroup or '
-            'space-subject). At least one DWI space is required. '
+            'frame --dwiref-definition chose, named space-distortiongroup, '
+            'space-session or space-subject). At least one DWI space is required. '
             'On a DWI space, the resolution is a physical size with an "mm" suffix '
             '("res-2mm", "res-1p5mm", or anisotropic "res-1p5x1p5x3mm"), "res-nativemin" '
             '(the default) or "res-nativemax", which take the smallest or largest voxel '
@@ -971,7 +971,7 @@ def _build_parser(**kwargs):
     g_coreg.add_argument(
         '--dwiref-definition',
         action='store',
-        choices=['distortion-group', 'subject'],
+        choices=['distortion-group', 'session', 'subject'],
         default='distortion-group',
         help=(
             'Which reference image DWI-to-anatomical coregistration targets. '
@@ -979,8 +979,11 @@ def _build_parser(**kwargs):
             'reference to the anatomical. "subject" builds a single midpoint template '
             "from every group's reference, registers that once, and has every group "
             'inherit the result, which makes preprocessed data directly comparable '
-            'across groups. A subject with a single distortion group uses that '
-            "group's reference as the subject dwiref, with an identity transform. "
+            'across groups. "session" does the same within each session: one template '
+            "per session, from that session's groups, each registered to the "
+            'anatomical on its own. Data without sessions get a subject-level dwiref '
+            'instead. A subject or session with a single distortion group uses that '
+            "group's reference as its dwiref, with an identity transform. "
             '"subject" cannot be combined with --subject-anatomical-reference sessionwise.'
         ),
     )
@@ -990,10 +993,10 @@ def _build_parser(**kwargs):
         default=2,
         type=IterCount,
         help=(
-            'Number of iterations for building the subject-level dwiref template '
-            'from the b=0 references of all DWI groups. Must be at least 2 '
-            '(default: 2). Only used when --dwiref-definition is "subject" and the '
-            'subject has more than one DWI group.'
+            'Number of iterations for building a session- or subject-level dwiref '
+            'template from the b=0 references of its DWI groups. Must be at least 2 '
+            '(default: 2). Only used when --dwiref-definition is "session" or '
+            '"subject", for a dwiref built from more than one DWI group.'
         ),
     )
     g_coreg.add_argument(
@@ -1002,8 +1005,8 @@ def _build_parser(**kwargs):
         choices=['Rigid', 'Affine', 'BSplineSyN', 'SyN'],
         action='store',
         help=(
-            'Transformation used for building the subject-level dwiref template. '
-            'Only used when --dwiref-definition is "subject".'
+            'Transformation used for building a session- or subject-level dwiref '
+            'template. Only used when --dwiref-definition is "session" or "subject".'
         ),
     )
     g_coreg.add_argument(
@@ -1388,7 +1391,7 @@ def parse_args(args=None, namespace=None):
             '--dwiref-definition subject is incompatible with '
             '--subject-anatomical-reference sessionwise: a sessionwise workflow processes '
             'a single session, so a subject-level dwiref cannot span sessions. '
-            'Use --dwiref-definition distortion-group instead.'
+            'Use --dwiref-definition session or distortion-group instead.'
         )
 
     # Reports follow the anatomical processing level unless the user asked for a specific one

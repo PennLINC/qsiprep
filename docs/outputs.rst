@@ -112,8 +112,8 @@ Preprocessed DWI
 
 Per output and DWI space, in ``dwi/``. The files are listed for ``acpc``; an
 ``anat`` output writes the same files with ``space-anat``, and a ``dwiref``
-output with ``space-distortiongroup`` or ``space-subject``, the level
-``--dwiref-definition`` resolved to, beside that level's
+output with ``space-distortiongroup``, ``space-session`` or ``space-subject``,
+the level ``--dwiref-definition`` resolved to, beside that level's
 ``space-<level>_dwiref`` reference image::
 
   # The preprocessed DWI series, its gradient tables, and its brain mask
@@ -397,22 +397,34 @@ reference and registered once::
   sub-<label>_from-ACPC_to-subject_mode-image_desc-coreg_xfm.mat
   sub-<label>_desc-templateQC_dwiref.tsv
 
-A reference built from two or more groups is the average of b=0 images that were
-corrected for intensity nonuniformity with N4. The reference of a subject with one
-group, and one built with ``--force t2w-based-dwiref``, come from b=0 images without
-that correction, so their intensities are not comparable with the others.
+With ``session``, the same files are written once per session, each built from
+that session's groups and named after it. Data without sessions get the
+``subject`` files instead::
 
-The per-group ``from-distortiongroup_to-subject`` transform is written only
+  sub-<label>_ses-<label>_space-session_dwiref.nii.gz
+  sub-<label>_ses-<label>_space-ACPC_desc-session_dwiref.nii.gz
+  sub-<label>_ses-<label>_from-session_to-ACPC_mode-image_desc-coreg_xfm.mat
+  sub-<label>_ses-<label>_from-ACPC_to-session_mode-image_desc-coreg_xfm.mat
+  sub-<label>_ses-<label>_desc-templateQC_dwiref.tsv
+
+A reference built from two or more groups is the average of b=0 images that were
+corrected for intensity nonuniformity with N4. The reference of a subject or
+session with one group, and one built with ``--force t2w-based-dwiref``, come from
+b=0 images without that correction, so their intensities are not comparable with
+the others.
+
+The per-group ``from-distortiongroup_to-<level>`` transform is written only
 when ``--dwiref-construction-transform`` is ``Rigid`` or ``Affine``. The
 nonlinear template builds produce an affine and a warp per group, which do
 not fit a single-file transform, so with the default ``BSplineSyN`` no
 transform out of ``space-distortiongroup`` is written.
 
-A subject with a single distortion group builds no template: its group's
-reference is written as ``space-subject_dwiref``, its
-``from-distortiongroup_to-subject`` transform is an identity (written
+A subject or session with a single distortion group builds no template: its
+group's reference is written as ``space-<level>_dwiref``, its
+``from-distortiongroup_to-<level>`` transform is an identity (written
 whatever ``--dwiref-construction-transform`` is), and there is no
-``desc-templateQC`` table.
+``desc-templateQC`` table, and no report of the group's b=0 aligned to the
+reference, which would show the image against itself.
 
 Head motion, eddy-current and susceptibility corrections are applied by
 ``eddy`` inside its own resampling and do not come out as reusable

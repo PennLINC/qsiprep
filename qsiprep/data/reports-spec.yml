@@ -35,9 +35,9 @@ sections:
     subtitle: Spatial normalization of the anatomical reference
 
   - bids: {datatype: figures, desc: dwirefcoreg, suffix: [T1w, T2w]}
-    caption: Coregistration of the subject-level dwiref template to the anatomical reference image.
+    caption: Coregistration of the session- or subject-level dwiref template to the anatomical reference image.
     static: false
-    subtitle: Coregistration of the subject-level dwiref to anatomical
+    subtitle: Coregistration of the dwiref template to anatomical
 
 - name: <em>B<sub>0</sub></em> field mapping
   ordering: session,acquisition,run,fmapid
@@ -292,9 +292,9 @@ sections:
 
   - bids: {datatype: figures, desc: dwirefcoreg, suffix: dwi}
     caption: |
-      Distortion-group b=0 reference warped to the subject-level dwiref template.
+      Distortion-group b=0 reference warped to the session- or subject-level dwiref template.
     static: false
-    subtitle: Alignment of dMRI to the subject-level dwiref
+    subtitle: Alignment of dMRI to the dwiref template
 
   - bids: {datatype: figures, desc: biascorrpost.*, suffix: dwi, regex_search: True}
     caption: |

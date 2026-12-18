@@ -68,21 +68,16 @@ def _select_grid(grids, index):
     return grids[index]
 
 
-def dwiref_level_name(make_dwiref):
-    """Return the ``space-`` value of the dwiref frame a run resolved to."""
-    return 'subject' if make_dwiref else 'distortiongroup'
-
-
 def dropped_stages(spec, dwiref_level):
     """Return the ``ComposeTransforms`` stages a DWI spec leaves out of its chain.
 
     ``acpc`` and ``anat`` keep the whole chain (``anat`` adds a trailing rigid). A
     ``dwiref`` output stops in its reference frame: before the coregistration, and,
-    at the distortion-group level, before the subject-template stages too.
+    at the distortion-group level, before the template stages too.
     """
     if spec.space != DWIREF:
         return ()
-    if dwiref_level == 'subject':
+    if dwiref_level != 'distortiongroup':
         return ('b=0 to T1w',)
     return ('to b=0 affine', 'to b=0 warp', 'b=0 to T1w')
 
@@ -91,8 +86,8 @@ def space_phrase(spec, dwiref_level):
     """Name a DWI spec's space for the methods text."""
     if spec.space == ANAT:
         return 'the space of the anatomical reference (before AC-PC alignment)'
-    if spec.space == DWIREF and dwiref_level == 'subject':
-        return 'the space of the subject-level *b*=0 reference (the dwiref template)'
+    if spec.space == DWIREF and dwiref_level != 'distortiongroup':
+        return f'the space of the {dwiref_level}-level *b*=0 reference (the dwiref template)'
     if spec.space == DWIREF:
         return "the space of each distortion group's *b*=0 reference"
     return 'ACPC'
@@ -119,7 +114,8 @@ def init_dwi_finalize_wf(
     t2w_sdc=False,
     do_biascorr=True,
     write_derivatives=True,
-    make_dwiref=False,
+    dwiref_level='distortiongroup',
+    dwiref_alignment_report=True,
 ):
     """Build a workflow that runs the resampling parts of the dwi preprocessing workflow.
 
@@ -136,7 +132,7 @@ def init_dwi_finalize_wf(
                                   b0_threshold=100,
                                   low_mem=False,
                                   output_prefix='',
-                                  make_dwiref=False,
+                                  dwiref_level='distortiongroup',
                                   write_local_bvecs=False,
                                   do_biascorr=True,
                                   source_file='/data/sub-1/dwi/sub-1_dwi.nii.gz',
@@ -168,11 +164,15 @@ def init_dwi_finalize_wf(
         Is this the final output? If so, write the final derivatives. If these
         resampled outputs will be combined with other distortion groups at the end,
         then return the resampled, non-concatenated images
-    make_dwiref : bool, optional
-        Whether an across-session dwiref template was built, in which case a
-        reportlet of this session's b=0 aligned to the template is written. It also
-        names the frame of a ``dwiref`` output: ``subject`` when True, otherwise
-        ``distortiongroup``.
+    dwiref_level : {'distortiongroup', 'session', 'subject'}, optional
+        The level ``--dwiref-definition`` resolved to. Above ``distortiongroup``,
+        this unit is coregistered through the dwiref built at that level, and the
+        level names the frame of a ``dwiref`` output.
+    dwiref_alignment_report : bool, optional
+        Whether to write the reportlet of this unit's b=0 aligned to its dwiref.
+        Only used above the distortion-group level. A dwiref built from a single
+        distortion group is that group's b=0, so the reportlet would show the
+        image against itself.
 
     Inputs
     ------
@@ -246,7 +246,7 @@ def init_dwi_finalize_wf(
     readout_time = pe_readout_time(unit)
     warp_source, estimation_method = sdc_warp_source(unit, gre_in_eddy=eddy_applies_gre(unit))
 
-    dwiref_level = dwiref_level_name(make_dwiref)
+    make_dwiref = dwiref_level != 'distortiongroup'
 
     sdc_warp_meta = None
     if warp_source is not None:
@@ -410,11 +410,10 @@ def init_dwi_finalize_wf(
         ),
         name='outputnode',
     )
-    # ``make_dwiref`` is the RESOLVED level, not the requested one:
-    # with a single DWI group the template is skipped upstream and the dwiref
-    # inputs are never connected, so these nodes must not exist.
-    if make_dwiref:
-        # The reportlet shows one image -- this session's b=0 -- on the template
+    # ``dwiref_level`` is the RESOLVED level, not the requested one. A dwiref
+    # built from this unit alone is its own b=0, so there is nothing to show.
+    if make_dwiref and dwiref_alignment_report:
+        # The reportlet shows one image -- this unit's b=0 -- on the template
         # grid before and after its own transform, with white-matter contours
         # from the anatomy held fixed as landmarks.
         b0_to_template_grid = pe.Node(
@@ -785,7 +784,7 @@ def init_dwi_finalize_wf(
             ])  # fmt:skip
             if spec.space == ANAT:
                 workflow.connect([(inputnode, mask_to_acpc, [('acpc_transform', 'transforms')])])
-            elif dwiref_level == 'subject':
+            elif make_dwiref:
                 workflow.connect([
                     (inputnode, mask_to_acpc, [
                         (('dwiref_to_t1_affine', _get_first), 'transforms'),
