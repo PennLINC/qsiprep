@@ -7,6 +7,8 @@ Head motion correction
 
 """
 
+from collections import defaultdict
+
 import nipype.pipeline.engine as pe
 from nipype.interfaces import ants
 from nipype.interfaces import utility as niu
@@ -25,18 +27,72 @@ from .util import _list_squeeze
 DEFAULT_MEMORY_MIN_GB = 0.01
 
 
+def unit_session(unit):
+    """Return the session label of a preprocessing unit, or None without sessions."""
+    sessions = {record.session for record in unit.dwi_records}
+    if len(sessions) != 1:
+        # QSIPlan never builds a unit across sessions
+        raise ValueError(f'{unit.output_name} spans sessions {sorted(map(str, sessions))}')
+
+    return sessions.pop()
+
+
+def dwiref_scopes(definition, units, subject_id):
+    """Resolve ``--dwiref-definition`` for one subject's preprocessing units.
+
+    Parameters
+    ----------
+    definition : {'distortion-group', 'session', 'subject'}
+        The requested ``--dwiref-definition``.
+    units : list of :class:`~qsiplan.adapters.PreprocUnit`
+        The subject's preprocessing units.
+    subject_id : str
+        The subject label, for the log.
+
+    Returns
+    -------
+    level : {'distortiongroup', 'session', 'subject'}
+        The level the dwiref is built at, which is also the ``space-`` value of its
+        frame. ``session`` falls back to ``subject`` for data without sessions.
+    scopes : dict
+        Maps each dwiref's session label (None at the subject level) to the sorted
+        output names of the units it is built from. Empty at the distortion-group
+        level, where each unit is its own reference.
+    """
+    if definition == 'distortion-group' or not units:
+        return 'distortiongroup', {}
+
+    if definition == 'session':
+        sessions = {unit.output_name: unit_session(unit) for unit in units}
+        if None not in sessions.values():
+            scopes = defaultdict(list)
+            for name, session in sessions.items():
+                scopes[session].append(name)
+
+            return 'session', {session: sorted(scopes[session]) for session in sorted(scopes)}
+
+        config.loggers.workflow.warning(
+            '--dwiref-definition session: sub-%s has DWI data without a session level, '
+            'so its dwiref is built at the subject level (space-subject).',
+            subject_id,
+        )
+
+    return 'subject', {None: sorted(unit.output_name for unit in units)}
+
+
 def init_dwiref_wf(
     inputs_list,
     t1w_source_file,
     transform='BSplineSyN',
     num_iterations=2,
     anchored=False,
+    session=None,
     name='dwiref_wf',
 ):
-    """Create an unbiased dwiref for a subject.
+    """Create an unbiased dwiref for a subject, or for one of its sessions.
 
-    This aligns the b=0 references
-    from all the scans of a subject. Can be rigid, affine or nonlinear (BSplineSyN).
+    This aligns the b=0 references from all the scans of a subject (or of the
+    session). Can be rigid, affine or nonlinear (BSplineSyN).
 
     The inputnode has one ``[workflow_name]_b0_template`` input for each input image
     (there is no input called ``inputs_list``), and the outputnode has one
@@ -68,6 +124,9 @@ def init_dwiref_wf(
         Number of template-building iterations. Default: 2.
     anchored : bool, optional
         Estimate the alignment from ``[workflow_name]_anchor`` inputs.
+    session : str or None, optional
+        The session label of a session-level dwiref (``--dwiref-definition
+        session``), or None for a subject-level one. Only changes the methods text.
     name : str, optional
         Name of workflow (default: ``dwiref_wf``)
 
@@ -82,8 +141,15 @@ def init_dwiref_wf(
     """
     omp_nthreads = config.nipype.omp_nthreads
     workflow = Workflow(name=name)
+    if session is None:
+        scope, level = 'The subject', 'subject'
+        runs = 'each DWI run'
+    else:
+        scope, level = f'Session {session}', 'session'
+        runs = f'each DWI run in session {session}'
+
     workflow.__desc__ = (
-        '\n\nAn unbiased template was constructed from the *b*=0 reference of each DWI run. '
+        f'\n\nAn unbiased template was constructed from the *b*=0 reference of {runs}. '
     )
 
     input_names = [name.replace('-', '_') + '_b0_template' for name in inputs_list]
@@ -132,12 +198,12 @@ def init_dwiref_wf(
     if len(input_names) == 1:
         # One distortion group is its own template: building one would only
         # resample the b=0 (and mvtc2 needs at least two inputs anyway). The
-        # subject-level outputs are still produced so that their presence does
-        # not depend on how many groups a subject has, as fMRIPrep does for a
-        # single-run --bold-coreg-level subject.
+        # level's outputs are still produced so that their presence does not
+        # depend on how many groups a subject or session has, as fMRIPrep does
+        # for a single-run --bold-coreg-level subject.
         workflow.__desc__ = (
-            '\n\nThe subject had a single DWI distortion group, so its *b*=0 reference was used '
-            'as the subject-level reference, with an identity transform, and was '
+            f'\n\n{scope} had a single DWI distortion group, so its *b*=0 reference was used '
+            f'as the {level}-level reference, with an identity transform, and was '
             'coregistered to the anatomical reference. '
         )
         if anchored:

@@ -1101,12 +1101,11 @@ def test_dwiref_definition_parses(tmp_path):
     base = _cli_base(tmp_path)
 
     assert parser.parse_args(base).dwiref_definition == 'distortion-group'
-    subject = parser.parse_args([*base, '--dwiref-definition', 'subject'])
-    assert subject.dwiref_definition == 'subject'
+    for level in ('session', 'subject'):
+        assert parser.parse_args([*base, '--dwiref-definition', level]).dwiref_definition == level
 
-    # `session` is the deferred remainder of #1114.
     with pytest.raises(SystemExit):
-        parser.parse_args([*base, '--dwiref-definition', 'session'])
+        parser.parse_args([*base, '--dwiref-definition', 'run'])
 
 
 def test_subject_dwiref_is_rejected_with_sessionwise_anatomy(tmp_path, capsys):

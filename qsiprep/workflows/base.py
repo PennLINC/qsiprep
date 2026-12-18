@@ -75,7 +75,7 @@ from ..utils.bids import (
     get_source_file,
 )
 from ..utils.eddy_config import eddy_applies_gre
-from ..utils.misc import dwi_biascorrect_enabled, fix_multi_source_name
+from ..utils.misc import add_session_entity, dwi_biascorrect_enabled, fix_multi_source_name
 from ..utils.plan import method_selection_from_config
 from ..utils.sdc import sdc_warp_source, t2w_available_for_sdc, t2w_sdc_enabled
 from .anatomical.volume import (
@@ -86,8 +86,8 @@ from .anatomical.volume import (
 from .dwi.base import init_dwi_preproc_wf
 from .dwi.derivatives import written_denoiser_maps
 from .dwi.distortion_group_merge import init_distortion_group_merge_wf
-from .dwi.dwiref import init_dwiref_wf
-from .dwi.finalize import _select_grid, dwiref_level_name, init_dwi_finalize_wf
+from .dwi.dwiref import dwiref_scopes, init_dwiref_wf
+from .dwi.finalize import _select_grid, init_dwi_finalize_wf
 from .dwi.merge import SERIES_FIELDS, init_dwi_series_denoise_wf
 from .dwi.resampling import _get_first, spread_resampling_threads
 
@@ -168,6 +168,226 @@ def connect_noise_maps_to_unit(workflow, series_wfs, unit, dwi_finalize_wf, name
                 series_wfs[dwi_file], f'outputnode.{series_field}', collect, f'in{index}'
             )
         workflow.connect(collect, 'out', dwi_finalize_wf, f'inputnode.{input_field}')
+
+
+@dataclasses.dataclass
+class DwirefScope:
+    """One dwiref (subject- or session-level) and the nodes its units connect to."""
+
+    #: The session label of a session-level dwiref, None for a subject-level one
+    session: str | None
+    #: The init_dwiref_wf workflow
+    workflow: object
+    #: The sink of the dwiref's from-<level>_to-ACPC transform
+    ds_to_acpc: object
+    #: Built from a single distortion group, which is its own dwiref
+    single_group: bool
+    #: Whether each group's transform to the dwiref is a single affine
+    xfm_is_affine: bool
+
+    @property
+    def tag(self):
+        """Name the dwiref in node names: ``subject`` or ``ses_<label>``."""
+        return 'subject' if self.session is None else f'ses_{self.session}'
+
+
+def add_dwiref(workflow, anat_preproc_wf, inputs_list, source_file, level, session=None):
+    """Build one dwiref and its derivatives, and return them as a :class:`DwirefScope`.
+
+    Parameters
+    ----------
+    workflow : Workflow
+        The single-subject workflow the dwiref is added to.
+    anat_preproc_wf : Workflow
+        The anatomical workflow the dwiref is coregistered to.
+    inputs_list : list of str
+        The output names of the units the dwiref is built from.
+    source_file : str
+        The anatomical source name its derivatives are named from. It carries the
+        ``ses-`` entity of a session-level dwiref.
+    level : {'session', 'subject'}
+        The level the dwiref is built at, which is the ``space-`` value of its frame.
+    session : str or None, optional
+        The session label of a session-level dwiref.
+    """
+    # A subject-level dwiref keeps the node names it had before session-level ones existed
+    suffix = '' if session is None else f'_ses_{session}'
+    single_group = len(inputs_list) == 1
+    dwiref_wf = init_dwiref_wf(
+        inputs_list=inputs_list,
+        t1w_source_file=source_file,
+        transform=config.workflow.dwiref_construction_transform,
+        num_iterations=config.workflow.dwiref_construction_iters,
+        anchored=config.workflow.force_t2w_based_dwiref,
+        session=session,
+        name=f'dwiref{suffix}_wf',
+    )
+    workflow.connect([
+        (anat_preproc_wf, dwiref_wf, [
+            ('outputnode.t1_preproc', 'inputnode.t1_preproc'),
+            ('outputnode.t1_brain', 'inputnode.t1_brain'),
+            ('outputnode.t1_mask', 'inputnode.t1_mask'),
+            ('outputnode.t1_seg', 'inputnode.t1_seg'),
+            ('outputnode.t1_aseg', 'inputnode.t1_aseg'),
+            ('outputnode.t1_aparc', 'inputnode.t1_aparc'),
+            ('outputnode.t1_2_mni_forward_transform', 'inputnode.t1_2_mni_forward_transform'),
+            ('outputnode.t1_2_mni_reverse_transform', 'inputnode.t1_2_mni_reverse_transform'),
+        ]),
+    ])  # fmt:skip
+
+    ds_dwiref = pe.Node(
+        DerivativesDataSink(
+            source_file=source_file,
+            base_directory=config.execution.output_dir,
+            datatype='dwi',
+            space=level,
+            suffix='dwiref',
+            extension='.nii.gz',
+            compress=True,
+        ),
+        name=f'ds_dwiref{suffix}',
+        run_without_submitting=True,
+    )
+    workflow.connect([(dwiref_wf, ds_dwiref, [('outputnode.dwiref', 'in_file')])])
+
+    # The same template resampled into ACPC. desc carries the level, so it
+    # cannot collide with the per-output space-ACPC_desc-preproc references.
+    ds_dwiref_acpc = pe.Node(
+        DerivativesDataSink(
+            source_file=source_file,
+            base_directory=config.execution.output_dir,
+            datatype='dwi',
+            space='ACPC',
+            desc=level,
+            suffix='dwiref',
+            extension='.nii.gz',
+            compress=True,
+        ),
+        name=f'ds_dwiref_acpc{suffix}',
+        run_without_submitting=True,
+    )
+    if config.workflow.anat_modality == 'none':
+        workflow.connect([
+            (dwiref_wf, ds_dwiref_acpc, [('outputnode.dwiref_acpc', 'in_file')]),
+        ])  # fmt:skip
+    else:
+        # Written on the grid the ACPC anatomicals are written on (D9)
+        dwiref_acpc_to_anat_grid = pe.Node(
+            ants.ApplyTransforms(
+                interpolation='LanczosWindowedSinc',
+                float=True,
+                transforms=['identity'],
+            ),
+            name=f'dwiref_acpc_to_anat_grid{suffix}',
+        )
+        workflow.connect([
+            (dwiref_wf, dwiref_acpc_to_anat_grid, [('outputnode.dwiref_acpc', 'input_image')]),
+            (anat_preproc_wf, dwiref_acpc_to_anat_grid, [
+                ('outputnode.acpc_anat_grid', 'reference_image'),
+            ]),
+            (dwiref_acpc_to_anat_grid, ds_dwiref_acpc, [('output_image', 'in_file')]),
+        ])  # fmt:skip
+
+    # Without this the dwiref space is a dead end: nothing can be mapped
+    # into or out of it after the fact.
+    ds_dwiref_to_acpc = pe.Node(
+        DerivativesDataSink(
+            source_file=source_file,
+            base_directory=config.execution.output_dir,
+            datatype='dwi',
+            mode='image',
+            extension='.mat',
+            **{'from': level, 'to': 'ACPC'},
+            desc='coreg',
+            suffix='xfm',
+        ),
+        name=f'ds_dwiref_to_acpc{suffix}',
+        run_without_submitting=True,
+    )
+    workflow.connect([
+        (dwiref_wf, ds_dwiref_to_acpc, [('outputnode.dwiref_to_t1_affine', 'in_file')]),
+    ])  # fmt:skip
+
+    ds_acpc_to_dwiref = pe.Node(
+        DerivativesDataSink(
+            source_file=source_file,
+            base_directory=config.execution.output_dir,
+            datatype='dwi',
+            mode='image',
+            extension='.mat',
+            **{'from': 'ACPC', 'to': level},
+            desc='coreg',
+            suffix='xfm',
+        ),
+        name=f'ds_acpc_to_dwiref{suffix}',
+        run_without_submitting=True,
+    )
+    # ANTs' reverse transform is the forward .mat with an inverse flag the file cannot
+    # carry: write the actual inverse under the from-ACPC name
+    invert_acpc_to_dwiref = pe.Node(
+        InvertITKAffine(),
+        name=f'invert_acpc_to_dwiref{suffix}',
+        run_without_submitting=True,
+    )
+    workflow.connect([
+        (dwiref_wf, invert_acpc_to_dwiref, [('outputnode.t1_to_dwiref_affine', 'in_file')]),
+        (invert_acpc_to_dwiref, ds_acpc_to_dwiref, [('out_file', 'in_file')]),
+    ])  # fmt:skip
+
+    # TemplateQC and the per-group distortiongroup->dwiref transform export exist only
+    # for linear templates: mvtc2 exposes no per-input aligned images, and its
+    # per-group transform is an [affine, warp] pair that does not fit a
+    # single-file .mat sink. A single group builds no template, so it has no
+    # TemplateQC, but its transform is an identity affine and is written.
+    xfm_is_affine = (
+        config.workflow.dwiref_construction_transform in ('Rigid', 'Affine') or single_group
+    )
+    if xfm_is_affine and not single_group:
+        ds_template_qc = pe.Node(
+            DerivativesDataSink(
+                source_file=source_file,
+                base_directory=config.execution.output_dir,
+                datatype='dwi',
+                desc='templateQC',
+                suffix='dwiref',
+                extension='.tsv',
+            ),
+            name=f'ds_template_qc{suffix}',
+            run_without_submitting=True,
+        )
+        workflow.connect([
+            (dwiref_wf, ds_template_qc, [('outputnode.template_qc_file', 'in_file')]),
+        ])  # fmt:skip
+
+        ds_template_agreement = pe.Node(
+            DerivativesDataSink(
+                source_file=source_file,
+                base_directory=config.execution.output_dir,
+                datatype='dwi',
+                # Computed from midpoint-space aligned images, so the previous
+                # space-ACPC tag described a space this image is not in.
+                space=level,
+                desc='agreement',
+                suffix='dwiref',
+                extension='.nii.gz',
+                compress=True,
+            ),
+            name=f'ds_template_agreement{suffix}',
+            run_without_submitting=True,
+        )
+        workflow.connect([
+            (dwiref_wf, ds_template_agreement, [
+                ('outputnode.template_agreement_map', 'in_file'),
+            ]),
+        ])  # fmt:skip
+
+    return DwirefScope(
+        session=session,
+        workflow=dwiref_wf,
+        ds_to_acpc=ds_dwiref_to_acpc,
+        single_group=single_group,
+        xfm_is_affine=xfm_is_affine,
+    )
 
 
 def _build_dwi_plan(subject_data, selection):
@@ -579,193 +799,47 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         for unit in preproc_units
     }
 
-    # Determine the level (distortion-group, subject) at which to generate the dwiref.
-    # A single distortion group still gets the subject-level outputs: init_dwiref_wf
-    # uses its reference as the dwiref, so the requested level's files always exist.
-    make_dwiref = config.workflow.dwiref_definition == 'subject' and bool(outputs_to_files)
-    # One group is its own dwiref, so there is no template to QC.
-    single_group_dwiref = len(outputs_to_files) == 1
-
+    # Resolve the level (distortion-group, session, subject) of the dwiref, and the
+    # units each dwiref is built from. A single distortion group still gets the
+    # level's outputs: init_dwiref_wf uses its reference as the dwiref, so the
+    # requested level's files always exist.
+    dwiref_level, dwiref_units = dwiref_scopes(
+        config.workflow.dwiref_definition,
+        preproc_units,
+        subject_id,
+    )
+    make_dwiref = dwiref_level != 'distortiongroup'
+    dwirefs = {}
     if make_dwiref:
+        # A subject-level dwiref is rejected with sessionwise anatomy, and a
+        # session-level one is named after its own session, whichever sessions
+        # the anatomical reference was built from.
         anat_source_file = fix_multi_source_name(
             subject_data[info_modality],
-            include_session=config.workflow.subject_anatomical_reference == 'sessionwise',
+            include_session=False,
             anatomical_contrast=config.workflow.anat_modality,
         )
-
-        dwiref_wf = init_dwiref_wf(
-            inputs_list=sorted(outputs_to_files.keys()),
-            t1w_source_file=anat_source_file,
-            transform=config.workflow.dwiref_construction_transform,
-            num_iterations=config.workflow.dwiref_construction_iters,
-            anchored=config.workflow.force_t2w_based_dwiref,
-            name='dwiref_wf',
-        )
-        workflow.connect([
-            (anat_preproc_wf, dwiref_wf, [
-                ('outputnode.t1_preproc', 'inputnode.t1_preproc'),
-                ('outputnode.t1_brain', 'inputnode.t1_brain'),
-                ('outputnode.t1_mask', 'inputnode.t1_mask'),
-                ('outputnode.t1_seg', 'inputnode.t1_seg'),
-                ('outputnode.t1_aseg', 'inputnode.t1_aseg'),
-                ('outputnode.t1_aparc', 'inputnode.t1_aparc'),
-                ('outputnode.t1_2_mni_forward_transform', 'inputnode.t1_2_mni_forward_transform'),
-                ('outputnode.t1_2_mni_reverse_transform', 'inputnode.t1_2_mni_reverse_transform'),
-            ]),
-        ])  # fmt:skip
-
-        # The level this dwiref actually is, from the RESOLVED definition, so that
-        # adding `session` later is a data change rather than a code change.
-        dwiref_space = config.workflow.dwiref_definition
-
-        ds_dwiref = pe.Node(
-            DerivativesDataSink(
-                source_file=anat_source_file,
-                base_directory=config.execution.output_dir,
-                datatype='dwi',
-                space=dwiref_space,
-                suffix='dwiref',
-                extension='.nii.gz',
-                compress=True,
-            ),
-            name='ds_dwiref',
-            run_without_submitting=True,
-        )
-        workflow.connect([(dwiref_wf, ds_dwiref, [('outputnode.dwiref', 'in_file')])])
-
-        # The same template resampled into ACPC. desc carries the level, so it
-        # cannot collide with the per-output space-ACPC_desc-preproc references.
-        ds_dwiref_acpc = pe.Node(
-            DerivativesDataSink(
-                source_file=anat_source_file,
-                base_directory=config.execution.output_dir,
-                datatype='dwi',
-                space='ACPC',
-                desc=dwiref_space,
-                suffix='dwiref',
-                extension='.nii.gz',
-                compress=True,
-            ),
-            name='ds_dwiref_acpc',
-            run_without_submitting=True,
-        )
-        if config.workflow.anat_modality == 'none':
-            workflow.connect([
-                (dwiref_wf, ds_dwiref_acpc, [('outputnode.dwiref_acpc', 'in_file')]),
-            ])  # fmt:skip
-        else:
-            # Written on the grid the ACPC anatomicals are written on (D9)
-            dwiref_acpc_to_anat_grid = pe.Node(
-                ants.ApplyTransforms(
-                    interpolation='LanczosWindowedSinc',
-                    float=True,
-                    transforms=['identity'],
+        for session, inputs_list in dwiref_units.items():
+            dwirefs[session] = add_dwiref(
+                workflow,
+                anat_preproc_wf,
+                inputs_list,
+                source_file=(
+                    anat_source_file
+                    if session is None
+                    else add_session_entity(anat_source_file, session)
                 ),
-                name='dwiref_acpc_to_anat_grid',
+                level=dwiref_level,
+                session=session,
             )
-            workflow.connect([
-                (dwiref_wf, dwiref_acpc_to_anat_grid, [('outputnode.dwiref_acpc', 'input_image')]),
-                (anat_preproc_wf, dwiref_acpc_to_anat_grid, [
-                    ('outputnode.acpc_anat_grid', 'reference_image'),
-                ]),
-                (dwiref_acpc_to_anat_grid, ds_dwiref_acpc, [('output_image', 'in_file')]),
-            ])  # fmt:skip
 
-        # Without this the dwiref space is a dead end: nothing can be mapped
-        # into or out of it after the fact.
-        ds_dwiref_to_acpc = pe.Node(
-            DerivativesDataSink(
-                source_file=anat_source_file,
-                base_directory=config.execution.output_dir,
-                datatype='dwi',
-                mode='image',
-                extension='.mat',
-                **{'from': dwiref_space, 'to': 'ACPC'},
-                desc='coreg',
-                suffix='xfm',
-            ),
-            name='ds_dwiref_to_acpc',
-            run_without_submitting=True,
-        )
-        workflow.connect([
-            (dwiref_wf, ds_dwiref_to_acpc, [('outputnode.dwiref_to_t1_affine', 'in_file')]),
-        ])  # fmt:skip
-
-        ds_acpc_to_dwiref = pe.Node(
-            DerivativesDataSink(
-                source_file=anat_source_file,
-                base_directory=config.execution.output_dir,
-                datatype='dwi',
-                mode='image',
-                extension='.mat',
-                **{'from': 'ACPC', 'to': dwiref_space},
-                desc='coreg',
-                suffix='xfm',
-            ),
-            name='ds_acpc_to_dwiref',
-            run_without_submitting=True,
-        )
-        # ANTs' reverse transform is the forward .mat with an inverse flag the file cannot
-        # carry: write the actual inverse under the from-ACPC name
-        invert_acpc_to_dwiref = pe.Node(
-            InvertITKAffine(), name='invert_acpc_to_dwiref', run_without_submitting=True
-        )
-        workflow.connect([
-            (dwiref_wf, invert_acpc_to_dwiref, [('outputnode.t1_to_dwiref_affine', 'in_file')]),
-            (invert_acpc_to_dwiref, ds_acpc_to_dwiref, [('out_file', 'in_file')]),
-        ])  # fmt:skip
-
-        # TemplateQC and the per-group distortiongroup->dwiref transform export exist only
-        # for linear templates: mvtc2 exposes no per-input aligned images, and its
-        # per-group transform is an [affine, warp] pair that does not fit a
-        # single-file .mat sink. A single group builds no template, so it has no
-        # TemplateQC, but its transform is an identity affine and is written.
-        dwiref_xfm_is_affine = (
-            config.workflow.dwiref_construction_transform in ('Rigid', 'Affine')
-            or single_group_dwiref
-        )
-        if dwiref_xfm_is_affine and not single_group_dwiref:
-            ds_template_qc = pe.Node(
-                DerivativesDataSink(
-                    source_file=anat_source_file,
-                    base_directory=config.execution.output_dir,
-                    datatype='dwi',
-                    desc='templateQC',
-                    suffix='dwiref',
-                    extension='.tsv',
-                ),
-                name='ds_template_qc',
-                run_without_submitting=True,
-            )
-            workflow.connect([
-                (dwiref_wf, ds_template_qc, [('outputnode.template_qc_file', 'in_file')]),
-            ])  # fmt:skip
-
-            ds_template_agreement = pe.Node(
-                DerivativesDataSink(
-                    source_file=anat_source_file,
-                    base_directory=config.execution.output_dir,
-                    datatype='dwi',
-                    # Computed from midpoint-space aligned images, so the previous
-                    # space-ACPC tag described a space this image is not in.
-                    space=dwiref_space,
-                    desc='agreement',
-                    suffix='dwiref',
-                    extension='.nii.gz',
-                    compress=True,
-                ),
-                name='ds_template_agreement',
-                run_without_submitting=True,
-            )
-            workflow.connect([
-                (dwiref_wf, ds_template_agreement, [
-                    ('outputnode.template_agreement_map', 'in_file'),
-                ]),
-            ])  # fmt:skip
+    # The dwiref each unit is coregistered through
+    unit_dwirefs = {
+        name: dwirefs[session] for session, names in dwiref_units.items() for name in names
+    }
 
     # A dwiref output lands in the frame --dwiref-definition resolved to, and
     # beside that frame's reference image.
-    dwiref_level = dwiref_level_name(make_dwiref)
     figures_name_space = any(spec.space != ACPC for spec in dwi_specs)
     if (
         merging_distortion_groups
@@ -781,9 +855,9 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 f'--distortion-group-merge {config.workflow.distortion_group_merge} '
                 'when --dwiref-definition is distortion-group: '
                 f'{", ".join(merged)} would combine distortion groups that each have '
-                'their own reference frame. Use --dwiref-definition subject to give '
-                'them one shared frame, or --distortion-group-merge none to keep them '
-                'apart.'
+                'their own reference frame. Use --dwiref-definition session or subject '
+                'to give them one shared frame, or --distortion-group-merge none to keep '
+                'them apart.'
             )
 
     # Native resolutions come from each output's own runs, so they are resolved per
@@ -814,33 +888,46 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
     # in the loop below and cached per unit and voxel size.
     grid_nodes = {}
 
-    subject_dwiref_mask = None
-    if dwiref_level == 'subject' and any(spec.space == DWIREF for spec in dwi_specs):
-        # The template has no mask of its own, so the ACPC brain mask is carried
-        # into its frame through the inverse of its coregistration, and its grids
-        # are cropped to it as the distortion-group grids are to their b=0 masks.
-        # It does not depend on the voxel size, so every subject grid shares it.
-        subject_dwiref_mask = pe.Node(
-            ants.ApplyTransforms(
-                interpolation='NearestNeighbor',
-                float=True,
-                invert_transform_flags=[True],
-            ),
-            name='acpc_mask_to_subject_dwiref',
-        )
-        workflow.connect([
-            (anat_preproc_wf, subject_dwiref_mask, [('outputnode.t1_mask', 'input_image')]),
-            (dwiref_wf, subject_dwiref_mask, [
-                ('outputnode.dwiref', 'reference_image'),
-                (('outputnode.dwiref_to_t1_affine', _get_first), 'transforms'),
-            ]),
-        ])  # fmt:skip
+    # The dwiref each final output is resampled into: every unit of an output
+    # shares one, since QSIPlan never builds an output across sessions.
+    output_dwirefs = {
+        destination: unit_dwirefs[subgroups[0]]
+        for destination, subgroups in merged_to_subgroups.items()
+        if make_dwiref
+    }
+
+    dwiref_masks = {}
+    if make_dwiref and any(spec.space == DWIREF for spec in dwi_specs):
+        for session, dwiref in dwirefs.items():
+            # The template has no mask of its own, so the ACPC brain mask is carried
+            # into its frame through the inverse of its coregistration, and its grids
+            # are cropped to it as the distortion-group grids are to their b=0 masks.
+            # It does not depend on the voxel size, so every grid of a dwiref shares it.
+            dwiref_masks[session] = pe.Node(
+                ants.ApplyTransforms(
+                    interpolation='NearestNeighbor',
+                    float=True,
+                    invert_transform_flags=[True],
+                ),
+                name=f'acpc_mask_to_{dwiref.tag}_dwiref',
+            )
+            workflow.connect([
+                (anat_preproc_wf, dwiref_masks[session], [
+                    ('outputnode.t1_mask', 'input_image'),
+                ]),
+                (dwiref.workflow, dwiref_masks[session], [
+                    ('outputnode.dwiref', 'reference_image'),
+                    (('outputnode.dwiref_to_t1_affine', _get_first), 'transforms'),
+                ]),
+            ])  # fmt:skip
 
     def _grid_source(spec, destination):
         """Return the node and field of the grid one output's spec is resampled onto."""
         zooms = resolved_zooms(spec.resolution, native_zooms.get(destination))
         label = zooms_label(zooms)
-        key = (spec.space, zooms)
+        # A dwiref grid belongs to its dwiref: one per session at the session level
+        dwiref = output_dwirefs[destination] if spec.space == DWIREF else None
+        key = (spec.space, zooms, dwiref.session if dwiref else None)
         if key in grid_nodes:
             return grid_nodes[key]
 
@@ -862,10 +949,13 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             ])  # fmt:skip
             grid_nodes[key] = (grid, 'out_file')
         else:
-            grid = pe.Node(SamplingGrid(zooms=list(zooms)), name=f'output_grid_subject_{label}')
+            grid = pe.Node(
+                SamplingGrid(zooms=list(zooms)),
+                name=f'output_grid_{dwiref.tag}_{label}',
+            )
             workflow.connect([
-                (dwiref_wf, grid, [('outputnode.dwiref', 'fixed_image')]),
-                (subject_dwiref_mask, grid, [('output_image', 'fov_mask')]),
+                (dwiref.workflow, grid, [('outputnode.dwiref', 'fixed_image')]),
+                (dwiref_masks[dwiref.session], grid, [('output_image', 'fov_mask')]),
             ])  # fmt:skip
             grid_nodes[key] = (grid, 'out_file')
         return grid_nodes[key]
@@ -934,9 +1024,10 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                         ]),
                     ])  # fmt:skip
                 elif spec.space == DWIREF:
-                    # Only the subject level gets here: its units share one frame
+                    # Only the session and subject levels get here: an output's
+                    # units share one frame
                     workflow.connect([
-                        (dwiref_wf, merge_wf, [
+                        (output_dwirefs[merged_group].workflow, merge_wf, [
                             ('outputnode.dwiref_to_t1_affine', 'inputnode.to_acpc_transform'),
                         ]),
                     ])  # fmt:skip
@@ -989,7 +1080,8 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             t2w_sdc=t2w_sdc,
             do_biascorr=do_biascorr,
             write_derivatives=write_derivatives,
-            make_dwiref=make_dwiref,
+            dwiref_level=dwiref_level,
+            dwiref_alignment_report=make_dwiref and not unit_dwirefs[output_fname].single_group,
         )
         if written_denoiser_maps():
             connect_noise_maps_to_unit(workflow, series_wfs, unit, dwi_finalize_wf, output_wfname)
@@ -1119,9 +1211,9 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         if not make_dwiref:
             # The distortion group is the coregistration target, so its own
             # registration to the anatomical is the operative one and is written
-            # here. Under a subject-level dwiref this registration still runs but
-            # ComposeTransforms discards it in favour of the dwiref affine, so
-            # writing it there would ship a transform nothing uses. fMRIPrep makes
+            # here. Under a session- or subject-level dwiref this registration still
+            # runs, but ComposeTransforms discards it in favor of the dwiref affine,
+            # so writing it there would ship a transform nothing uses. fMRIPrep makes
             # the same distinction: from-<coreg-level>_to-T1w, and no more.
             for direction, field in (
                 (('distortiongroup', 'ACPC'), 'outputnode.itk_b0_to_t1'),
@@ -1162,21 +1254,22 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                     )
 
         if make_dwiref:
+            dwiref = unit_dwirefs[output_fname]
             input_name = f'inputnode.{output_wfname}_b0_template'
             output_name = f'outputnode.{output_wfname}_transform'
 
             if config.workflow.force_t2w_based_dwiref:
                 workflow.connect([
-                    (dwi_preproc_wf, dwiref_wf, [
+                    (dwi_preproc_wf, dwiref.workflow, [
                         ('outputnode.dwiref_anchor_image',
                          f'inputnode.{output_wfname}_anchor'),
                     ]),
                 ])  # fmt:skip
             workflow.connect([
-                (dwi_preproc_wf, dwiref_wf, [
+                (dwi_preproc_wf, dwiref.workflow, [
                     ('outputnode.b0_ref_image', input_name),
                 ]),
-                (dwiref_wf, dwi_finalize_wf, [
+                (dwiref.workflow, dwi_finalize_wf, [
                     (output_name, 'inputnode.b0_to_dwiref_transforms'),
                     ('outputnode.dwiref_to_t1_affine', 'inputnode.dwiref_to_t1_affine'),
                     ('outputnode.dwiref', 'inputnode.dwiref'),
@@ -1184,9 +1277,9 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 ]),
             ])  # fmt:skip
 
-            if dwiref_xfm_is_affine:
+            if dwiref.xfm_is_affine:
                 # Per-group hop into the template space. Paired with
-                # from-subject_to-ACPC above, this closes the round trip:
+                # from-<level>_to-ACPC in add_dwiref, this closes the round trip:
                 # BIDS b=0 -> dwiref -> ACPC -> MNI, and back.
                 ds_distortiongroup_to_dwiref = pe.Node(
                     DerivativesDataSink(
@@ -1195,7 +1288,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                         datatype='dwi',
                         mode='image',
                         extension='.mat',
-                        **{'from': 'distortiongroup', 'to': dwiref_space},
+                        **{'from': 'distortiongroup', 'to': dwiref_level},
                         desc='coreg',
                         suffix='xfm',
                     ),
@@ -1203,12 +1296,12 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                     run_without_submitting=True,
                 )
                 workflow.connect([
-                    (dwiref_wf, ds_distortiongroup_to_dwiref, [(output_name, 'in_file')]),
+                    (dwiref.workflow, ds_distortiongroup_to_dwiref, [(output_name, 'in_file')]),
                 ])  # fmt:skip
                 if names_sdc_transforms:
                     connect_sdc_transform_files(
                         workflow,
-                        [ds_distortiongroup_to_dwiref, ds_dwiref_to_acpc],
+                        [ds_distortiongroup_to_dwiref, dwiref.ds_to_acpc],
                         dwi_finalize_wf,
                         output_wfname,
                     )

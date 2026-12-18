@@ -261,7 +261,7 @@ def test_base_sinks_both_templates_to_their_own_spaces():
     # added between a sink and its connect block over time.
     assert "('outputnode.dwiref_acpc', 'in_file')" in src
     assert "('outputnode.dwiref', 'in_file')" in src
-    assert "name='ds_dwiref_acpc'" in src
+    assert "name=f'ds_dwiref_acpc{suffix}'" in src
 
 
 def test_t2w_as_the_anatomical_modality_still_builds_the_sinks():

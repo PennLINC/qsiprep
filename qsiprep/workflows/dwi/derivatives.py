@@ -232,7 +232,7 @@ def init_dwi_derivatives_wf(
         callers that build this workflow on its own.
     space : str
         The ``space-`` entity of every DWI sink: ``ACPC``, ``anat``, or the dwiref
-        level (``distortiongroup`` or ``subject``).
+        level (``distortiongroup``, ``session`` or ``subject``).
     write_hmc_optimization : bool
         The hmcOptimization sidecar is produced before resampling and does not vary
         by output resolution. When ``init_dwi_derivatives_wf`` is instantiated once

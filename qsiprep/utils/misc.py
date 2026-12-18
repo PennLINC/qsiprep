@@ -1138,6 +1138,24 @@ def fix_multi_source_name(in_files, include_session, anatomical_contrast='T1w'):
     return os.path.join(base, f'sub-{subject_label}{_session}_{anatomical_contrast}.nii.gz')
 
 
+def add_session_entity(source_file, session):
+    """Add a ``ses-`` entity to a source name that has none.
+
+    Examples
+    --------
+    >>> add_session_entity('/path/to/sub-045_T1w.nii.gz', 'retest')
+    '/path/to/sub-045_ses-retest_T1w.nii.gz'
+    """
+    import os
+
+    base, name = os.path.split(source_file)
+    subject, rest = name.split('_', 1)
+    if rest.startswith('ses-'):
+        raise ValueError(f'{source_file} already has a session entity')
+
+    return os.path.join(base, f'{subject}_ses-{session}_{rest}')
+
+
 def validate_eddy_config(eddy_config):
     """Validate the eddy configuration file.
 
