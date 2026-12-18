@@ -583,6 +583,85 @@ def _generated_by(dataset_dir):
     return ' '.join(str(part) for part in (name, version) if part) or None
 
 
+def _anatomical_reference_setting(subject_dir):
+    """Read how fMRIPrep built a subject's anatomical reference from its run configuration.
+
+    fMRIPrep leaves its settings in ``sub-<label>[/ses-<label>]/log/<run>/fmriprep.toml``.
+    Releases with ``--subject-anatomical-reference`` record it in the ``workflow``
+    section; older ones record ``longitudinal``, which became ``unbiased``.
+    sMRIPrep writes no such file.
+
+    Returns
+    -------
+    str or None
+        ``first-lex``, ``unbiased`` or ``sessionwise``, or ``None`` when no run
+        configuration records it or the recorded runs disagree.
+    """
+    import tomllib
+
+    settings = set()
+    for path in sorted(Path(subject_dir).glob('**/log/*/fmriprep.toml')):
+        try:
+            workflow = tomllib.loads(path.read_text()).get('workflow') or {}
+        except (OSError, ValueError):
+            continue
+
+        setting = workflow.get('subject_anatomical_reference')
+        if setting is None and 'longitudinal' in workflow:
+            setting = 'unbiased' if workflow['longitudinal'] else 'first-lex'
+
+        if setting is not None:
+            settings.add(setting)
+
+    return settings.pop() if len(settings) == 1 else None
+
+
+def anatomical_reference_mismatch(precomputed, requested):
+    """Explain when a precomputed reference was not built the way QSIPrep was asked to.
+
+    With ``--derivatives``, *QSIPrep* reuses the derivatives' anatomical reference
+    as it is, so ``--subject-anatomical-reference`` only selects a session's
+    reference (``sessionwise``) and does not change how the reference was built.
+
+    Parameters
+    ----------
+    precomputed : dict
+        The output of :func:`collect_anatomical_derivatives`.
+    requested : str
+        *QSIPrep*'s ``--subject-anatomical-reference``.
+
+    Returns
+    -------
+    str or None
+        A warning message, or ``None`` when there is nothing to warn about.
+    """
+    used = precomputed.get('subject_anatomical_reference')
+    source = precomputed.get('generated_by') or 'the derivatives pipeline'
+    dataset = precomputed['dataset']
+    if used is None:
+        if requested != 'unbiased':
+            return None
+
+        return (
+            '--subject-anatomical-reference unbiased is not applied to the T1w reference '
+            f'from derivatives dataset "{dataset}": QSIPrep reuses that reference as it '
+            f'is, and the dataset does not record how {source} built it. Check that it '
+            'was run with "--subject-anatomical-reference unbiased" (or --longitudinal), '
+            'or drop --derivatives to build the reference in QSIPrep.'
+        )
+
+    if used == requested:
+        return None
+
+    return (
+        f'--subject-anatomical-reference is "{requested}", but {source} built the T1w '
+        f'reference in derivatives dataset "{dataset}" with "{used}". QSIPrep reuses that '
+        f'reference as it is, so its anatomical space follows "{used}". To get '
+        f'"{requested}", rerun {source} with "--subject-anatomical-reference {requested}" '
+        'or drop --derivatives.'
+    )
+
+
 def collect_anatomical_derivatives(
     derivatives,
     subject_id,
@@ -621,7 +700,9 @@ def collect_anatomical_derivatives(
     dict or None
         ``None`` when no dataset has a reference for the subject. Otherwise a
         dictionary with the keys ``dataset`` (the derivatives name),
-        ``generated_by`` (e.g. ``sMRIPrep 0.21.0``, or ``None``), ``anat_preproc``,
+        ``generated_by`` (e.g. ``sMRIPrep 0.21.0``, or ``None``),
+        ``subject_anatomical_reference`` (how fMRIPrep built the reference, from
+        its run configuration, or ``None``), ``anat_preproc``,
         ``anat_mask``, ``anat_dseg`` (the tissue classes, or ``None``),
         ``anat_aseg`` (FreeSurfer's ``aseg``, or ``None``), ``template_transforms``
         (one per entry of ``anat_images``),
@@ -768,6 +849,9 @@ def collect_anatomical_derivatives(
     return {
         'dataset': name,
         'generated_by': _generated_by(root),
+        'subject_anatomical_reference': _anatomical_reference_setting(
+            Path(root) / f'sub-{subject_id}'
+        ),
         'anat_preproc': str(anat_preproc),
         'anat_mask': str(anat_mask),
         'anat_aseg': None if anat_aseg is None else str(anat_aseg),

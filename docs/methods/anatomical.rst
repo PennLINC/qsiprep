@@ -171,6 +171,15 @@ starting from the precomputed reference. With
 ``--subject-anatomical-reference sessionwise``, a reference from the session
 being processed is preferred to one without a session entity.
 
+*QSIPrep* reuses the precomputed reference however it was built, so
+``first-lex`` and ``unbiased`` do not change it: its anatomical space follows
+the setting the derivatives were run with. fMRIPrep records that setting in
+``sub-<label>/log/<run>/fmriprep.toml`` (``subject_anatomical_reference``, or
+``longitudinal`` in older releases). *QSIPrep* logs it and warns when it
+differs from its own ``--subject-anatomical-reference``. sMRIPrep does not
+record it, so with sMRIPrep derivatives *QSIPrep* warns only when
+``unbiased`` was requested.
+
 *******
 Lesions
 *******

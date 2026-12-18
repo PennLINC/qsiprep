@@ -70,6 +70,7 @@ from ..interfaces import (
 from ..interfaces.images import SamplingGrid
 from ..interfaces.itk import InvertITKAffine
 from ..utils.bids import (
+    anatomical_reference_mismatch,
     check_output_names_are_bids_unique,
     collect_anatomical_derivatives,
     collect_data,
@@ -465,13 +466,21 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         else:
             config.loggers.workflow.info(
                 'Using the precomputed T1w reference from derivatives dataset "%s" (%s), '
-                'with transforms to: %s; tissue classes: %s; aseg: %s.',
+                'built with --subject-anatomical-reference %s, with transforms to: %s; '
+                'tissue classes: %s; aseg: %s.',
                 precomputed_anat['dataset'],
                 precomputed_anat['anat_preproc'],
+                precomputed_anat['subject_anatomical_reference'] or '(not recorded)',
                 ', '.join(precomputed_anat['transforms']) or 'no templates',
                 precomputed_anat['anat_dseg'] or 'none, made from the aseg',
                 precomputed_anat['anat_aseg'] or 'none, SynthSeg will run',
             )
+            mismatch = anatomical_reference_mismatch(
+                precomputed_anat,
+                config.workflow.subject_anatomical_reference,
+            )
+            if mismatch:
+                config.loggers.workflow.warning(mismatch)
     elif config.execution.derivatives:
         config.loggers.workflow.warning(
             'Precomputed anatomical derivatives are only used with --anat-modality T1w.'

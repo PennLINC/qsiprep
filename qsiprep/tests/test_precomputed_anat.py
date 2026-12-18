@@ -71,6 +71,113 @@ def test_collects_reference_mask_and_template_transforms(tmp_path):
     assert found['anat_aseg'] is None
 
 
+def _fmriprep_config(root, run, workflow, subdir='sub-01'):
+    """Write fMRIPrep's run configuration with the given ``[workflow]`` settings."""
+    lines = ['[workflow]'] + [f'{key} = {json.dumps(value)}' for key, value in workflow.items()]
+    path = root / subdir / 'log' / run / 'fmriprep.toml'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('\n'.join(lines) + '\n')
+    return path
+
+
+@pytest.mark.parametrize(
+    ('runs', 'expected'),
+    [
+        ({}, None),
+        ({'run1': {'subject_anatomical_reference': 'unbiased'}}, 'unbiased'),
+        # Older releases record --longitudinal instead
+        ({'run1': {'longitudinal': True}}, 'unbiased'),
+        ({'run1': {'longitudinal': False}}, 'first-lex'),
+        # The newer setting wins over the deprecated flag
+        (
+            {'run1': {'longitudinal': False, 'subject_anatomical_reference': 'sessionwise'}},
+            'sessionwise',
+        ),
+        # Runs that agree, and runs that do not
+        (
+            {
+                'run1': {'subject_anatomical_reference': 'first-lex'},
+                'run2': {'subject_anatomical_reference': 'first-lex'},
+            },
+            'first-lex',
+        ),
+        (
+            {
+                'run1': {'subject_anatomical_reference': 'first-lex'},
+                'run2': {'subject_anatomical_reference': 'unbiased'},
+            },
+            None,
+        ),
+    ],
+)
+def test_reads_the_anatomical_reference_setting(tmp_path, runs, expected):
+    from qsiprep.utils.bids import collect_anatomical_derivatives
+
+    _smriprep(tmp_path / 'fmriprep')
+    for run, workflow in runs.items():
+        _fmriprep_config(tmp_path / 'fmriprep', run, workflow)
+
+    found = collect_anatomical_derivatives(
+        {'fmriprep': tmp_path / 'fmriprep'},
+        '01',
+        anat_images=['/bids/sub-01/anat/sub-01_T1w.nii.gz'],
+    )
+    assert found['subject_anatomical_reference'] == expected
+
+
+def test_reads_a_sessionwise_run_configuration(tmp_path):
+    from qsiprep.utils.bids import collect_anatomical_derivatives
+
+    _smriprep(tmp_path / 'fmriprep', prefix='sub-01_ses-1')
+    _fmriprep_config(
+        tmp_path / 'fmriprep',
+        'run1',
+        {'subject_anatomical_reference': 'sessionwise'},
+        subdir='sub-01/ses-1',
+    )
+    found = collect_anatomical_derivatives(
+        {'fmriprep': tmp_path / 'fmriprep'},
+        '01',
+        anat_images=['/bids/sub-01/ses-1/anat/sub-01_ses-1_T1w.nii.gz'],
+        session_id='1',
+    )
+    assert found['subject_anatomical_reference'] == 'sessionwise'
+
+
+@pytest.mark.parametrize(
+    ('used', 'requested', 'warns'),
+    [
+        ('first-lex', 'first-lex', False),
+        ('unbiased', 'unbiased', False),
+        ('first-lex', 'unbiased', True),
+        ('unbiased', 'first-lex', True),
+        ('first-lex', 'sessionwise', True),
+        # Not recorded: only an explicit request for an unbiased reference is flagged
+        (None, 'first-lex', False),
+        (None, 'sessionwise', False),
+        (None, 'unbiased', True),
+    ],
+)
+def test_anatomical_reference_mismatch(used, requested, warns):
+    from qsiprep.utils.bids import anatomical_reference_mismatch
+
+    precomputed = {
+        'dataset': 'fmriprep',
+        'generated_by': 'fMRIPrep 25.2.4',
+        'subject_anatomical_reference': used,
+    }
+    message = anatomical_reference_mismatch(precomputed, requested)
+    if not warns:
+        assert message is None
+        return
+
+    assert 'fMRIPrep 25.2.4' in message
+    assert '"fmriprep"' in message
+    assert requested in message
+    if used is not None:
+        assert f'with "{used}"' in message
+
+
 def test_collects_freesurfer_aseg_not_aparcaseg(tmp_path):
     from qsiprep.utils.bids import collect_anatomical_derivatives
 
