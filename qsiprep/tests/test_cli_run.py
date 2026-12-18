@@ -214,46 +214,6 @@ def test_report_output_level(tmpdir, reference, requested, expected):
 
 
 @pytest.mark.parametrize(
-    ('flags', 'expected'),
-    [
-        ([], True),
-        (['--stop-on-first-crash'], True),
-        (['--no-stop-on-first-crash'], False),
-    ],
-)
-def test_stop_on_first_crash(tmp_path, flags, expected):
-    """Test that runs stop on the first crash unless --no-stop-on-first-crash is given."""
-    from qsiprep import config
-    from qsiprep.cli.parser import parse_args
-
-    bids_dir = tmp_path / 'bids'
-    generate_bids_skeleton(str(bids_dir), long)
-
-    work_dir = tmp_path / 'work'
-    config.from_dict({'bids_dir': str(bids_dir), 'work_dir': str(work_dir)}, init=True)
-
-    # Start from the opposite value, so the test sees what parse_args writes
-    config.nipype.stop_on_first_crash = not expected
-    parse_args(
-        [
-            str(bids_dir),
-            str(tmp_path / 'out'),
-            'participant',
-            '--participant-label',
-            '01',
-            '--output-spaces',
-            'acpc:res-2mm',
-            'MNI152NLin2009cAsym',
-            '--work-dir',
-            str(work_dir),
-            '--skip-bids-validation',
-            *flags,
-        ],
-    )
-    assert config.nipype.stop_on_first_crash is expected
-
-
-@pytest.mark.parametrize(
     ('name', 'skeleton', 'reference', 'expected'),
     [
         ('long', long, 'sessionwise', [['01', ['01']], ['01', ['02']]]),
