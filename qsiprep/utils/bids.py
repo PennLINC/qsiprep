@@ -638,6 +638,16 @@ def anatomical_reference_mismatch(precomputed, requested):
     used = precomputed.get('subject_anatomical_reference')
     source = precomputed.get('generated_by') or 'the derivatives pipeline'
     dataset = precomputed['dataset']
+    if requested == 'sessionwise' and not precomputed.get('session'):
+        # Needs no run configuration: the reference's name says it
+        return (
+            '--subject-anatomical-reference is "sessionwise", but the T1w reference in '
+            f'derivatives dataset "{dataset}" has no session entity: it is one reference '
+            'for the whole subject. Each session is processed separately, but all of them '
+            f'use that reference. For a reference per session, rerun {source} with '
+            '"--subject-anatomical-reference sessionwise" or drop --derivatives.'
+        )
+
     if used is None:
         if requested != 'unbiased':
             return None
@@ -745,7 +755,12 @@ def collect_anatomical_derivatives(
                 c for c in candidates if 'ses' not in c[1]
             ]
         else:
-            matched = [c for c in candidates if 'ses' not in c[1]] or candidates
+            # A session's reference only stands in for a subject-level one when that
+            # session is among the ones being processed
+            image_sessions = {_parse_bids_name(image)[0].get('ses') for image in anat_images}
+            matched = [c for c in candidates if 'ses' not in c[1]] or [
+                c for c in candidates if c[1].get('ses') in image_sessions
+            ]
 
         if not matched:
             continue
@@ -815,21 +830,39 @@ def collect_anatomical_derivatives(
             'but no brain mask (desc-brain_mask) next to it.'
         )
 
-    template_transforms = []
+    # The input-to-reference transforms of this reference: a session's reference
+    # was built from that session's images only
+    if 'ses' in base:
+        orig = {key: path for key, path in orig.items() if dict(key).get('ses') == base['ses']}
+
+    kept_images, dropped_images, template_transforms = [], [], []
     for image in anat_images:
         key = tuple(sorted(_parse_bids_name(image)[0].items()))
         if key in orig:
+            kept_images.append(image)
             template_transforms.append(orig[key])
-        elif len(anat_images) == 1:
-            # A single input image is the reference: there is nothing to align
-            template_transforms.append(load_data('itkIdentityTransform.txt'))
         else:
+            dropped_images.append(image)
+
+    if not orig:
+        if len(anat_images) != 1:
             raise FileNotFoundError(
-                f'Derivatives dataset "{name}" has no from-orig_to-{contrast} transform '
-                f'for {image}. With several {contrast} images, each one needs its '
-                'transform to the reference. Check that the derivatives were computed '
-                f'from the same {contrast} images QSIPrep selected.'
+                f'Derivatives dataset "{name}" has no from-orig_to-{contrast} transforms '
+                f'for the {contrast} reference {anat_preproc}. With several {contrast} '
+                'images, each one needs its transform to the reference.'
             )
+
+        # A reference made from a single image is that image: nothing to align
+        kept_images, dropped_images = list(anat_images), []
+        template_transforms = [load_data('itkIdentityTransform.txt')]
+    elif not kept_images:
+        listing = ', '.join(str(image) for image in anat_images)
+        raise FileNotFoundError(
+            f'Derivatives dataset "{name}" has no from-orig_to-{contrast} transform for '
+            f'any of the {contrast} images QSIPrep selected ({listing}), so its reference '
+            f'{anat_preproc} was computed from other images. Check that the derivatives '
+            'were computed from the same images, or drop --derivatives.'
+        )
 
     transforms = {
         template: {'forward': forward[template], 'reverse': reverse[template]}
@@ -852,6 +885,9 @@ def collect_anatomical_derivatives(
         'subject_anatomical_reference': _anatomical_reference_setting(
             Path(root) / f'sub-{subject_id}'
         ),
+        'session': base.get('ses'),
+        'anat_images': [str(image) for image in kept_images],
+        'dropped_images': [str(image) for image in dropped_images],
         'anat_preproc': str(anat_preproc),
         'anat_mask': str(anat_mask),
         'anat_aseg': None if anat_aseg is None else str(anat_aseg),

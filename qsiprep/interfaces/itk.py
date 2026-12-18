@@ -544,6 +544,11 @@ class ACPCReport(SimpleInterface):
 
 class DisassembleTransformInputSpec(BaseInterfaceInputSpec):
     in_file = File(exists=True, mandatory=True, desc='ANTs composite transform (h5)')
+    single_affine = traits.Bool(
+        False,
+        usedefault=True,
+        desc='Fail unless the composite holds exactly one affine transform',
+    )
 
 
 class DisassembleTransformOutputSpec(TraitedSpec):
@@ -557,7 +562,11 @@ class DisassembleTransform(SimpleInterface):
     output_spec = DisassembleTransformOutputSpec
 
     def _run_interface(self, runtime):
-        transforms = disassemble_transform(self.inputs.in_file, runtime.cwd)
+        transforms = disassemble_transform(
+            self.inputs.in_file,
+            runtime.cwd,
+            single_affine=self.inputs.single_affine,
+        )
         self._results['out_transforms'] = transforms
         return runtime
 
@@ -656,7 +665,7 @@ def _arrange_xfms(transforms, num_files, tmp_folder):
     return list(map(list, zip(*xfms_T, strict=False)))
 
 
-def disassemble_transform(transform_file, cwd):
+def disassemble_transform(transform_file, cwd, single_affine=False):
     cmd = ['CompositeTransformUtil', '--disassemble', transform_file, 'disassemble']
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
     LOGGER.info(' '.join(cmd))
@@ -684,6 +693,12 @@ def disassemble_transform(transform_file, cwd):
             'Unable to unpack composite transform. '
             f'stdout: {out.decode()}, stderr: {err.decode()}, '
             f'files in cwd: {os.listdir(cwd)}'
+        )
+
+    if single_affine and len(affine_candidates) != 1:
+        raise ValueError(
+            f'{transform_file} holds {len(affine_candidates)} affine transforms; '
+            'exactly one was expected (an affine followed by a nonlinear warp).'
         )
 
     transforms = [affine_candidates[0]]
@@ -764,8 +779,9 @@ class AssembleCompositeTransform(SimpleInterface):
 
     The result is equivalent to passing ``transforms``, in the same order, to
     ``antsApplyTransforms``. ``antsApplyTransforms -t A -t B`` maps a reference point
-    through ``B`` first, then ``A``; an ITK composite applies the last transform of its
-    queue first, so the queue is the reverse of that list, with each composite input
+    through ``A`` first, then ``B`` (``B(A(x))``); an ITK composite applies the last
+    transform of its queue first, so the queue is the reverse of that list, with each
+    composite input
     expanded into its own queue in place. Composites are expanded rather than nested,
     because ITK cannot write a composite inside a composite.
     """

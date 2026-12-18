@@ -145,26 +145,31 @@ def test_reads_a_sessionwise_run_configuration(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ('used', 'requested', 'warns'),
+    ('used', 'requested', 'session', 'warns'),
     [
-        ('first-lex', 'first-lex', False),
-        ('unbiased', 'unbiased', False),
-        ('first-lex', 'unbiased', True),
-        ('unbiased', 'first-lex', True),
-        ('first-lex', 'sessionwise', True),
+        ('first-lex', 'first-lex', None, False),
+        ('unbiased', 'unbiased', None, False),
+        ('first-lex', 'unbiased', None, True),
+        ('unbiased', 'first-lex', None, True),
+        ('sessionwise', 'sessionwise', '1', False),
+        ('sessionwise', 'first-lex', '1', True),
         # Not recorded: only an explicit request for an unbiased reference is flagged
-        (None, 'first-lex', False),
-        (None, 'sessionwise', False),
-        (None, 'unbiased', True),
+        (None, 'first-lex', None, False),
+        (None, 'unbiased', None, True),
+        # Sessionwise only needs the reference's session entity
+        (None, 'sessionwise', '1', False),
+        ('first-lex', 'sessionwise', None, 'session'),
+        (None, 'sessionwise', None, 'session'),
     ],
 )
-def test_anatomical_reference_mismatch(used, requested, warns):
+def test_anatomical_reference_mismatch(used, requested, session, warns):
     from qsiprep.utils.bids import anatomical_reference_mismatch
 
     precomputed = {
         'dataset': 'fmriprep',
         'generated_by': 'fMRIPrep 25.2.4',
         'subject_anatomical_reference': used,
+        'session': session,
     }
     message = anatomical_reference_mismatch(precomputed, requested)
     if not warns:
@@ -174,7 +179,9 @@ def test_anatomical_reference_mismatch(used, requested, warns):
     assert 'fMRIPrep 25.2.4' in message
     assert '"fmriprep"' in message
     assert requested in message
-    if used is not None:
+    if warns == 'session':
+        assert 'no session entity' in message
+    elif used is not None:
         assert f'with "{used}"' in message
 
 
@@ -248,10 +255,69 @@ def test_several_images_take_their_from_orig_transforms(tmp_path):
 
     found = collect_anatomical_derivatives({'smriprep': tmp_path / 'smriprep'}, '01', images)
     assert found['template_transforms'] == [str(x) for x in xfms]
+    assert found['anat_images'] == images
+    assert found['dropped_images'] == []
 
+    # An image the derivatives have no transform for (e.g. dropped for its
+    # resolution) is left out of the reference, as TemplateDimensions does
     xfms[1].unlink()
-    with pytest.raises(FileNotFoundError, match='from-orig_to-T1w'):
+    found = collect_anatomical_derivatives({'smriprep': tmp_path / 'smriprep'}, '01', images)
+    assert found['template_transforms'] == [str(xfms[0])]
+    assert found['anat_images'] == images[:1]
+    assert found['dropped_images'] == images[1:]
+
+    # With several images and no transforms at all, nothing can be matched
+    xfms[0].unlink()
+    with pytest.raises(FileNotFoundError, match='no from-orig_to-T1w transforms'):
         collect_anatomical_derivatives({'smriprep': tmp_path / 'smriprep'}, '01', images)
+
+
+def test_single_image_identity_only_without_any_transforms(tmp_path):
+    from qsiprep.utils.bids import collect_anatomical_derivatives
+
+    anat = _smriprep(tmp_path / 'smriprep')
+    images = ['/bids/sub-01/anat/sub-01_acq-c_T1w.nii.gz']
+
+    # The reference was built from other images: an identity would be wrong
+    for acq in ('a', 'b'):
+        _touch(anat / f'sub-01_acq-{acq}_from-orig_to-T1w_mode-image_xfm.txt')
+
+    with pytest.raises(FileNotFoundError, match='computed from other images'):
+        collect_anatomical_derivatives({'smriprep': tmp_path / 'smriprep'}, '01', images)
+
+    # A matching transform is used as it is
+    xfm = _touch(anat / 'sub-01_acq-c_from-orig_to-T1w_mode-image_xfm.txt')
+    found = collect_anatomical_derivatives({'smriprep': tmp_path / 'smriprep'}, '01', images)
+    assert found['template_transforms'] == [str(xfm)]
+
+
+def test_reference_from_an_unprocessed_session_is_not_used(tmp_path):
+    from qsiprep.utils.bids import collect_anatomical_derivatives
+
+    root = tmp_path / 'smriprep'
+    _smriprep(root, prefix='sub-01_ses-01')
+    ses02 = ['/bids/sub-01/ses-02/anat/sub-01_ses-02_T1w.nii.gz']
+    assert collect_anatomical_derivatives({'s': root}, '01', ses02) is None
+
+    # The reference of a processed session stands in for a subject-level one
+    ses01 = ['/bids/sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz']
+    found = collect_anatomical_derivatives({'s': root}, '01', ses01)
+    assert found['session'] == '01'
+
+
+def test_session_references_use_only_their_own_transforms(tmp_path):
+    from qsiprep.utils.bids import collect_anatomical_derivatives
+
+    root = tmp_path / 'smriprep'
+    ses1 = _smriprep(root, prefix='sub-01_ses-1')
+    ses2 = _smriprep(root, prefix='sub-01_ses-2')
+    xfm = _touch(ses1 / 'sub-01_ses-1_run-1_from-orig_to-T1w_mode-image_xfm.txt')
+    _touch(ses2 / 'sub-01_ses-2_run-1_from-orig_to-T1w_mode-image_xfm.txt')
+    images = ['/bids/sub-01/ses-1/anat/sub-01_ses-1_run-1_T1w.nii.gz']
+
+    found = collect_anatomical_derivatives({'s': root}, '01', images, session_id='1')
+    assert found['template_transforms'] == [str(xfm)]
+    assert found['dropped_images'] == []
 
 
 def test_sessionwise_prefers_the_session_reference(tmp_path):
@@ -265,9 +331,10 @@ def test_sessionwise_prefers_the_session_reference(tmp_path):
     found = collect_anatomical_derivatives({'s': root}, '01', images, session_id='2')
     assert found['anat_preproc'] == str(ses2 / 'sub-01_ses-2_desc-preproc_T1w.nii.gz')
 
-    # Without a session to pick, two session references are ambiguous
+    # Without a session to pick, the references of two processed sessions are ambiguous
+    both = ['sub-01_ses-1_T1w.nii.gz', *images]
     with pytest.raises(ValueError, match='more than one preprocessed T1w'):
-        collect_anatomical_derivatives({'s': root}, '01', images)
+        collect_anatomical_derivatives({'s': root}, '01', both)
 
 
 def test_missing_mask_and_two_datasets_are_errors(tmp_path):
@@ -604,3 +671,57 @@ def test_precomputed_requires_t1w_modality():
             )
     finally:
         config.workflow.anat_modality = 'T1w'
+
+
+def test_precomputed_anchor_without_template_output_space():
+    # Only the AC-PC transform is needed, but the parent still connects the
+    # normalization workflow's inputs
+    wf = _build(['acpc:res-2mm'], ['MNI152NLin2009cAsym'], 'precomputed_acpc_only')
+    norm = wf.get_node('anat_normalization_wf')
+    assert norm.get_node('inputnode') is not None
+    assert norm.get_node('compose_forward') is None
+    assert norm.get_node('disassemble_transform').inputs.single_affine is True
+
+
+def test_precomputed_valid_list_is_the_matched_images():
+    from qsiprep.workflows.anatomical.volume import init_precomputed_anat_wf
+
+    precomputed = _precomputed([])
+    precomputed['anat_images'] = ['/bids/sub-01/anat/sub-01_run-1_T1w.nii.gz']
+    wf = init_precomputed_anat_wf(precomputed)
+    assert wf.get_node('outputnode').inputs.valid_list == precomputed['anat_images']
+    # The raw images are still accepted, like init_anat_template_wf's
+    assert wf.get_node('inputnode') is not None
+
+
+@pytest.mark.parametrize(('affines', 'fails'), [(1, False), (2, True)])
+def test_disassemble_requires_a_single_affine(tmp_path, monkeypatch, affines, fails):
+    import subprocess
+
+    from qsiprep.interfaces import itk
+
+    class _Proc:
+        returncode = 0
+
+        def __init__(self, cmd, cwd, **kwargs):
+            for index in range(affines):
+                (Path(cwd) / f'{index:02d}_disassemble_AffineTransform.mat').write_text('')
+
+            (
+                Path(cwd) / f'{affines:02d}_disassemble_DisplacementFieldTransform.nii.gz'
+            ).write_text('')
+
+        def communicate(self):
+            return b'', b''
+
+    monkeypatch.setattr(subprocess, 'Popen', _Proc)
+    if fails:
+        with pytest.raises(ValueError, match='2 affine transforms'):
+            itk.disassemble_transform('in.h5', str(tmp_path), single_affine=True)
+        return
+
+    parts = itk.disassemble_transform('in.h5', str(tmp_path), single_affine=True)
+    assert [Path(part).name for part in parts] == [
+        '00_disassemble_AffineTransform.mat',
+        '01_disassemble_DisplacementFieldTransform.nii.gz',
+    ]

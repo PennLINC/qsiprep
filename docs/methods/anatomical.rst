@@ -159,7 +159,9 @@ with the same niworkflows interface *QSIPrep* uses. For every template in
 
 - If it is the template that anchors AC-PC alignment, the AC-PC transform
   (step 5) is the rigid component of that composite's affine, extracted as
-  *QSIPrep* does from its own registration, and no registration runs.
+  *QSIPrep* does from its own registration, and no registration runs. The
+  composite must hold exactly one affine; *QSIPrep* stops with an error
+  otherwise.
 - The ``from-ACPC_to-<template>`` transform is the derivatives' transform
   applied after the inverse AC-PC transform, written as one composite, and
   the ``from-<template>_to-ACPC`` transform is its inverse. Step 6 does not
@@ -167,18 +169,37 @@ with the same niworkflows interface *QSIPrep* uses. For every template in
   composed transform.
 
 Templates the derivatives do not cover are registered as in steps 5 and 6,
-starting from the precomputed reference. With
-``--subject-anatomical-reference sessionwise``, a reference from the session
-being processed is preferred to one without a session entity.
+starting from the precomputed reference.
 
-*QSIPrep* reuses the precomputed reference however it was built, so
-``first-lex`` and ``unbiased`` do not change it: its anatomical space follows
-the setting the derivatives were run with. fMRIPrep records that setting in
-``sub-<label>/log/<run>/fmriprep.toml`` (``subject_anatomical_reference``, or
-``longitudinal`` in older releases). *QSIPrep* logs it and warns when it
-differs from its own ``--subject-anatomical-reference``. sMRIPrep does not
-record it, so with sMRIPrep derivatives *QSIPrep* warns only when
-``unbiased`` was requested.
+**Which reference is used.** With ``--subject-anatomical-reference
+sessionwise``, a reference from the session being processed is preferred to
+one without a session entity. Otherwise a reference without a session entity
+is used, or else the reference of a session whose T1w images *QSIPrep* is
+processing; a reference from any other session is ignored, and *QSIPrep*
+builds its own.
+
+**Which images it covers.** Each T1w image is matched to its
+``from-orig_to-T1w`` transform. An image without one was left out of the
+derivatives' reference (sMRIPrep drops images whose resolution differs from
+the others), so *QSIPrep* leaves it out too and logs a warning. If the
+derivatives have transforms but none for the selected images, the reference
+was computed from other images and *QSIPrep* stops with an error. An identity
+transform is used only for a single image when the derivatives have no
+``from-orig_to-T1w`` transforms at all.
+
+**How it was built.** *QSIPrep* reuses the precomputed reference however it
+was built, so ``first-lex`` and ``unbiased`` do not change it: its anatomical
+space follows the setting the derivatives were run with. fMRIPrep records
+that setting in ``sub-<label>/log/<run>/fmriprep.toml``
+(``subject_anatomical_reference``, or ``longitudinal`` in older releases).
+*QSIPrep* logs it and warns when it differs from its own
+``--subject-anatomical-reference``. sMRIPrep does not record it, so with
+sMRIPrep derivatives *QSIPrep* warns only when ``unbiased`` was requested, or
+when ``sessionwise`` was requested and the reference has no session entity:
+each session is then processed separately but with the same subject-level
+reference. The T2w images are still merged following *QSIPrep*'s own
+setting, which does not matter, because the T2w reference is then registered
+to the T1w reference.
 
 *******
 Lesions

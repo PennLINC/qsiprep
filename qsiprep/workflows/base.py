@@ -475,6 +475,15 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 precomputed_anat['anat_dseg'] or 'none, made from the aseg',
                 precomputed_anat['anat_aseg'] or 'none, SynthSeg will run',
             )
+            if precomputed_anat['dropped_images']:
+                config.loggers.workflow.warning(
+                    'Derivatives dataset "%s" has no from-orig_to-T1w transform for %s, '
+                    'so its T1w reference was computed without them (for example, '
+                    'because their resolution differs from the others): leaving them out.',
+                    precomputed_anat['dataset'],
+                    ', '.join(precomputed_anat['dropped_images']),
+                )
+
             mismatch = anatomical_reference_mismatch(
                 precomputed_anat,
                 config.workflow.subject_anatomical_reference,

@@ -1961,7 +1961,7 @@ def init_precomputed_anat_wf(precomputed, name='precomputed_anat_wf') -> Workflo
     template, bias_corrected
         The precomputed reference
     valid_list
-        The raw anatomical images
+        The raw anatomical images the derivatives have a transform for
     template_transforms
         The transform from each raw image to the reference, in order
     brain_mask
@@ -2021,9 +2021,17 @@ def init_precomputed_anat_wf(precomputed, name='precomputed_anat_wf') -> Workflo
             (relabel_dseg, outputnode, [('out', 'dseg')]),
         ])  # fmt:skip
 
+    # The images the derivatives have a transform for, like TemplateDimensions'
+    # valid list: images they dropped (e.g. for their resolution) are left out
+    if precomputed.get('anat_images'):
+        outputnode.inputs.valid_list = precomputed['anat_images']
+        # The parent still connects the raw images; nipype only keeps connected nodes
+        workflow.add_nodes([inputnode])
+    else:
+        workflow.connect([(inputnode, outputnode, [('images', 'valid_list')])])
+
     apply_mask = pe.Node(ApplyMask(), name='apply_mask')
     workflow.connect([
-        (inputnode, outputnode, [('images', 'valid_list')]),
         (precomputed_files, apply_mask, [
             ('anat_preproc', 'in_file'),
             ('anat_mask', 'in_mask'),
@@ -2178,7 +2186,12 @@ def init_precomputed_normalization_wf(
 The anatomical reference was reoriented into AC-PC alignment with the rigid
 (6-degree-of-freedom) component of the affine part of the registration to the
 {spec.fullname} template{template_ref} computed by {source}. """
-        disassemble_transform = pe.Node(DisassembleTransform(), name='disassemble_transform')
+        # The AC-PC rigid comes from the composite's affine, so a composite with
+        # more than one affine (or none) is an error rather than a silent choice
+        disassemble_transform = pe.Node(
+            DisassembleTransform(single_affine=True),
+            name='disassemble_transform',
+        )
         extract_rigid_transform = pe.Node(AffineToRigid(), name='extract_rigid_transform')
         workflow.connect([
             (precomputed_files, disassemble_transform, [('forward', 'in_file')]),
@@ -2199,6 +2212,9 @@ The anatomical reference was reoriented into AC-PC alignment with the rigid
         ])  # fmt:skip
 
     if not nonlinear:
+        # Nothing reads inputnode here, but the parent connects to it like any
+        # normalization workflow, and nipype only keeps nodes that are connected
+        workflow.add_nodes([inputnode])
         workflow.__desc__ = desc
         return workflow
 
