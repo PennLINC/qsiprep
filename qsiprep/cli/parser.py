@@ -47,6 +47,7 @@ def _build_parser(**kwargs):
         Action,
         ArgumentDefaultsHelpFormatter,
         ArgumentParser,
+        BooleanOptionalAction,
     )
     from functools import partial
     from pathlib import Path
@@ -1158,9 +1159,12 @@ def _build_parser(**kwargs):
     )
     g_exec.add_argument(
         '--stop-on-first-crash',
-        action='store_true',
-        default=False,
-        help='Stop on the first crash, even if a work directory was specified.',
+        action=BooleanOptionalAction,
+        default=True,
+        help=(
+            'Stop at the first node that crashes. With --no-stop-on-first-crash, '
+            'QSIPrep keeps running every node that does not depend on the crashed one.'
+        ),
     )
     g_exec.add_argument(
         '--resource-monitor',
