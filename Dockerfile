@@ -17,7 +17,7 @@ WORKDIR /app
 # First install runs before COPY . so .git is missing.
 # Use --skip qsiprep (lockfile name) so pixi skips building the local package.
 RUN --mount=type=cache,target=/root/.cache/rattler pixi install -e qsiprep -e test --frozen --skip qsiprep
-RUN --mount=type=cache,target=/root/.npm pixi run --as-is -e qsiprep npm install -g svgo@^3.2.0 bids-validator@1.14.10
+RUN --mount=type=cache,target=/root/.npm pixi run --as-is -e qsiprep npm install -g svgo@^3.2.0
 RUN pixi shell-hook -e qsiprep --as-is | grep -v PATH > /shell-hook.sh
 RUN pixi shell-hook -e test --as-is | grep -v PATH > /test-shell-hook.sh
 
@@ -79,10 +79,13 @@ ENV LD_LIBRARY_PATH="/app/.pixi/envs/test/lib:$LD_LIBRARY_PATH"
 ENV QSIPREP_FREESURFER_PYTHON="/opt/freesurfer/bin/fspython"
 ENV QSIPREP_TORCH_PYTHON="/opt/freesurfer-torch/bin/python"
 # ANTs must come from this stage's Pixi environment, never from the base image.
+# The BIDS validator and its Deno runtime must start.
 RUN test "$(command -v python)" = "/app/.pixi/envs/test/bin/python" && \
     test "$(command -v antsRegistration)" = "/app/.pixi/envs/test/bin/antsRegistration" && \
     test ! -e /opt/ants && \
     /app/.pixi/envs/test/bin/python -c "import contourpy" && \
+    test "$(command -v bids-validator-deno)" = "/app/.pixi/envs/test/bin/bids-validator-deno" && \
+    bids-validator-deno --version && \
     /opt/freesurfer/bin/fspython -c "import nibabel, scipy, surfa, tensorflow" && \
     /opt/freesurfer-torch/bin/python -c "import nibabel, scipy, surfa, torch; assert torch.version.cuda"
 # The prefetched templates resolve without network access.
@@ -107,11 +110,14 @@ ENV QSIPREP_TORCH_PYTHON="/opt/freesurfer-torch/bin/python"
 # its script. (FreeSurfer's mri_synthstrip exits 1 on --help/--version and
 # defers "import torch" until after that check, so byte-compile it rather than
 # running --help.)
-# Also assert that ANTs resolves from the production Pixi environment.
+# Also assert that ANTs resolves from the production Pixi environment, and that
+# the BIDS validator and its Deno runtime start.
 RUN test "$(command -v python)" = "/app/.pixi/envs/qsiprep/bin/python" && \
     test "$(command -v antsRegistration)" = "/app/.pixi/envs/qsiprep/bin/antsRegistration" && \
     test ! -e /opt/ants && \
     /app/.pixi/envs/qsiprep/bin/python -c "import contourpy, qsiprep" && \
+    test "$(command -v bids-validator-deno)" = "/app/.pixi/envs/qsiprep/bin/bids-validator-deno" && \
+    bids-validator-deno --version && \
     /opt/freesurfer/bin/fspython -c "import nibabel, scipy, surfa, tensorflow" && \
     /opt/freesurfer/bin/fspython -m py_compile /opt/freesurfer/bin/mri_synthseg && \
     /opt/freesurfer-torch/bin/python -c "import nibabel, scipy, surfa, torch; assert torch.version.cuda" && \

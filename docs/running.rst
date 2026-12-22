@@ -50,7 +50,8 @@ Selecting subjects, sessions and files
 ``--participant-label`` and ``--session-label`` take space-separated lists of
 labels, with or without the ``sub-``/``ses-`` prefix. ``--bids-database-dir``
 points PyBIDS at a reusable index, which saves minutes on large datasets, and
-``--skip-bids-validation`` skips the validator.
+``--skip-bids-validation`` skips the check of the dataset with the BIDS
+Validator (:ref:`input_validation`).
 
 ``--bids-filter-file`` restricts which files are read. *QSIPrep* finds its
 inputs with one query per data type::
@@ -78,6 +79,15 @@ of entities is in the `PyBIDS configuration
 <https://github.com/bids-standard/pybids/blob/main/src/bids/layout/config/bids.json>`__.
 If you want some scans combined and others processed separately, run
 *QSIPrep* more than once with different filter files.
+
+``--derivatives`` reuses an anatomical reference computed by sMRIPrep, or by
+the anatomical stage of fMRIPrep. Each dataset is given as ``NAME=PATH`` or a
+bare ``PATH``. With ``--anat-modality T1w``, a participant whose
+``desc-preproc_T1w`` is in one of the datasets skips the merge, N4 and
+SynthStrip, and every template in ``--output-spaces`` that the dataset has
+transforms for skips its registration. The raw T1w images are still read
+from the BIDS dataset, and they name the anatomical derivatives. See
+:ref:`anatomical_methods` for what is reused and what still runs.
 
 
 .. _workflow_scope:

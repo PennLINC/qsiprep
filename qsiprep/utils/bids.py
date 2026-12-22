@@ -567,6 +567,339 @@ def collect_data(
     return subj_data, layout
 
 
+def _generated_by(dataset_dir):
+    """Describe the pipeline that wrote a derivatives dataset, e.g. ``sMRIPrep 0.21.0``."""
+    description = Path(dataset_dir) / 'dataset_description.json'
+    try:
+        generated_by = json.loads(description.read_text()).get('GeneratedBy') or []
+    except (OSError, ValueError):
+        return None
+
+    if not generated_by:
+        return None
+
+    name = generated_by[0].get('Name')
+    version = generated_by[0].get('Version')
+    return ' '.join(str(part) for part in (name, version) if part) or None
+
+
+def _anatomical_reference_setting(subject_dir):
+    """Read how fMRIPrep built a subject's anatomical reference from its run configuration.
+
+    fMRIPrep leaves its settings in ``sub-<label>[/ses-<label>]/log/<run>/fmriprep.toml``.
+    Releases with ``--subject-anatomical-reference`` record it in the ``workflow``
+    section; older ones record ``longitudinal``, which became ``unbiased``.
+    sMRIPrep writes no such file.
+
+    Returns
+    -------
+    str or None
+        ``first-lex``, ``unbiased`` or ``sessionwise``, or ``None`` when no run
+        configuration records it or the recorded runs disagree.
+    """
+    import tomllib
+
+    settings = set()
+    for path in sorted(Path(subject_dir).glob('**/log/*/fmriprep.toml')):
+        try:
+            workflow = tomllib.loads(path.read_text()).get('workflow') or {}
+        except (OSError, ValueError):
+            continue
+
+        setting = workflow.get('subject_anatomical_reference')
+        if setting is None and 'longitudinal' in workflow:
+            setting = 'unbiased' if workflow['longitudinal'] else 'first-lex'
+
+        if setting is not None:
+            settings.add(setting)
+
+    return settings.pop() if len(settings) == 1 else None
+
+
+def anatomical_reference_mismatch(precomputed, requested):
+    """Explain when a precomputed reference was not built the way QSIPrep was asked to.
+
+    With ``--derivatives``, *QSIPrep* reuses the derivatives' anatomical reference
+    as it is, so ``--subject-anatomical-reference`` only selects a session's
+    reference (``sessionwise``) and does not change how the reference was built.
+
+    Parameters
+    ----------
+    precomputed : dict
+        The output of :func:`collect_anatomical_derivatives`.
+    requested : str
+        *QSIPrep*'s ``--subject-anatomical-reference``.
+
+    Returns
+    -------
+    str or None
+        A warning message, or ``None`` when there is nothing to warn about.
+    """
+    used = precomputed.get('subject_anatomical_reference')
+    source = precomputed.get('generated_by') or 'the derivatives pipeline'
+    dataset = precomputed['dataset']
+    if requested == 'sessionwise' and not precomputed.get('session'):
+        # Needs no run configuration: the reference's name says it
+        return (
+            '--subject-anatomical-reference is "sessionwise", but the T1w reference in '
+            f'derivatives dataset "{dataset}" has no session entity: it is one reference '
+            'for the whole subject. Each session is processed separately, but all of them '
+            f'use that reference. For a reference per session, rerun {source} with '
+            '"--subject-anatomical-reference sessionwise" or drop --derivatives.'
+        )
+
+    if used is None:
+        if requested != 'unbiased':
+            return None
+
+        return (
+            '--subject-anatomical-reference unbiased is not applied to the T1w reference '
+            f'from derivatives dataset "{dataset}": QSIPrep reuses that reference as it '
+            f'is, and the dataset does not record how {source} built it. Check that it '
+            'was run with "--subject-anatomical-reference unbiased" (or --longitudinal), '
+            'or drop --derivatives to build the reference in QSIPrep.'
+        )
+
+    if used == requested:
+        return None
+
+    return (
+        f'--subject-anatomical-reference is "{requested}", but {source} built the T1w '
+        f'reference in derivatives dataset "{dataset}" with "{used}". QSIPrep reuses that '
+        f'reference as it is, so its anatomical space follows "{used}". To get '
+        f'"{requested}", rerun {source} with "--subject-anatomical-reference {requested}" '
+        'or drop --derivatives.'
+    )
+
+
+def collect_anatomical_derivatives(
+    derivatives,
+    subject_id,
+    anat_images,
+    session_id=None,
+    contrast='T1w',
+):
+    """Find a precomputed anatomical reference for one subject in sMRIPrep-style derivatives.
+
+    sMRIPrep, and fMRIPrep's anatomical stage, write the preprocessed anatomical
+    reference (``desc-preproc``), its brain mask (``desc-brain_mask``), the
+    transforms from each input image to the reference (``from-orig_to-<contrast>``)
+    and composite transforms to and from each template
+    (``from-<contrast>_to-<template>_mode-image_xfm.h5`` and its inverse), plus
+    the tissue classes on the reference's grid (``dseg``) and, when they ran
+    FreeSurfer, its ``aseg`` (``desc-aseg_dseg``).
+
+    Parameters
+    ----------
+    derivatives : dict
+        Derivatives datasets to search, as ``{name: path}``.
+    subject_id : str
+        The participant label, without ``sub-``.
+    anat_images : list of str
+        The raw anatomical images of ``contrast`` that QSIPrep collected, in order.
+        The returned ``template_transforms`` follow this order.
+    session_id : str, optional
+        With ``--subject-anatomical-reference sessionwise``, the session being
+        processed. A reference from that session is preferred to one without a
+        session entity.
+    contrast : str, optional
+        The anatomical contrast (``T1w`` or ``T2w``).
+
+    Returns
+    -------
+    dict or None
+        ``None`` when no dataset has a reference for the subject. Otherwise a
+        dictionary with the keys ``dataset`` (the derivatives name),
+        ``generated_by`` (e.g. ``sMRIPrep 0.21.0``, or ``None``),
+        ``subject_anatomical_reference`` (how fMRIPrep built the reference, from
+        its run configuration, or ``None``), ``anat_preproc``,
+        ``anat_mask``, ``anat_dseg`` (the tissue classes, or ``None``),
+        ``anat_aseg`` (FreeSurfer's ``aseg``, or ``None``), ``template_transforms``
+        (one per entry of ``anat_images``),
+        and ``transforms``, mapping each template name (with any cohort folded in
+        as ``Template+cohort``) to its ``forward`` and ``reverse`` transform files.
+
+    Raises
+    ------
+    ValueError
+        If several datasets, or several references in one dataset, match.
+    FileNotFoundError
+        If a matched dataset lacks the brain mask or an input-to-reference
+        transform, or a matched file cannot be read (e.g. it was not fetched).
+    """
+    from ..data import load as load_data
+
+    found = []
+    for name, root in (derivatives or {}).items():
+        subject_dir = Path(root) / f'sub-{subject_id}'
+        if not subject_dir.is_dir():
+            continue
+
+        files = []
+        for path in sorted(subject_dir.rglob(f'sub-{subject_id}_*')):
+            if path.parent.name != 'anat':
+                continue
+            entities, suffix, extension = _parse_bids_name(path)
+            files.append((path, entities, suffix, extension))
+
+        candidates = [
+            (path, entities)
+            for path, entities, suffix, extension in files
+            if suffix == contrast
+            and extension in ('.nii.gz', '.nii')
+            and entities.get('desc') == 'preproc'
+            and 'space' not in entities
+        ]
+        if session_id is not None:
+            matched = [c for c in candidates if c[1].get('ses') == session_id] or [
+                c for c in candidates if 'ses' not in c[1]
+            ]
+        else:
+            # A session's reference only stands in for a subject-level one when that
+            # session is among the ones being processed
+            image_sessions = {_parse_bids_name(image)[0].get('ses') for image in anat_images}
+            matched = [c for c in candidates if 'ses' not in c[1]] or [
+                c for c in candidates if c[1].get('ses') in image_sessions
+            ]
+
+        if not matched:
+            continue
+
+        if len(matched) > 1:
+            listing = ', '.join(str(path) for path, _ in matched)
+            raise ValueError(
+                f'Derivatives dataset "{name}" has more than one preprocessed {contrast} '
+                f'reference for sub-{subject_id}: {listing}. Select one with '
+                '--subject-anatomical-reference sessionwise or remove the others.'
+            )
+        found.append((name, root, files, *matched[0]))
+
+    if not found:
+        return None
+
+    if len(found) > 1:
+        names = ', '.join(f'"{name}"' for name, *_ in found)
+        raise ValueError(
+            f'More than one derivatives dataset ({names}) has a preprocessed {contrast} '
+            f'reference for sub-{subject_id}. Pass only one of them to --derivatives.'
+        )
+
+    name, root, files, anat_preproc, preproc_entities = found[0]
+    base = {key: value for key, value in preproc_entities.items() if key != 'desc'}
+
+    def _strip(entities, *keys):
+        return {key: value for key, value in entities.items() if key not in keys}
+
+    anat_mask = None
+    anat_dseg = anat_aseg = None
+    forward, reverse, orig = {}, {}, {}
+    for path, entities, suffix, extension in files:
+        if (
+            suffix == 'mask'
+            and extension in ('.nii.gz', '.nii')
+            and entities.get('desc') == 'brain'
+            and 'space' not in entities
+            and _strip(entities, 'desc') == base
+        ):
+            anat_mask = path
+        elif (
+            suffix == 'dseg'
+            and extension in ('.nii.gz', '.nii')
+            and entities.get('desc') in (None, 'aseg')
+            and _strip(entities, 'desc') == base
+        ):
+            # The aseg has SynthSeg's labels; aparc+aseg adds cortical parcels
+            if entities.get('desc') == 'aseg':
+                anat_aseg = path
+            else:
+                anat_dseg = path
+        elif suffix == 'xfm' and entities.get('mode') == 'image':
+            source, target = entities.get('from'), entities.get('to')
+            stripped = _strip(entities, 'from', 'to', 'mode')
+            if extension == '.h5' and stripped == base:
+                if source == contrast and target:
+                    forward[target] = path
+                elif target == contrast and source:
+                    reverse[source] = path
+            elif source == 'orig' and target == contrast:
+                orig[tuple(sorted(stripped.items()))] = path
+
+    if anat_mask is None:
+        raise FileNotFoundError(
+            f'Derivatives dataset "{name}" has the {contrast} reference {anat_preproc} '
+            'but no brain mask (desc-brain_mask) next to it.'
+        )
+
+    # The input-to-reference transforms of this reference: a session's reference
+    # was built from that session's images only
+    if 'ses' in base:
+        orig = {key: path for key, path in orig.items() if dict(key).get('ses') == base['ses']}
+
+    kept_images, dropped_images, template_transforms = [], [], []
+    for image in anat_images:
+        key = tuple(sorted(_parse_bids_name(image)[0].items()))
+        if key in orig:
+            kept_images.append(image)
+            template_transforms.append(orig[key])
+        else:
+            dropped_images.append(image)
+
+    if not orig:
+        if len(anat_images) != 1:
+            raise FileNotFoundError(
+                f'Derivatives dataset "{name}" has no from-orig_to-{contrast} transforms '
+                f'for the {contrast} reference {anat_preproc}. With several {contrast} '
+                'images, each one needs its transform to the reference.'
+            )
+
+        # A reference made from a single image is that image: nothing to align
+        kept_images, dropped_images = list(anat_images), []
+        template_transforms = [load_data('itkIdentityTransform.txt')]
+    elif not kept_images:
+        listing = ', '.join(str(image) for image in anat_images)
+        raise FileNotFoundError(
+            f'Derivatives dataset "{name}" has no from-orig_to-{contrast} transform for '
+            f'any of the {contrast} images QSIPrep selected ({listing}), so its reference '
+            f'{anat_preproc} was computed from other images. Check that the derivatives '
+            'were computed from the same images, or drop --derivatives.'
+        )
+
+    transforms = {
+        template: {'forward': forward[template], 'reverse': reverse[template]}
+        for template in sorted(set(forward) & set(reverse))
+    }
+
+    needed = [anat_preproc, anat_mask, *template_transforms]
+    needed += [path for path in (anat_aseg, anat_dseg) if path is not None]
+    needed += [path for pair in transforms.values() for path in pair.values()]
+    missing = [str(path) for path in needed if not Path(path).exists()]
+    if missing:
+        raise FileNotFoundError(
+            f'These files in derivatives dataset "{name}" cannot be read (if the dataset '
+            f'is managed by DataLad, run "datalad get" on them): {", ".join(missing)}'
+        )
+
+    return {
+        'dataset': name,
+        'generated_by': _generated_by(root),
+        'subject_anatomical_reference': _anatomical_reference_setting(
+            Path(root) / f'sub-{subject_id}'
+        ),
+        'session': base.get('ses'),
+        'anat_images': [str(image) for image in kept_images],
+        'dropped_images': [str(image) for image in dropped_images],
+        'anat_preproc': str(anat_preproc),
+        'anat_mask': str(anat_mask),
+        'anat_aseg': None if anat_aseg is None else str(anat_aseg),
+        'anat_dseg': None if anat_dseg is None else str(anat_dseg),
+        'template_transforms': [str(path) for path in template_transforms],
+        'transforms': {
+            template: {key: str(path) for key, path in pair.items()}
+            for template, pair in transforms.items()
+        },
+    }
+
+
 def write_derivative_description(bids_dir, deriv_dir):
     from qsiprep import __version__
 
@@ -648,51 +981,137 @@ def write_bidsignore(deriv_dir):
     ignore_file.write_text('\n'.join(bids_ignore) + '\n')
 
 
+# Issues reported by the BIDS validator that do not stop QSIPrep. These are the
+# issues QSIPrep ignored in the legacy validator (bids-validator 1.x), under the codes
+# the schema-based validator gives them, and the warnings about recommended metadata.
+# Each entry is a partial issue, as the validator's configuration file expects: an
+# issue is ignored when it matches every field given. ``location`` is the path from
+# the dataset root with a leading slash; without one it is a gitignore-style pattern.
+BIDS_VALIDATOR_IGNORE = (
+    # Missing recommended metadata. These are warnings, and there are hundreds of
+    # them in a typical dataset.
+    {'code': 'JSON_KEY_RECOMMENDED'},
+    {'code': 'SIDECAR_KEY_RECOMMENDED'},
+    # Dataset-level files
+    {'code': 'MISSING_DATASET_DESCRIPTION'},
+    {'location': '/README'},
+    {'location': '/dataset_description.json'},
+    {'location': '/participants.tsv'},
+    {'code': 'PARTICIPANT_ID_MISMATCH'},
+    {'code': 'PHENOTYPE_SUBJECTS_MISSING'},
+    {'code': 'AGE_89'},
+    # Tabular files. An empty or 'NA' cell is reported as a value of the wrong type.
+    {'code': 'TSV_EQUAL_ROWS'},
+    {'code': 'TSV_VALUE_INCORRECT_TYPE'},
+    {'code': 'TSV_ADDITIONAL_COLUMNS_UNDEFINED'},
+    {'code': 'TSV_COLUMN_MISSING', 'subCode': 'filename'},
+    {'code': 'TSV_COLUMN_MISSING', 'location': '*_channels.tsv'},
+    {'code': 'TSV_COLUMN_MISSING', 'location': '*_electrodes.tsv'},
+    # Tasks, events and stimuli
+    {'code': 'SIDECAR_KEY_REQUIRED', 'subCode': 'TaskName'},
+    {'code': 'TSV_COLUMN_MISSING', 'location': '*_events.tsv'},
+    {'code': 'EVENTS_TSV_MISSING'},
+    {'code': 'STIMULUS_FILE_MISSING'},
+    {'code': 'UNUSED_STIMULUS'},
+    {'code': 'SUSPICIOUSLY_LONG_EVENT_DESIGN'},
+    {'code': 'SUSPICIOUSLY_SHORT_EVENT_DESIGN'},
+    # Number of volumes differing from the number of b-values or b-vectors
+    {'code': 'VOLUME_COUNT_MISMATCH'},
+)
+
+# Exit status of the BIDS validator when the dataset has errors
+BIDS_VALIDATOR_ERROR_STATUS = 16
+
+
+def _find_bids_validator():
+    """Find the ``bids-validator-deno`` command.
+
+    The directory of the running interpreter is searched before ``PATH``, so that the
+    validator installed with QSIPrep is found when its environment is not activated.
+
+    Returns
+    -------
+    str or None
+        Path to the command, or None if it is not installed.
+    """
+    import shutil
+
+    search_path = os.pathsep.join(
+        [str(Path(sys.executable).parent), os.environ.get('PATH', os.defpath)]
+    )
+    return shutil.which('bids-validator-deno', path=search_path)
+
+
+def _link_participants(bids_dir, view_dir, participants):
+    """Fill ``view_dir`` with links to ``bids_dir``, leaving out other participants.
+
+    Every entry at the top of the dataset is linked, except the directories of
+    participants that are not in ``participants``. The validator then reads no file
+    of the other participants. Hidden entries are linked too: files tracked by
+    git-annex are links into ``.git``, and the validator looks for it at the top of
+    the dataset it is given.
+
+    Parameters
+    ----------
+    bids_dir : :obj:`pathlib.Path`
+        The BIDS dataset.
+    view_dir : :obj:`pathlib.Path`
+        An empty directory.
+    participants : :obj:`set` of :obj:`str`
+        Participant labels to keep, without the ``sub-`` prefix.
+
+    Returns
+    -------
+    :obj:`list` of :obj:`pathlib.Path`
+        The links that were created.
+    """
+    links = []
+    for entry in sorted(bids_dir.absolute().iterdir()):
+        if entry.name.startswith('sub-') and entry.is_dir():
+            if entry.name[4:] not in participants:
+                continue
+        link = view_dir / entry.name
+        link.symlink_to(entry)
+        links.append(link)
+    return links
+
+
 def validate_input_dir(exec_env, bids_dir, participant_label):
-    # Ignore issues and warnings that should not influence qsiprep
+    """Run the BIDS validator on the input dataset.
+
+    The dataset is checked with the schema-based BIDS validator
+    (``bids-validator-deno``). Issues listed in :data:`BIDS_VALIDATOR_IGNORE` are
+    not reported. If participants are requested, the other participants are neither
+    validated nor read.
+
+    Parameters
+    ----------
+    exec_env : :obj:`str`
+        Where QSIPrep is running, such as ``'docker'`` or ``'apptainer'``. It is
+        used to explain why a participant's data may be missing.
+    bids_dir : :obj:`str` or :obj:`pathlib.Path`
+        The BIDS dataset.
+    participant_label : :obj:`list` of :obj:`str` or None
+        Labels of the requested participants, with or without the ``sub-`` prefix.
+        All participants are validated if this is empty.
+
+    Raises
+    ------
+    RuntimeError
+        If a requested participant has no directory in ``bids_dir``, if the
+        validator finds errors, or if the validator stops before finishing.
+
+    Notes
+    -----
+    A message is printed, and nothing is validated, if the validator is not
+    installed.
+    """
     import subprocess
     import tempfile
 
-    validator_config_dict = {
-        'ignore': [
-            'EVENTS_COLUMN_ONSET',
-            'EVENTS_COLUMN_DURATION',
-            'TSV_EQUAL_ROWS',
-            'TSV_EMPTY_CELL',
-            'TSV_IMPROPER_NA',
-            'VOLUME_COUNT_MISMATCH',
-            'INCONSISTENT_SUBJECTS',
-            'INCONSISTENT_PARAMETERS',
-            'PARTICIPANT_ID_COLUMN',
-            'PARTICIPANT_ID_MISMATCH',
-            'TASK_NAME_MUST_DEFINE',
-            'PHENOTYPE_SUBJECTS_MISSING',
-            'STIMULUS_FILE_MISSING',
-            'EVENTS_TSV_MISSING',
-            'TSV_IMPROPER_NA',
-            'ACQTIME_FMT',
-            'Participants age 89 or higher',
-            'DATASET_DESCRIPTION_JSON_MISSING',
-            'FILENAME_COLUMN',
-            'WRONG_NEW_LINE',
-            'MISSING_TSV_COLUMN_CHANNELS',
-            'MISSING_TSV_COLUMN_IEEG_CHANNELS',
-            'MISSING_TSV_COLUMN_IEEG_ELECTRODES',
-            'UNUSED_STIMULUS',
-            'CHANNELS_COLUMN_SFREQ',
-            'CHANNELS_COLUMN_LOWCUT',
-            'CHANNELS_COLUMN_HIGHCUT',
-            'CHANNELS_COLUMN_NOTCH',
-            'CUSTOM_COLUMN_WITHOUT_DESCRIPTION',
-            'ACQTIME_FMT',
-            'SUSPICIOUSLY_LONG_EVENT_DESIGN',
-            'SUSPICIOUSLY_SHORT_EVENT_DESIGN',
-            'MISSING_TSV_COLUMN_EEG_ELECTRODES',
-            'MISSING_SESSION',
-            'NO_T1W',
-        ],
-        'ignoredFiles': ['/README', '/dataset_description.json', '/participants.tsv'],
-    }
+    bids_dir = Path(bids_dir)
+    selected_subs = set()
+    ignored_subs = set()
     # Limit validation only to data from requested participants
     if participant_label:
         all_subs = {s.name[4:] for s in bids_dir.glob('sub-*')}
@@ -722,23 +1141,57 @@ def validate_input_dir(exec_env, bids_dir, participant_label):
                 error_msg += (
                     ' This error can be caused by the input data not being '
                     'accessible inside the Apptainer container. Please make sure '
-                    'all paths are mapped properly (see https://apptainer.org/',
-                    'docs/user/main/bind_paths_and_mounts.html)',
+                    'all paths are mapped properly (see https://apptainer.org/'
+                    'docs/user/main/bind_paths_and_mounts.html)'
                 )
 
-            raise RuntimeError(error_msg % ','.join(bad_labels))
+            raise RuntimeError(error_msg % ','.join(sorted(bad_labels)))
 
         ignored_subs = all_subs.difference(selected_subs)
+
+    validator = _find_bids_validator()
+    if validator is None:
+        print('bids-validator-deno does not appear to be installed', file=sys.stderr)
+        return
+
+    # Keep Deno from looking for a newer release of itself, and from waiting for an
+    # answer on the terminal if it wants a permission it was not given.
+    env = dict(os.environ, DENO_NO_UPDATE_CHECK='1', DENO_NO_PROMPT='1')
+
+    with tempfile.TemporaryDirectory(prefix='qsiprep-bids-validator-') as tmp_dir:
+        config_file = Path(tmp_dir) / 'config.json'
+        config_file.write_text(json.dumps({'ignore': list(BIDS_VALIDATOR_IGNORE)}))
+
+        dataset = bids_dir
+        links = []
         if ignored_subs:
-            for sub in ignored_subs:
-                validator_config_dict['ignoredFiles'].append(f'/sub-{sub}/**')
-    with tempfile.NamedTemporaryFile('w+') as temp:
-        temp.write(json.dumps(validator_config_dict))
-        temp.flush()
+            dataset = Path(tmp_dir) / 'dataset'
+            dataset.mkdir()
+            links = _link_participants(bids_dir, dataset, selected_subs)
+
         try:
-            subprocess.check_call(['bids-validator', bids_dir, '-c', temp.name])
-        except FileNotFoundError:
-            print('bids-validator does not appear to be installed', file=sys.stderr)
+            status = subprocess.call(
+                [validator, str(dataset), '--config', str(config_file)],
+                env=env,
+            )
+        finally:
+            # Remove the links here, so that deleting the temporary directory
+            # cannot follow one of them into the dataset.
+            for link in links:
+                link.unlink()
+
+    if status == BIDS_VALIDATOR_ERROR_STATUS:
+        raise RuntimeError(
+            f'The BIDS validator found errors in {bids_dir}; they are listed above. '
+            'Fix them and run QSIPrep again. --skip-bids-validation runs QSIPrep '
+            'without validating the dataset.'
+        )
+    if status != 0:
+        raise RuntimeError(
+            f'The BIDS validator stopped with exit status {status} before it finished '
+            f'checking {bids_dir}. --skip-bids-validation runs QSIPrep without '
+            'validating the dataset.'
+        )
 
 
 def _get_shub_version(singularity_url):

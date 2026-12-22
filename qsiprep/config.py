@@ -383,7 +383,7 @@ class execution(_Config):
     bids_dir = None
     """An existing path to the dataset, which must be BIDS-compliant."""
     derivatives = {}
-    """Path(s) to search for pre-computed derivatives."""
+    """Derivatives datasets with precomputed results to reuse, as ``{name: path}``."""
     bids_database_dir = None
     """Path to the directory containing SQLite database indices for the input BIDS dataset."""
     bids_description_hash = None
@@ -440,6 +440,7 @@ class execution(_Config):
         'bids_dir',
         'bids_database_dir',
         'dataset_links',
+        'derivatives',
         'diffprep_config',
         'eddy_config',
         'layout',
