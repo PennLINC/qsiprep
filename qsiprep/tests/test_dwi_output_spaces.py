@@ -33,7 +33,12 @@ def _reset_execution_config():
     reset()
 
 
-def _build_finalize(tmp_path, output_spaces, write_derivatives=True, make_dwiref=False):
+def _build_finalize(
+    tmp_path,
+    output_spaces,
+    write_derivatives=True,
+    dwiref_level='distortiongroup',
+):
     from qsiprep.tests.preproc_factory import make_preproc_unit
     from qsiprep.tests.test_output_spaces_naming import _write_dwi
     from qsiprep.utils.spaces import dwi_specs_of, parse_output_spaces
@@ -56,7 +61,7 @@ def _build_finalize(tmp_path, output_spaces, write_derivatives=True, make_dwiref
         output_prefix='sub-01',
         dwi_specs=dwi_specs,
         write_derivatives=write_derivatives,
-        make_dwiref=make_dwiref,
+        dwiref_level=dwiref_level,
     )
     return wf
 
@@ -105,26 +110,26 @@ def test_anat_resampling_ends_with_the_acpc_to_anat_rigid(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ('make_dwiref', 'compose_drop', 'transport_drop'),
+    ('level', 'compose_drop', 'transport_drop'),
     [
         (
-            False,
+            'distortiongroup',
             ['to b=0 affine', 'to b=0 warp', 'b=0 to T1w'],
             ['to b=0 affine', 'to b=0 warp', 'b=0 to T1w'],
         ),
-        (True, ['b=0 to T1w'], ['b=0 to T1w']),
+        ('session', ['b=0 to T1w'], ['b=0 to T1w']),
+        ('subject', ['b=0 to T1w'], ['b=0 to T1w']),
     ],
 )
-def test_dwiref_drops_the_coregistration(tmp_path, make_dwiref, compose_drop, transport_drop):
-    """Test that a dwiref output stops in its reference frame, at either level."""
-    wf = _build_finalize(tmp_path, ['acpc:res-2mm', 'dwiref:res-2mm'], make_dwiref=make_dwiref)
+def test_dwiref_drops_the_coregistration(tmp_path, level, compose_drop, transport_drop):
+    """Test that a dwiref output stops in its reference frame, at every level."""
+    wf = _build_finalize(tmp_path, ['acpc:res-2mm', 'dwiref:res-2mm'], dwiref_level=level)
     trans_wf = wf.get_node('dwi_trans_wf_dwiref_res2mm')
     assert trans_wf.get_node('compose_transforms').inputs.drop_stages == compose_drop
     assert trans_wf.get_node('scale_dwis').inputs.drop_stages == transport_drop
     acpc_wf = wf.get_node('dwi_trans_wf_acpc_res2mm')
     assert acpc_wf.get_node('compose_transforms').inputs.drop_stages == []
 
-    level = 'subject' if make_dwiref else 'distortiongroup'
     sink = wf.get_node('dwi_derivatives_wf_dwiref_res2mm').get_node('ds_dwi_t1')
     assert sink.inputs.space == level
 
@@ -143,18 +148,19 @@ def test_acpc_only_finalize_is_unchanged(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ('token', 'make_dwiref', 'transform'),
+    ('token', 'level', 'transform'),
     [
-        ('anat:res-2mm', False, 'acpc_transform'),
-        ('dwiref:res-2mm', False, 'itk_b0_to_t1'),
-        ('dwiref:res-2mm', True, 'dwiref_to_t1_affine'),
+        ('anat:res-2mm', 'distortiongroup', 'acpc_transform'),
+        ('dwiref:res-2mm', 'distortiongroup', 'itk_b0_to_t1'),
+        ('dwiref:res-2mm', 'session', 'dwiref_to_t1_affine'),
+        ('dwiref:res-2mm', 'subject', 'dwiref_to_t1_affine'),
     ],
 )
-def test_dice_is_computed_in_acpc_for_every_space(tmp_path, token, make_dwiref, transform):
+def test_dice_is_computed_in_acpc_for_every_space(tmp_path, token, level, transform):
     """Test that an output outside ACPC carries its mask into ACPC for the Dice (D4)."""
     from qsiprep.utils.spaces import parse_space_token
 
-    wf = _build_finalize(tmp_path, ['acpc:res-2mm', token], make_dwiref=make_dwiref)
+    wf = _build_finalize(tmp_path, ['acpc:res-2mm', token], dwiref_level=level)
     (spec,) = parse_space_token(token)
     suffix = f'_{spec.space}_res2mm'
     edges = _edges_into(wf, f'dwi_mask_to_acpc{suffix}')
@@ -495,7 +501,7 @@ def test_dwiref_cannot_merge_distortion_groups(tmp_path):
         )
     message = str(excinfo.value)
     assert 'sub-01' in message
-    assert '--dwiref-definition subject' in message
+    assert '--dwiref-definition session or subject' in message
     assert '--distortion-group-merge none' in message
 
 

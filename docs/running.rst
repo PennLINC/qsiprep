@@ -171,7 +171,7 @@ take space-separated lists.
        anatomical through one T2w rather than through b=0s whose contrast and
        shading can differ between sessions. The T2w only estimates transforms:
        saved images, template QC and reports all show the b=0s (see
-       :ref:`Subject-level DWI reference <dwiref_t2w>`). Groups without a T2w
+       :ref:`Session- and subject-level DWI reference <dwiref_t2w>`). Groups without a T2w
        in DRBUDDI are placed by their b=0, with a warning. Needs DRBUDDI and a
        T2w, so it cannot be combined with ``--ignore t2w``, ``--ignore sdc``,
        ``--sdc-method topup`` or ``--anat-modality none``.
@@ -729,14 +729,16 @@ interpolations to any of them.
 ``dwiref``
   The DWI reference frame that ``--dwiref-definition`` chose (see
   :ref:`dwiref_flags`): each distortion group's own *b*\=0 reference
-  (``space-distortiongroup``) or the subject-level *b*\=0 template
-  (``space-subject``). The DWI is written beside the reference image it was
-  resampled into, and no coregistration to the anatomical is applied. At the
-  distortion-group level each distortion group has its own frame, so their
-  ``dwiref`` outputs cannot be merged: combining ``dwiref`` with
-  ``--distortion-group-merge`` stops the run when an output merges distortion
-  groups. Use ``--dwiref-definition subject`` to give them one shared frame, or
-  ``--distortion-group-merge none`` to keep them apart.
+  (``space-distortiongroup``), the session's *b*\=0 template
+  (``space-session``) or the subject's *b*\=0 template (``space-subject``). The
+  DWI is written beside the reference image it was resampled into, and no
+  coregistration to the anatomical is applied. At the distortion-group level
+  each distortion group has its own frame, so their ``dwiref`` outputs cannot
+  be merged: combining ``dwiref`` with ``--distortion-group-merge`` stops the
+  run when an output merges distortion groups. Use ``--dwiref-definition
+  session`` or ``subject`` to give them one shared frame, or
+  ``--distortion-group-merge none`` to keep them apart. An output never spans
+  sessions, so the session level is enough.
 
 Every DWI grid is axis-aligned and LPS-oriented, even in ``dwiref``, whose
 reference image may be oblique: a space is a coordinate frame, not a voxel
@@ -875,15 +877,20 @@ reference. ``distortion-group`` (the default) registers each distortion
 group's own b=0 reference. ``subject`` first builds one mid-point template
 from every group's reference, registers that once, and has every group
 inherit the result, so that data from different groups end up on exactly the
-same alignment. ``--dwiref-construction-iters`` (at least 2) and
+same alignment. ``session`` does the same within each session: one template
+per session, built from that session's groups and registered to the
+anatomical on its own. Groups from different sessions are then aligned to each
+other only through the anatomical reference, not through a shared DWI
+template. Data without sessions get the ``subject`` reference instead, with a
+warning. ``--dwiref-construction-iters`` (at least 2) and
 ``--dwiref-construction-transform`` (``Rigid``, ``Affine``, ``BSplineSyN`` or
-``SyN``) configure the template build. A subject with a single distortion
-group gets the same ``subject`` outputs: no template is built, and that
-group's reference becomes the subject reference, with an identity transform.
+``SyN``) configure the template build. A subject or session with a single
+distortion group gets the same outputs: no template is built, and that
+group's reference becomes the reference, with an identity transform.
 ``subject`` cannot be combined with ``--subject-anatomical-reference
 sessionwise``, which processes each session on its own and so cannot build a
-reference that spans the subject's sessions. Which transforms are written in
-each case is described in :ref:`transforms`.
+reference that spans the subject's sessions; ``session`` can. Which transforms
+are written in each case is described in :ref:`transforms`.
 
 
 ***********************
