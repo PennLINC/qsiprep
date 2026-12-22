@@ -1,5 +1,42 @@
 # What's New
 
+## 26.3.0 (December 22, 2026)
+
+### 🛠 Breaking Changes
+
+* Stop on the first crash by default by @tsalo in https://github.com/PennLINC/qsiprep/pull/1239
+
+### 🎉 Exciting New Features
+
+* Add MNI152NLin2009cAsym to default output spaces by @tsalo in https://github.com/PennLINC/qsiprep/pull/1217
+* Cut the working-directory size of the resampling and QC stages by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1215
+* Add --force t2w-based-dwiref to place DRBUDDI-corrected groups by their T2w by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1232
+* Reuse sMRIPrep anatomical derivatives with --derivatives by @tsalo in https://github.com/PennLINC/qsiprep/pull/1229
+* Add --dwiref-definition session by @tsalo in https://github.com/PennLINC/qsiprep/pull/1240
+
+### 🐛 Bug Fixes
+
+* Keep merged-series figures in the HTML report by @tsalo in https://github.com/PennLINC/qsiprep/pull/1210
+* Fix dseg ventricle typo by @psadil in https://github.com/PennLINC/qsiprep/pull/1214
+* Restrict the DWI brain mask to the acquired field of view by @tsalo in https://github.com/PennLINC/qsiprep/pull/1233
+* Orient the gradient deviation map with the transforms that resampled the data by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1235
+* Discourage Patch2Self until DIPY releases its fix by @tsalo in https://github.com/PennLINC/qsiprep/pull/1222
+* Write one space-ACPC_desc-preproc_T2w with --anat-modality T2w by @tsalo in https://github.com/PennLINC/qsiprep/pull/1238
+* Plot the acquired b-vectors in the sampling-scheme report by @tsalo in https://github.com/PennLINC/qsiprep/pull/1236
+
+### Other Changes
+
+* Stop reusing stale test images in CircleCI by @tsalo in https://github.com/PennLINC/qsiprep/pull/1219
+* Resample DIFFPREP output once, through its transforms by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1223
+* Use the svht_denoise v0.1.20261202 release by @tsalo in https://github.com/PennLINC/qsiprep/pull/1226
+* Merge T2w images before registering them to the T1w, and resample each into ACPC once by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1228
+* Record the ruff version qsiprep pins in AGENTS.md by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1224
+* Prepare every b=0 registration input the same way by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1237
+* Validate the input dataset with the schema-based BIDS validator by @mattcieslak in https://github.com/PennLINC/qsiprep/pull/1231
+
+**Full Changelog**: https://github.com/PennLINC/qsiprep/compare/26.2.0...26.3.0
+
+
 ## 26.2.0 (November 12, 2026)
 
 ### 🛠 Breaking Changes
