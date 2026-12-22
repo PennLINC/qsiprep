@@ -26,6 +26,7 @@ from ...interfaces.shoreline import (
     SHORELineReport,
     SignalPrediction,
 )
+from .registration import init_registration_input_wf
 from .util import init_dwi_reference_wf
 
 DEFAULT_MEMORY_MIN_GB = 0.01
@@ -126,8 +127,11 @@ def init_dwi_hmc_wf(
     )
     shoreline_model = config.workflow.shoreline_model
     workflow = Workflow(name=name)
-    # Unbiased align the b0s
-    b0_hmc_wf = init_b0_hmc_wf()
+    # Unbiased align the b0s, with the metric restricted to the head around the brain of the
+    # first b=0 (the fixed image of the first round), as the anatomical merge does. No N4:
+    # the b=0 volumes of one run share one receive field.
+    b0_hmc_wf = init_b0_hmc_wf(use_masks=True)
+    b0_mask_wf = init_registration_input_wf(bias_correct=False, name='b0_mask_wf')
     # Tile the transforms so each non-b0 gets the transform from the nearest b0
     match_transforms = pe.Node(MatchTransforms(), name='match_transforms')
     # Make a mask from the output template. It is bias-corrected, so good for masking
@@ -144,6 +148,8 @@ def init_dwi_hmc_wf(
             ('b0_indices', 'b0_indices'),
         ]),
         (inputnode, b0_hmc_wf, [('b0_images', 'inputnode.b0_images')]),
+        (inputnode, b0_mask_wf, [(('b0_images', first_image), 'inputnode.in_file')]),
+        (b0_mask_wf, b0_hmc_wf, [('outputnode.metric_mask', 'inputnode.template_mask')]),
         (b0_hmc_wf, outputnode, [('outputnode.final_template', 'final_template')]),
         (b0_hmc_wf, match_transforms, [
             (('outputnode.forward_transforms', _list_squeeze), 'transforms'),

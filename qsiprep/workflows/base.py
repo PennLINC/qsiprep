@@ -70,10 +70,11 @@ from ..interfaces import (
 from ..interfaces.images import SamplingGrid
 from ..interfaces.itk import InvertITKAffine
 from ..utils.bids import (
+    anatomical_reference_mismatch,
     check_output_names_are_bids_unique,
+    collect_anatomical_derivatives,
     collect_data,
     get_source_file,
-    same_session_images,
 )
 from ..utils.eddy_config import eddy_applies_gre
 from ..utils.misc import dwi_biascorrect_enabled, fix_multi_source_name
@@ -345,11 +346,8 @@ def init_single_subject_wf(subject_id: str, session_ids: list):
     # sync with utils.sdc.t2w_available_for_sdc, which decides whether the consumers of
     # that output get switched on.
     additional_t2ws = 0
-    t2w_anchors = None
     if t2w_sdc_enabled(selection, policy) and subject_data['t2w']:
         additional_t2ws = len(subject_data['t2w'])
-        if config.workflow.anat_modality == 'T1w':
-            t2w_anchors = same_session_images(subject_data['t2w'], subject_data['t1w'])
 
     # Inspect the dwi data and provide advice on pipeline choices
     # provide_processing_advice(subject_data, layout, unringing_method)
@@ -450,6 +448,53 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
     # this is the only scope where they are available -- the anatomical workflows
     # receive counts, not paths. Resolved separately per contrast so a normalized
     # T1w does not silently decide the T2w's fate (or vice versa).
+    precomputed_anat = None
+    if config.execution.derivatives and config.workflow.anat_modality == 'T1w':
+        sessionwise = config.workflow.subject_anatomical_reference == 'sessionwise'
+        precomputed_anat = collect_anatomical_derivatives(
+            config.execution.derivatives,
+            subject_id,
+            anat_images=subject_data['t1w'],
+            session_id=session_ids[0] if (sessionwise and session_ids) else None,
+            contrast='T1w',
+        )
+        if precomputed_anat is None:
+            config.loggers.workflow.warning(
+                'None of the --derivatives datasets has a preprocessed T1w for '
+                f'sub-{subject_id}: running the anatomical preprocessing.'
+            )
+        else:
+            config.loggers.workflow.info(
+                'Using the precomputed T1w reference from derivatives dataset "%s" (%s), '
+                'built with --subject-anatomical-reference %s, with transforms to: %s; '
+                'tissue classes: %s; aseg: %s.',
+                precomputed_anat['dataset'],
+                precomputed_anat['anat_preproc'],
+                precomputed_anat['subject_anatomical_reference'] or '(not recorded)',
+                ', '.join(precomputed_anat['transforms']) or 'no templates',
+                precomputed_anat['anat_dseg'] or 'none, made from the aseg',
+                precomputed_anat['anat_aseg'] or 'none, SynthSeg will run',
+            )
+            if precomputed_anat['dropped_images']:
+                config.loggers.workflow.warning(
+                    'Derivatives dataset "%s" has no from-orig_to-T1w transform for %s, '
+                    'so its T1w reference was computed without them (for example, '
+                    'because their resolution differs from the others): leaving them out.',
+                    precomputed_anat['dataset'],
+                    ', '.join(precomputed_anat['dropped_images']),
+                )
+
+            mismatch = anatomical_reference_mismatch(
+                precomputed_anat,
+                config.workflow.subject_anatomical_reference,
+            )
+            if mismatch:
+                config.loggers.workflow.warning(mismatch)
+    elif config.execution.derivatives:
+        config.loggers.workflow.warning(
+            'Precomputed anatomical derivatives are only used with --anat-modality T1w.'
+        )
+
     anat_preproc_wf = init_anat_preproc_wf(
         num_anat_images=num_anat_images,
         num_additional_t2ws=additional_t2ws,
@@ -458,7 +503,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         acpc_anchor=acpc_anchor,
         do_biascorr=anat_biascorrect_enabled(subject_data.get(info_modality)),
         t2w_do_biascorr=anat_biascorrect_enabled(subject_data.get('t2w')),
-        t2w_anchors=t2w_anchors,
+        precomputed=precomputed_anat,
     )
 
     workflow.connect([
@@ -603,6 +648,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             t1w_source_file=anat_source_file,
             transform=config.workflow.dwiref_construction_transform,
             num_iterations=config.workflow.dwiref_construction_iters,
+            anchored=config.workflow.force_t2w_based_dwiref,
             name='dwiref_wf',
         )
         workflow.connect([
@@ -1097,6 +1143,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 ('outputnode.confounds', 'inputnode.confounds'),
                 ('outputnode.carpetplot_data', 'inputnode.carpetplot_data'),
                 ('outputnode.fieldmap_hz', 'inputnode.fieldmap_hz'),
+                ('outputnode.fieldmap_motion', 'inputnode.fieldmap_motion'),
             ]),
         ])  # fmt:skip
 
@@ -1170,6 +1217,13 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             input_name = f'inputnode.{output_wfname}_b0_template'
             output_name = f'outputnode.{output_wfname}_transform'
 
+            if config.workflow.force_t2w_based_dwiref:
+                workflow.connect([
+                    (dwi_preproc_wf, dwiref_wf, [
+                        ('outputnode.dwiref_anchor_image',
+                         f'inputnode.{output_wfname}_anchor'),
+                    ]),
+                ])  # fmt:skip
             workflow.connect([
                 (dwi_preproc_wf, dwiref_wf, [
                     ('outputnode.b0_ref_image', input_name),
@@ -1229,6 +1283,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             cnr_name = f'inputnode.{output_wfname}_cnr'
             carpetplot_name = f'inputnode.{output_wfname}_carpetplot_data'
             hmc_optimization_name = f'inputnode.{output_wfname}_hmc_optimization_data'
+            fieldmap_motion_name = f'inputnode.{output_wfname}_fieldmap_motion'
             for denoiser_map in written_denoiser_maps():
                 field = denoiser_map.field
                 workflow.connect([
@@ -1261,6 +1316,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                     # forwards hmc_optimization_data when it writes derivatives,
                     # which under a merge it does not.
                     ('outputnode.hmc_optimization_data', hmc_optimization_name),
+                    ('outputnode.fieldmap_motion', fieldmap_motion_name),
                 ]),
             ])  # fmt:skip
 

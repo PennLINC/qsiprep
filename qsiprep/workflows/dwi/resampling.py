@@ -261,6 +261,9 @@ def init_dwi_trans_wf(
                 'sdc_warp_to_template',
                 # TOPUP+DRBUDDI only: DRBUDDI's refinement of the TOPUP field
                 'sdc_refinement_to_template',
+                # ANTs-ordered transforms from the output grid to the motion-,
+                # gradwarp- and SDC-corrected native frame
+                'sdc_warp_transforms',
             ]
         ),
         name='outputnode',
@@ -351,7 +354,10 @@ def init_dwi_trans_wf(
         ]),
         (cnr_tfm, outputnode, [('output_image', 'cnr_map_resampled')]),
         (compose_transforms, scale_dwis, [('transform_lists', 'volume_transforms')]),
-        (compose_transforms, outputnode, [('transform_lists', 'volume_transforms')]),
+        (compose_transforms, outputnode, [
+            ('transform_lists', 'volume_transforms'),
+            ('sdc_warp_transforms', 'sdc_warp_transforms'),
+        ]),
         (inputnode, get_interpolation, [
             ('dwi_files', 'dwi_files'),
             ('output_grid', 'output_grid'),

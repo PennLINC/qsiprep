@@ -211,11 +211,10 @@ The gradient deviation map holds, as nine volumes in row-major order, the
 3x3 matrix ``L`` such that the gradient actually applied at a voxel is
 ``L @ g`` for the nominal vector ``g``. It changes both direction and
 b-value, and downstream tools that accept a gradient deviation file (for
-example DSI Studio) can use it directly. Its orientation into ``ACPC`` space
-comes from a rigid registration TORTOISE estimates itself, recorded in the
-sidecar as ``GradientDeviationOrientation``, which is close to but not the
-same as the coregistration *QSIPrep* applied to the data. It is not written
-for outputs assembled by ``--distortion-group-merge``. Its in-brain
+example DSI Studio) can use it directly. It is placed and rotated with the
+transforms that resampled the data, so it is in the frame of the rotated
+b-vectors; the sidecar's ``GradientDeviationOrientation`` says so. It is not
+written for outputs assembled by ``--distortion-group-merge``. Its in-brain
 summary is in ``desc-image_qc.tsv`` (:ref:`qc_data`).
 
 .. _denoising_maps:
@@ -398,6 +397,11 @@ reference and registered once::
   sub-<label>_from-ACPC_to-subject_mode-image_desc-coreg_xfm.mat
   sub-<label>_desc-templateQC_dwiref.tsv
 
+A reference built from two or more groups is the average of b=0 images that were
+corrected for intensity nonuniformity with N4. The reference of a subject with one
+group, and one built with ``--force t2w-based-dwiref``, come from b=0 images without
+that correction, so their intensities are not comparable with the others.
+
 The per-group ``from-distortiongroup_to-subject`` transform is written only
 when ``--dwiref-construction-transform`` is ``Rigid`` or ``Affine``. The
 nonlinear template builds produce an affine and a warp per group, which do
@@ -500,6 +504,32 @@ The motion summaries are ``mean_fd`` and ``max_fd``, ``max_translation`` and
 ``max_rotation``, and their frame-to-frame maxima ``max_rel_translation``
 and ``max_rel_rotation``. ``t1_dice_distance`` is the Dice distance between
 the DWI brain mask and the anatomical brain mask.
+
+Three columns record how far the head moved between a fieldmap and the DWI. For a GRE
+fieldmap the movement comes from its registration to the b=0 reference. For reverse
+phase-encoded images (an ``epi`` fieldmap or a DWI series), the first b=0 of each is
+registered to the first b=0 of the DWI for this purpose only, with FLIRT when
+``--hmc-method eddy`` is used and with DIPY otherwise. Both are good to a few degrees;
+DIPY can misjudge turns of more than about 30 degrees. The columns are present when
+one of these corrected the distortion and both sides have a b=0, and report the largest
+values when there are several fieldmaps or the output combines several distortion groups:
+
+``fieldmap_rotation_deg``
+    The rotation of the head, in degrees.
+``fieldmap_displacement_mm``
+    The displacement of the head, averaged over the brain, in mm.
+``fieldmap_large_motion``
+    ``True`` when the rotation exceeds 5 degrees or the displacement 10 mm. *QSIPrep*
+    then also writes a warning to its log and to the HTML report. Either the head
+    moved, and the field was measured with the head in another position, or the
+    registration of the fieldmap failed; the distortion correction may be inaccurate
+    in both cases. Check the distortion correction figures in the report.
+
+Small values do not mean that the head moved. The reverse phase-encoded images are compared
+before distortion correction, so their opposite distortions and the error of the registration
+add to the reading: 21 pairs of scans acquired without a known movement read up to 3 degrees
+and 3 mm. GRE fieldmaps are measured differently, so do not compare small values between the
+two kinds of fieldmap.
 
 ``b0_tsnr_median``, ``_mean``, ``_standard_deviation``, ``_p05`` and ``_p95``
 summarize the ``stat-tsnr`` map in the ``ACPC`` brain mask: each voxel's mean

@@ -69,14 +69,10 @@ chosen, the steps are:
    skull-desaturated copy (``desc-unfatsat_T2w``) that DRBUDDI and unpile
    register to.
 
-   A T2w and a T1w from the same session (matched by the ``ses`` entity)
-   share the head position, and the merge has already found where the T1w
-   of that session lies. The registration starts from that T1w's transforms,
-   carried to the T2w reference by the T2w's own merge transform, so it only
-   has to remove the motion between the two scans. When no T2w shares a
-   session with a T1w it starts from an ``antsAI`` rotation search instead.
-   Every session's dMRI uses the same subject-level T2w, sessions without
-   anatomical images included.
+   The registration always starts from an ``antsAI`` rotation search (see
+   :ref:`b0_reg`), because the head can move by a large angle or distance
+   between two scans of one session. Every session's dMRI uses the same
+   subject-level T2w, sessions without anatomical images included.
 
    The run stops with an error if the T2w covers less than 95% of the T1w
    brain mask, or if its own brain mask overlaps the T1w's with a Dice
@@ -132,6 +128,78 @@ images, that space is not exactly aligned with any one of them; the
         acpc_anchor=ACPC_ANCHOR,
     )
 
+
+**********************************
+Precomputed anatomical derivatives
+**********************************
+
+:func:`qsiprep.workflows.anatomical.volume.init_precomputed_anat_wf` and
+:func:`qsiprep.workflows.anatomical.volume.init_precomputed_normalization_wf`
+
+``--derivatives`` points *QSIPrep* at an existing sMRIPrep dataset, or at an
+fMRIPrep dataset, whose anatomical outputs are the same. With
+``--anat-modality T1w``, if a dataset has a ``desc-preproc_T1w`` for the
+participant, *QSIPrep* uses it in place of steps 1-3: its
+``desc-brain_mask`` replaces SynthStrip, and its ``from-orig_to-T1w``
+transforms become the ``from-orig_to-anat`` transforms. The reference keeps
+the derivatives' frame and orientation, so their transforms stay valid for
+it. The derivatives' tissue classes (``dseg``) become the ``dseg``
+derivative, relabeled to *QSIPrep*'s classes (1 CSF, 2 gray matter, 3 white
+matter). If the derivatives include FreeSurfer's ``aseg`` of the reference
+(``desc-aseg_dseg``, which fMRIPrep and sMRIPrep write when they ran
+FreeSurfer), it replaces SynthSeg (step 4), whose labels are the same, as the
+``desc-aseg_dseg`` derivative. Otherwise SynthSeg segments the reference, and
+a ``dseg`` missing from the derivatives is made from its labels.
+
+sMRIPrep writes its registration to each template as an ITK composite of an
+affine followed by a SyN warp
+(``from-T1w_to-<template>_mode-image_xfm.h5`` and its inverse), estimated
+with the same niworkflows interface *QSIPrep* uses. For every template in
+``--output-spaces`` that the derivatives cover:
+
+- If it is the template that anchors AC-PC alignment, the AC-PC transform
+  (step 5) is the rigid component of that composite's affine, extracted as
+  *QSIPrep* does from its own registration, and no registration runs. The
+  composite must hold exactly one affine; *QSIPrep* stops with an error
+  otherwise.
+- The ``from-ACPC_to-<template>`` transform is the derivatives' transform
+  applied after the inverse AC-PC transform, written as one composite, and
+  the ``from-<template>_to-ACPC`` transform is its inverse. Step 6 does not
+  run. The normalization reportlet shows the reference resampled through the
+  composed transform.
+
+Templates the derivatives do not cover are registered as in steps 5 and 6,
+starting from the precomputed reference.
+
+**Which reference is used.** With ``--subject-anatomical-reference
+sessionwise``, a reference from the session being processed is preferred to
+one without a session entity. Otherwise a reference without a session entity
+is used, or else the reference of a session whose T1w images *QSIPrep* is
+processing; a reference from any other session is ignored, and *QSIPrep*
+builds its own.
+
+**Which images it covers.** Each T1w image is matched to its
+``from-orig_to-T1w`` transform. An image without one was left out of the
+derivatives' reference (sMRIPrep drops images whose resolution differs from
+the others), so *QSIPrep* leaves it out too and logs a warning. If the
+derivatives have transforms but none for the selected images, the reference
+was computed from other images and *QSIPrep* stops with an error. An identity
+transform is used only for a single image when the derivatives have no
+``from-orig_to-T1w`` transforms at all.
+
+**How it was built.** *QSIPrep* reuses the precomputed reference however it
+was built, so ``first-lex`` and ``unbiased`` do not change it: its anatomical
+space follows the setting the derivatives were run with. fMRIPrep records
+that setting in ``sub-<label>/log/<run>/fmriprep.toml``
+(``subject_anatomical_reference``, or ``longitudinal`` in older releases).
+*QSIPrep* logs it and warns when it differs from its own
+``--subject-anatomical-reference``. sMRIPrep does not record it, so with
+sMRIPrep derivatives *QSIPrep* warns only when ``unbiased`` was requested, or
+when ``sessionwise`` was requested and the reference has no session entity:
+each session is then processed separately but with the same subject-level
+reference. The T2w images are still merged following *QSIPrep*'s own
+setting, which does not matter, because the T2w reference is then registered
+to the T1w reference.
 
 *******
 Lesions

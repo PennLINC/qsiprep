@@ -50,7 +50,8 @@ Selecting subjects, sessions and files
 ``--participant-label`` and ``--session-label`` take space-separated lists of
 labels, with or without the ``sub-``/``ses-`` prefix. ``--bids-database-dir``
 points PyBIDS at a reusable index, which saves minutes on large datasets, and
-``--skip-bids-validation`` skips the validator.
+``--skip-bids-validation`` skips the check of the dataset with the BIDS
+Validator (:ref:`input_validation`).
 
 ``--bids-filter-file`` restricts which files are read. *QSIPrep* finds its
 inputs with one query per data type::
@@ -78,6 +79,15 @@ of entities is in the `PyBIDS configuration
 <https://github.com/bids-standard/pybids/blob/main/src/bids/layout/config/bids.json>`__.
 If you want some scans combined and others processed separately, run
 *QSIPrep* more than once with different filter files.
+
+``--derivatives`` reuses an anatomical reference computed by sMRIPrep, or by
+the anatomical stage of fMRIPrep. Each dataset is given as ``NAME=PATH`` or a
+bare ``PATH``. With ``--anat-modality T1w``, a participant whose
+``desc-preproc_T1w`` is in one of the datasets skips the merge, N4 and
+SynthStrip, and every template in ``--output-spaces`` that the dataset has
+transforms for skips its registration. The raw T1w images are still read
+from the BIDS dataset, and they name the anatomical derivatives. See
+:ref:`anatomical_methods` for what is reused and what still runs.
 
 
 .. _workflow_scope:
@@ -153,6 +163,18 @@ take space-separated lists.
        SynthStrip mask (its ``--no-csf`` model) that excludes CSF and dura, for
        brains where the default mask is looser than the template's. Saved
        brain masks and everything downstream of them are unaffected.
+   * - ``t2w-based-dwiref``
+     - Where DRBUDDI includes a T2w, place each DWI group by the T2w as
+       DRBUDDI's rigid registration placed it on the corrected b=0, instead of
+       by the b=0 itself, and have DRBUDDI always run its multistart search for
+       that rigid. The subject's sessions then align to each other and to the
+       anatomical through one T2w rather than through b=0s whose contrast and
+       shading can differ between sessions. The T2w only estimates transforms:
+       saved images, template QC and reports all show the b=0s (see
+       :ref:`Subject-level DWI reference <dwiref_t2w>`). Groups without a T2w
+       in DRBUDDI are placed by their b=0, with a warning. Needs DRBUDDI and a
+       T2w, so it cannot be combined with ``--ignore t2w``, ``--ignore sdc``,
+       ``--sdc-method topup`` or ``--anat-modality none``.
 
 
 .. _anatomical_flags:
@@ -248,6 +270,24 @@ stops with an error for any other partial Fourier acquisition.
 ``none`` for prescan-normalized data. ``--no-b0-harmonization`` skips the
 rescaling that matches b=0 intensities across series. ``--b0-threshold``
 (default 100) is the b-value below which a volume counts as b=0.
+
+.. _patch2self_warning:
+
+.. warning::
+   We do not currently recommend ``--denoise-method patch2self``. In DIPY
+   1.10.0 through 1.12.1, Patch2Self writes the wrong data into the last
+   volumes of any series whose number of volumes is not a multiple of 5: the
+   last ``n % 5`` volumes receive the denoised output of other volumes, so a
+   diffusion-weighted volume can end up in a b=0 slot and the reverse. No
+   error is raised. *QSIPrep* 1.0.2 and later are built on one of those DIPY
+   releases; this version prints a warning when ``patch2self`` is selected.
+   Use ``dwidenoise``, ``dwidenoise2`` or ``svht`` instead.
+
+   The bug is fixed in DIPY's development version but not in a release yet.
+   We will recommend ``patch2self`` again as soon as the next DIPY release
+   includes the fix and *QSIPrep* is built on it. See
+   `PennLINC/qsiprep#1213 <https://github.com/PennLINC/qsiprep/issues/1213>`_
+   for details and a short script that reproduces the bug.
 
 With ``part-phase`` data, ``dwidenoise`` and ``dwidenoise2`` denoise the
 complex signal. Whether the complex data are carried into unringing depends
@@ -870,9 +910,10 @@ restarted with the same working directory and picks up where it left off.
 ``--subject-anatomical-reference sessionwise`` and ``root`` otherwise).
 ``--config-file`` loads the settings of a previous run (its ``qsiprep.toml``
 is in the log directory); command-line options override it.
-``--stop-on-first-crash`` stops at the first failed node instead of running
-everything that does not depend on it. ``--resource-monitor`` records
-memory and CPU use per node. ``--notrack`` opts out of usage reporting.
+A run stops at the first failed node (``--stop-on-first-crash``, the default);
+``--no-stop-on-first-crash`` keeps running everything that does not depend on
+it. ``--resource-monitor`` records memory and CPU use per node.
+``--notrack`` opts out of usage reporting.
 ``-v``/``--verbose`` raises the log level; ``-vvv`` is debug. ``--version``
 prints the version and exits.
 

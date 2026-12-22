@@ -52,13 +52,23 @@ wrong local optimum. ``antsAI`` therefore tries a grid of candidate
 orientations (three Euler angles at 20 degree spacing, up to 81 degrees per
 axis) on 4 mm resamples of the two images, refines each briefly, and hands
 the best one to ``antsRegistration`` as the starting transform. The same
-search initializes the T2w-to-T1w registration in the anatomical workflow
-when no T2w shares a session with a T1w, and the alignment of a T2w into
-the b=0 frame before DRBUDDI and unpile.
+search initializes the T2w-to-T1w registration in the anatomical workflow,
+the alignment of a T2w into the b=0 frame before DRBUDDI and unpile, and the
+registrations of the GRE fieldmap and SyN corrections.
 
-With ``--anat-modality none`` the reference is registered to the template
-instead, with a similarity transform in the rotation search since the scale
-is unknown, and only the rigid part of the result is kept.
+The b=0 reference is prepared before it is registered
+(:func:`qsiprep.workflows.dwi.registration.init_registration_input_wf`). It is
+corrected for intensity nonuniformity with ``N4BiasFieldCorrection``, and the
+registration metric is restricted to its SynthStrip brain mask grown by 5 mm,
+which leaves out most of the skull and scalp that the anatomical reference no
+longer has. SynthStrip can cut off part of a strongly turned brain, so it runs
+on a copy turned upright with the result of the rotation search. Only the b=0
+side is masked. The corrected copy is used for registration only: the
+resampled data come from the uncorrected images.
+
+With ``--anat-modality none`` the reference is prepared in the same way and
+registered to the template instead, with a similarity transform in the rotation
+search since the scale is unknown, and only the rigid part of the result is kept.
 
 .. workflow::
     :graph2use: orig
@@ -76,7 +86,10 @@ Subject-level DWI reference
 With ``--dwiref-definition subject``, the references of all the subject's
 distortion groups are first combined into one mid-point template, using the
 transform and number of iterations from ``--dwiref-construction-transform``
-and ``--dwiref-construction-iters``. The starting template is built by
+and ``--dwiref-construction-iters``. Each reference is first corrected with
+``N4BiasFieldCorrection``, and the linear registrations are restricted to the
+first reference's SynthStrip brain mask grown by 5 mm. This mask is made
+without turning the head upright. The starting template is built by
 registering every reference to the first one (with the requested transform for
 ``Rigid`` and ``Affine``, rigidly for ``BSplineSyN`` and ``SyN``) and averaging
 them after resampling each once to their mean position. ``Rigid`` and ``Affine``
@@ -93,6 +106,27 @@ group no template is built: that group's reference is the subject reference,
 reached by an identity transform, and it is registered to the anatomical in
 the same way. Which transforms are written in each case is listed in
 :ref:`transforms`.
+
+.. _dwiref_t2w:
+
+By default, each group's corrected b=0 decides where the group goes: the
+template is built from the b=0s, and the template (or, with
+``--dwiref-definition distortion-group``, each b=0) is registered to the
+anatomical. With ``--force t2w-based-dwiref``, a group whose DRBUDDI correction
+includes a T2w is placed by that T2w instead, as DRBUDDI's rigid registration
+of it to the b=0 placed it (``structural_used.nii``), and DRBUDDI always runs
+its multistart search for that rigid rather than keeping its cross-correlation
+or mutual-information result when the two roughly agree. Every such group then
+brings a copy of the same T2w, so the groups are aligned to each other and to
+the anatomical through the T2w, and differences in b=0 contrast, shading or
+blur between sessions cannot pull them apart.
+
+The T2w is used only to estimate transforms. Every image that is written or
+shown is still DWI data: the subject template that is saved, its ACPC copy,
+the template QC and every registration and distortion-correction report are
+made from the b=0s, moved by the transforms the T2w produced. A b=0 that sits
+badly against the anatomical in those reports therefore shows a real problem
+with the DWI, not with the T2w.
 
 .. workflow::
     :graph2use: orig

@@ -78,6 +78,9 @@ def init_distortion_group_merge_wf(
         One input for each input image. The unit's SHORELine iteration summary
         (``outputnode.hmc_optimization_data`` of its ``dwi_preproc_wf``); only
         consumed when the run writes the ``hmcOptimization`` derivative
+    ``[workflow_name]_fieldmap_motion``
+        One input for each input image. The head movements between the unit's
+        fieldmaps and its DWI, empty without a fieldmap
     ``[workflow_name]_confounds``
         One input for each input image. Path to the confounds files
     ``[workflow_name]_b0_ref``
@@ -168,6 +171,7 @@ def init_distortion_group_merge_wf(
         '_raw_concatenated_image',
         '_confounds',
         '_hmc_optimization_data',
+        '_fieldmap_motion',
         *(
             f'_{denoiser_map.field}{meta}'
             for denoiser_map in DENOISER_MAPS
@@ -201,6 +205,7 @@ def init_distortion_group_merge_wf(
     merge_acquired_bvec = pe.Node(niu.Merge(num_inputs), name='merge_acquired_bvec')
     merge_original_image = pe.Node(niu.Merge(num_inputs), name='merge_original_image')
     merge_b0_refs = pe.Node(niu.Merge(num_inputs), name='merge_b0_refs')
+    merge_fieldmap_motion = pe.Node(niu.Merge(num_inputs), name='merge_fieldmap_motion')
     merge_raw_concatenated_image = pe.Node(
         niu.Merge(num_inputs), name='merge_raw_concatenated_image'
     )
@@ -224,6 +229,9 @@ def init_distortion_group_merge_wf(
                 (input_name + '_raw_concatenated_image', merge_input_name),
             ]),
             (inputnode, merge_b0_refs, [(input_name + '_b0_ref', merge_input_name)]),
+            (inputnode, merge_fieldmap_motion, [
+                (input_name + '_fieldmap_motion', merge_input_name),
+            ]),
             (inputnode, merge_cnrs, [(input_name + '_cnr', merge_input_name)]),
             (inputnode, merge_confounds, [(input_name + '_confounds', merge_input_name)]),
             (inputnode, merge_carpetplot_data, [
@@ -287,7 +295,7 @@ def init_distortion_group_merge_wf(
         run_without_submitting=True,
         mem_gb=DEFAULT_MEMORY_MIN_GB,
     )
-    # Only written when DSI Studio or cs_dmri could not measure a QC stage; see SeriesQC.
+    # Only written when there is something to warn about; see SeriesQC.
     ds_report_qc_warnings = pe.Node(
         DerivativesMaybeDataSink(
             datatype='figures',
@@ -518,6 +526,7 @@ def init_distortion_group_merge_wf(
         (b0_ref_wf, processed_qc_wf, [('outputnode.dwi_mask', 'inputnode.mask_file')]),
         (inputnode, t1_dice_calc, [('t1_mask', 'inputnode.anatomical_mask')]),
         (t1_dice_calc, series_qc, [('outputnode.dice_score', 't1_dice_score')]),
+        (merge_fieldmap_motion, series_qc, [('out', 'fieldmap_motion')]),
         (b0_ref_wf, series_qc, [('outputnode.dwi_mask', 't1_mask_file')]),
         (dwi_derivatives_wf, series_qc, [('tsnr.out_file', 't1_tsnr_file')]),
         (series_qc, ds_series_qc, [('series_qc_file', 'in_file')]),

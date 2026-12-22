@@ -202,6 +202,31 @@ def test_dropping_the_only_stage_resamples_with_an_identity(tmp_path):
     assert (sdc if isinstance(sdc, list) else [sdc]) == ['identity']
 
 
+def test_identity_transforms_survive_the_saved_result(tmp_path):
+    """Test that a downstream node reads ``identity``, not a path to a missing file."""
+    from nipype.pipeline import engine as pe
+    from nipype.pipeline.engine.utils import load_resultfile
+
+    from qsiprep.interfaces.gradients import ComposeTransforms
+
+    dwis, ref, coreg = _identity_inputs(tmp_path)
+    node = pe.Node(
+        ComposeTransforms(
+            dwi_files=dwis,
+            reference_image=ref,
+            hmcsdc_dwi_ref_to_t1w_affine=coreg,
+            drop_stages=['b=0 to T1w'],
+        ),
+        name='compose_transforms',
+        base_dir=str(tmp_path),
+    )
+    node.run()
+    saved = tmp_path / 'compose_transforms' / 'result_compose_transforms.pklz'
+    outputs = load_resultfile(saved).outputs
+    assert outputs.sdc_warp_transforms == 'identity'
+    assert outputs.hmc_corrected_transforms == 'identity'
+
+
 def test_trailing_transform_applies_last(tmp_path):
     """Test that the trailing transform (ACPC to anat) is the last stage applied.
 

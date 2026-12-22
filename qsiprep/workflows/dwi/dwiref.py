@@ -19,7 +19,7 @@ from ...interfaces.images import ExtractWM
 from ...interfaces.template_qc import TemplateQC
 from ...utils.misc import DWI2ANAT_DOF_TO_TRANSFORM
 from .hmc import init_b0_hmc_wf, linear_alignment_workflow
-from .registration import init_b0_to_anat_registration_wf
+from .registration import init_b0_to_anat_registration_wf, init_registration_input_wf
 from .util import _list_squeeze
 
 DEFAULT_MEMORY_MIN_GB = 0.01
@@ -30,6 +30,7 @@ def init_dwiref_wf(
     t1w_source_file,
     transform='BSplineSyN',
     num_iterations=2,
+    anchored=False,
     name='dwiref_wf',
 ):
     """Create an unbiased dwiref for a subject.
@@ -45,6 +46,15 @@ def init_dwiref_wf(
     With a single input no template is built: that b=0 reference is the dwiref,
     and its transform to the dwiref is an identity affine.
 
+    With ``anchored`` (``--force t2w-based-dwiref``) the inputnode also has one
+    ``[workflow_name]_anchor`` input for each input image: the T2w that DRBUDDI
+    placed on that run's b=0 (or the b=0 itself where DRBUDDI had no T2w). The
+    alignment is estimated from the anchors -- the template's transforms and its
+    registration to the anatomical -- but the dwiref, its ACPC copy, the
+    template QC and the registration report are made from the b=0 references,
+    moved by those transforms. Every image this workflow writes or reports is
+    therefore DWI data.
+
     Parameters
     ----------
     inputs_list : list of str
@@ -56,6 +66,8 @@ def init_dwiref_wf(
         be run.
     num_iterations : int, optional
         Number of template-building iterations. Default: 2.
+    anchored : bool, optional
+        Estimate the alignment from ``[workflow_name]_anchor`` inputs.
     name : str, optional
         Name of workflow (default: ``dwiref_wf``)
 
@@ -76,10 +88,15 @@ def init_dwiref_wf(
 
     input_names = [name.replace('-', '_') + '_b0_template' for name in inputs_list]
     output_names = [name.replace('-', '_') + '_transform' for name in inputs_list]
+    # The images the alignment is estimated from
+    anchor_names = (
+        [name.replace('-', '_') + '_anchor' for name in inputs_list] if anchored else input_names
+    )
 
     inputnode = pe.Node(
         niu.IdentityInterface(
             fields=input_names
+            + (anchor_names if anchored else [])
             + [
                 't1_brain',
                 't1_preproc',
@@ -123,6 +140,11 @@ def init_dwiref_wf(
             'as the subject-level reference, with an identity transform, and was '
             'coregistered to the anatomical reference. '
         )
+        if anchored:
+            workflow.__desc__ += (
+                'That coregistration was estimated from the T2-weighted image DRBUDDI '
+                'had placed on the *b*=0 reference. '
+            )
         identity_xfm = pe.Node(
             niu.Function(function=_write_identity_affine, input_names=[]),
             name='identity_xfm',
@@ -131,18 +153,21 @@ def init_dwiref_wf(
             (inputnode, outputnode, [(input_names[0], 'dwiref')]),
             (identity_xfm, outputnode, [('out', output_names[0])]),
         ])  # fmt:skip
-        template_node, template_field = inputnode, input_names[0]
+        estimate_source = (inputnode, anchor_names[0])
+        b0_source = (inputnode, input_names[0])
     else:
-        template_node, template_field = _init_template_construction(
+        estimate_source, b0_source = _init_template_construction(
             workflow,
             inputnode,
             outputnode,
             inputs_list,
             input_names,
+            anchor_names,
             output_names,
             transform,
             num_iterations,
             omp_nthreads,
+            anchored,
         )
         workflow.__desc__ += (
             'The template was coregistered to the anatomical reference once, and every DWI '
@@ -150,7 +175,13 @@ def init_dwiref_wf(
         )
 
     _connect_template_coregistration(
-        workflow, inputnode, outputnode, template_node, template_field, t1w_source_file
+        workflow,
+        inputnode,
+        outputnode,
+        estimate_source,
+        b0_source,
+        t1w_source_file,
+        anchored,
     )
 
     return workflow
@@ -173,25 +204,50 @@ def _init_template_construction(
     outputnode,
     inputs_list,
     input_names,
+    anchor_names,
     output_names,
     transform,
     num_iterations,
     omp_nthreads,
+    anchored,
 ):
     """Build the midpoint template from two or more b=0 references.
 
-    Returns the node and field that hold the template.
+    The template is built from ``anchor_names``, which are ``input_names``
+    unless ``anchored``. With ``anchored`` a second, b=0 template is made by
+    moving each b=0 reference through the transform its anchor received.
+
+    Returns
+    -------
+    estimate_source, b0_source : tuple of (node, field)
+        The template the anatomical registration is estimated from, and the b=0
+        template that is written out and shown (the same one unless ``anchored``).
     """
-    merge_inputs = pe.Node(niu.Merge(len(input_names)), name='merge_inputs')
-    for input_num, input_name in enumerate(input_names):
-        workflow.connect([(inputnode, merge_inputs, [(input_name, f'in{input_num + 1}')])])
+    # Each input is prepared as every b=0 registration's input is: N4 (references from
+    # different runs sit differently in the receive field) and a grown brain mask, of which
+    # the first input's restricts the metric, as in the anatomical merge.
+    workflow.__desc__ += (
+        'Each reference was corrected for intensity nonuniformity with '
+        '`N4BiasFieldCorrection` [@n4] first, and the registrations were restricted to the '
+        'head around the SynthStrip [@synthstrip] brain mask of the first reference. '
+    )
+    merge_inputs = pe.Node(niu.Merge(len(anchor_names)), name='merge_inputs')
+    input_wfs = []
+    for input_num, input_name in enumerate(anchor_names):
+        input_wf = init_registration_input_wf(name=f'template_input_{input_num:02d}_wf')
+        input_wfs.append(input_wf)
+        workflow.connect([
+            (inputnode, input_wf, [(input_name, 'inputnode.in_file')]),
+            (input_wf, merge_inputs, [('outputnode.out_file', f'in{input_num + 1}')]),
+        ])  # fmt:skip
+    first_mask = (input_wfs[0], 'outputnode.metric_mask')
 
     rename_inputs = pe.MapNode(
         niu.Rename(keep_ext=True),
         iterfield=['in_file', 'format_string'],
         name='rename_inputs',
     )
-    rename_inputs.inputs.format_string = input_names
+    rename_inputs.inputs.format_string = anchor_names
     rename_inputs.synchronize = True
     workflow.connect([(merge_inputs, rename_inputs, [('out', 'in_file')])])
 
@@ -226,34 +282,20 @@ def _init_template_construction(
             initialize_com=True,
             boilerplate=False,
             settings='unbiased_template',
+            use_masks=True,
             name='dwiref_linear_template',
         )
         workflow.connect([
             (rename_inputs, linear_template_wf, [('out_file', 'inputnode.b0_images')]),
+            (first_mask[0], linear_template_wf, [(first_mask[1], 'inputnode.template_mask')]),
             (linear_template_wf, split_outputs, [
                 (('outputnode.forward_transforms', _list_squeeze), 'inlist'),
             ]),
-            (linear_template_wf, outputnode, [
-                ('outputnode.final_template', 'dwiref'),
-            ]),
         ])  # fmt:skip
 
-        # Per-input agreement with the template, linear-only: mvtc2 does not
-        # expose the per-input aligned images TemplateQC needs.
-        template_qc = pe.Node(TemplateQC(labels=list(inputs_list)), name='template_qc')
-        workflow.connect([
-            (linear_template_wf, template_qc, [
-                ('outputnode.final_template', 'template'),
-                ('outputnode.aligned_images', 'aligned_images'),
-                (('outputnode.forward_transforms', _list_squeeze), 'transforms'),
-            ]),
-            (template_qc, outputnode, [
-                ('out_file', 'template_qc_file'),
-                ('agreement_map', 'template_agreement_map'),
-            ]),
-        ])  # fmt:skip
-
-        template_node, template_field = linear_template_wf, 'outputnode.final_template'
+        estimate_source = (linear_template_wf, 'outputnode.final_template')
+        transforms_source = (linear_template_wf, ('outputnode.forward_transforms', _list_squeeze))
+        aligned_source = (linear_template_wf, 'outputnode.aligned_images')
     else:
         workflow.__desc__ += (
             'The references were aligned to the template with '
@@ -263,6 +305,7 @@ def _init_template_construction(
         )
         seed_template_wf = linear_alignment_workflow(
             omp_nthreads=omp_nthreads,
+            use_masks=True,
             initialize_com=True,
             settings='unbiased_template',
             seed_from_first=True,
@@ -276,6 +319,8 @@ def _init_template_construction(
                 dimension=3,
                 iteration_limit=num_iterations,
                 transform=transform,
+                # The inputs are already corrected (above), as on the linear path
+                n4_bias_correct=False,
                 **runtime_opts,
             ),
             name='ants_mvtc2',
@@ -283,25 +328,103 @@ def _init_template_construction(
         )
         workflow.connect([
             (rename_inputs, seed_template_wf, [('out_file', 'inputnode.image_paths')]),
+            (first_mask[0], seed_template_wf, [(first_mask[1], 'inputnode.template_mask')]),
             (seed_template_wf, ants_mvtc2, [('outputnode.updated_template', 'initial_template')]),
             (rename_inputs, ants_mvtc2, [('out_file', 'input_images')]),
             (ants_mvtc2, split_outputs, [('forward_transforms', 'inlist')]),
-            (ants_mvtc2, outputnode, [('templates', 'dwiref')]),
         ])  # fmt:skip
 
-        template_node, template_field = ants_mvtc2, 'templates'
+        estimate_source = (ants_mvtc2, 'templates')
+        # Stored as [affine, warp]; ANTs wants the warp listed first
+        transforms_source = (ants_mvtc2, ('forward_transforms', _pairs_in_ants_order))
+        aligned_source = None
 
-    return template_node, template_field
+    if anchored:
+        b0_source, aligned_source = _init_anchored_b0_template(
+            workflow, inputnode, input_names, estimate_source, transforms_source
+        )
+        workflow.__desc__ += (
+            'The template and the transforms were estimated from the T2-weighted images '
+            'DRBUDDI had placed on each *b*=0 reference; the *b*=0 template was the mean '
+            'of the *b*=0 references moved by those transforms. '
+        )
+    else:
+        b0_source = estimate_source
+
+    workflow.connect([(b0_source[0], outputnode, [(b0_source[1], 'dwiref')])])
+
+    if linear_only:
+        # Per-input agreement with the template, linear-only: mvtc2 does not
+        # expose the per-input aligned images TemplateQC needs, and its
+        # transforms are not single affines.
+        template_qc = pe.Node(TemplateQC(labels=list(inputs_list)), name='template_qc')
+        workflow.connect([
+            (b0_source[0], template_qc, [(b0_source[1], 'template')]),
+            (aligned_source[0], template_qc, [(aligned_source[1], 'aligned_images')]),
+            (transforms_source[0], template_qc, [(transforms_source[1], 'transforms')]),
+            (template_qc, outputnode, [
+                ('out_file', 'template_qc_file'),
+                ('agreement_map', 'template_agreement_map'),
+            ]),
+        ])  # fmt:skip
+
+    return estimate_source, b0_source
+
+
+def _pairs_in_ants_order(pairs):
+    """Turn mvtc2's ``[affine, warp]`` pairs into antsApplyTransforms order.
+
+    The pairs are stored by meaning (the resampling interfaces build their own
+    stacks, ``[coreg, warp, affine]``); ``antsApplyTransforms`` applies the last
+    transform listed first, so the warp has to come before the affine.
+    """
+    return [list(pair)[::-1] for pair in pairs]
+
+
+def _init_anchored_b0_template(workflow, inputnode, input_names, anchor_template, transforms):
+    """Move each b=0 reference through its anchor's transform and average them.
+
+    Each run's anchor is on its b=0's frame, so the transform that took the
+    anchor into the template takes the b=0 there too.
+
+    Returns the (node, field) of the b=0 template and of the moved b=0s.
+    """
+    merge_b0s = pe.Node(niu.Merge(len(input_names)), name='merge_b0_refs')
+    for input_num, input_name in enumerate(input_names):
+        workflow.connect([(inputnode, merge_b0s, [(input_name, f'in{input_num + 1}')])])
+
+    b0s_to_template = pe.MapNode(
+        ants.ApplyTransforms(interpolation='LanczosWindowedSinc', float=True),
+        iterfield=['input_image', 'transforms'],
+        name='b0_refs_to_template',
+    )
+    # Normalized like the templates built from b=0s (init_b0_hmc_wf, mvtc2)
+    b0_template = pe.Node(
+        ants.AverageImages(normalize=True, dimension=3), name='b0_template_from_anchors'
+    )
+    workflow.connect([
+        (merge_b0s, b0s_to_template, [('out', 'input_image')]),
+        (anchor_template[0], b0s_to_template, [(anchor_template[1], 'reference_image')]),
+        (transforms[0], b0s_to_template, [(transforms[1], 'transforms')]),
+        (b0s_to_template, b0_template, [('output_image', 'images')]),
+    ])  # fmt:skip
+    return (b0_template, 'output_average_image'), (b0s_to_template, 'output_image')
 
 
 def _connect_template_coregistration(
-    workflow, inputnode, outputnode, template_node, template_field, t1w_source_file
+    workflow, inputnode, outputnode, estimate_source, b0_source, t1w_source_file, anchored
 ):
-    """Register the template to the anatomical once and derive its ACPC products."""
+    """Register the template to the anatomical once and derive its ACPC products.
+
+    The registration is estimated from ``estimate_source``; what is written and
+    shown is ``b0_source``, which is on the same grid and frame (the same image
+    unless ``anchored``).
+    """
     # calculate dwi registration to T1w
     b0_coreg_wf = init_b0_to_anat_registration_wf(
         write_report=True,
         transform_type=DWI2ANAT_DOF_TO_TRANSFORM[config.workflow.dwi2anat_dof],
+        anchored=anchored,
     )
     workflow.connect([
         (inputnode, b0_coreg_wf, [
@@ -310,12 +433,14 @@ def _connect_template_coregistration(
             ('t1_seg', 'inputnode.t1_seg'),
             ('subject_id', 'inputnode.subject_id'),
         ]),
-        (template_node, b0_coreg_wf, [(template_field, 'inputnode.ref_b0_brain')]),
+        (estimate_source[0], b0_coreg_wf, [(estimate_source[1], 'inputnode.ref_b0_brain')]),
         (b0_coreg_wf, outputnode, [
             ('outputnode.itk_b0_to_t1', 'dwiref_to_t1_affine'),
             ('outputnode.itk_t1_to_b0', 't1_to_dwiref_affine'),
         ]),
     ])  # fmt:skip
+    if anchored:
+        workflow.connect([(b0_source[0], b0_coreg_wf, [(b0_source[1], 'inputnode.report_b0')])])
 
     ds_report_imtcoreg = pe.Node(
         DerivativesDataSink(
@@ -340,7 +465,7 @@ def _connect_template_coregistration(
         (inputnode, template_to_acpc, [('t1_brain', 'reference_image')]),
         (b0_coreg_wf, template_to_acpc, [('outputnode.itk_b0_to_t1', 'transforms')]),
         (template_to_acpc, outputnode, [('output_image', 'dwiref_acpc')]),
-        (template_node, template_to_acpc, [(template_field, 'input_image')]),
+        (b0_source[0], template_to_acpc, [(b0_source[1], 'input_image')]),
     ])  # fmt:skip
 
     # White matter contours for the registration reportlet: invert the
@@ -359,7 +484,7 @@ def _connect_template_coregistration(
     workflow.connect([
         (inputnode, seg_to_template, [('t1_seg', 'input_image')]),
         (b0_coreg_wf, seg_to_template, [('outputnode.itk_b0_to_t1', 'transforms')]),
-        (template_node, seg_to_template, [(template_field, 'reference_image')]),
+        (b0_source[0], seg_to_template, [(b0_source[1], 'reference_image')]),
     ])  # fmt:skip
 
     template_wm = pe.Node(ExtractWM(), name='template_wm')

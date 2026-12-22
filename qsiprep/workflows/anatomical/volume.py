@@ -38,11 +38,12 @@ from dataclasses import replace
 from nipype.interfaces import afni, ants, mrtrix3
 from nipype.interfaces import utility as niu
 from nipype.interfaces.ants import BrainExtraction, N4BiasFieldCorrection
-from nipype.interfaces.base import traits
 from nipype.pipeline import engine as pe
 from niworkflows.engine.workflows import LiterateWorkflow as Workflow
 from niworkflows.interfaces.images import TemplateDimensions
+from niworkflows.interfaces.nibabel import ApplyMask
 from niworkflows.interfaces.reportlets.masks import ROIsPlot
+from niworkflows.interfaces.reportlets.registration import SimpleBeforeAfterRPT
 
 from ... import config
 from ...data import load as load_data
@@ -61,7 +62,7 @@ from ...interfaces.freesurfer import (
     SynthSeg,
 )
 from ...interfaces.images import AnatomicalReportlet, SamplingGrid
-from ...interfaces.itk import AffineToRigid, DisassembleTransform
+from ...interfaces.itk import AffineToRigid, AssembleCompositeTransform, DisassembleTransform
 from ...interfaces.niimath import Allineate, SkullStrip
 from ...interfaces.niworkflows import RobustMNINormalizationRPT
 from ...utils.gpu import gpu_enabled
@@ -127,7 +128,7 @@ def init_anat_preproc_wf(
     acpc_anchor,
     do_biascorr=True,
     t2w_do_biascorr=True,
-    t2w_anchors=None,
+    precomputed=None,
     name='anat_preproc_wf',
 ):
     r"""Build a workflow that runs the anatomical preprocessing stages of qsiprep.
@@ -138,6 +139,14 @@ def init_anat_preproc_wf(
      - Skull-stripping and bias correction
      - Tissue segmentation
      - Normalization
+
+    With ``precomputed`` (an sMRIPrep-style anatomical reference, see
+    :func:`~qsiprep.utils.bids.collect_anatomical_derivatives`), the reference,
+    its brain mask and its registrations to templates are taken from the
+    derivatives instead (see :func:`init_precomputed_anat_wf` and
+    :func:`init_precomputed_normalization_wf`), and so are its tissue classes and
+    FreeSurfer aseg when the derivatives have them; otherwise SynthSeg segments
+    it. Templates the derivatives do not cover are registered as usual.
 
     .. workflow::
         :graph2use: orig
@@ -168,10 +177,10 @@ def init_anat_preproc_wf(
         Whether to apply N4 bias correction to the T1w(?) or not. Default is True.
     t2w_do_biascorr : bool, optional
         Whether to apply N4 bias correction to the T2w or not. Default is True.
-    t2w_anchors : list of tuple of str, optional
-        For each additional T2w, the T1w images from its session, which
-        initialize the registration of the T2w reference (see
-        :func:`init_t2w_preproc_wf`).
+    precomputed : dict, optional
+        A precomputed anatomical reference, as returned by
+        :func:`~qsiprep.utils.bids.collect_anatomical_derivatives`. Only with
+        ``--anat-modality T1w``.
     name : str, optional
         Name of workflow (default: ``anat_preproc_wf``)
 
@@ -309,41 +318,77 @@ def init_anat_preproc_wf(
         workflow.add_nodes([inputnode])
         return workflow
 
+    if precomputed and anat_modality != 'T1w':
+        raise ValueError(
+            'A precomputed anatomical reference can only be used with --anat-modality T1w.',
+        )
+
     contrast = anat_modality[:-1]
     desc = """
 
 #### Anatomical data preprocessing
 
 """
-    desc += (
-        f"""\
+    if precomputed:
+        # The derivatives replace the merge, N4 and SynthStrip
+        source = precomputed.get('generated_by') or 'a precomputed anatomical workflow'
+        desc += f"""\
+The preprocessed {contrast}-weighted ({contrast}w) reference and its brain mask were taken from
+existing derivatives computed with *{source}*, and used as the anatomical reference
+throughout preprocessing.
+"""
+    else:
+        desc += (
+            f"""\
 A total of {num_anat_images} {contrast}-weighted ({contrast}w) images were found in the input
 BIDS dataset.
 """
-        if num_anat_images > 1
-        else f"""\
+            if num_anat_images > 1
+            else f"""\
 The {contrast}-weighted ({contrast}w) image was used as the anatomical reference throughout
 preprocessing.
 """
-    )
-    if do_biascorr:
+        )
+
+    if do_biascorr and not precomputed:
         image = 'Each image was' if num_anat_images > 1 else 'It was'
         desc += (
             f'{image} corrected for intensity nonuniformity with `N4BiasFieldCorrection` '
             f'(*ANTs* {ANTS_VERSION}) [@n4]. '
         )
 
-    # Ensure there is 1 and only 1 anatomical reference
-    anat_reference_wf = init_anat_template_wf(num_images=num_anat_images, do_biascorr=do_biascorr)
-
     # Do some padding to prevent memory issues in the synth workflows
     pad_anat_reference_wf = init_dl_prep_wf()
 
-    # Skull strip the anatomical reference
-    synthstrip_anat_wf = init_synthstrip_wf(
-        unfatsat=anat_modality == 'T2w',
-        name='synthstrip_anat_wf',
-    )
+    if precomputed:
+        # One workflow stands in for both the reference and the skull stripping: it
+        # has the output ports of both, so everything downstream connects unchanged.
+        anat_reference_wf = init_precomputed_anat_wf(precomputed)
+        synthstrip_anat_wf = anat_reference_wf
+    else:
+        # Ensure there is 1 and only 1 anatomical reference
+        anat_reference_wf = init_anat_template_wf(
+            num_images=num_anat_images,
+            do_biascorr=do_biascorr,
+        )
+
+        # Skull strip the anatomical reference
+        synthstrip_anat_wf = init_synthstrip_wf(
+            unfatsat=anat_modality == 'T2w',
+            name='synthstrip_anat_wf',
+        )
+        workflow.connect([
+            (pad_anat_reference_wf, synthstrip_anat_wf, [
+                ('outputnode.padded_image', 'inputnode.padded_image'),
+            ]),
+            # The brain is cut from the bias-corrected image. With one image ``template`` is
+            # the conformed image before N4 (with several it is the merge of corrected
+            # images), and every registration that uses ``t1_brain`` would otherwise see the
+            # receive bias.
+            (anat_reference_wf, synthstrip_anat_wf, [
+                ('outputnode.bias_corrected', 'inputnode.original_image'),
+            ]),
+        ])  # fmt:skip
 
     # The mask that restricts the nonlinear registration to the template.
     # May be set to exclude CSF. Only used for normalization.
@@ -375,16 +420,63 @@ preprocessing.
             ]),
         ])  # fmt:skip
 
-    # Segment the anatomical reference
-    synthseg_anat_wf = init_synthseg_wf()
+    # The padded reference feeds SynthStrip and SynthSeg only
+    if not (precomputed or {}).get('anat_aseg') or config.workflow.force_nocsf_synthstrip:
+        workflow.connect([
+            (anat_reference_wf, pad_anat_reference_wf, [
+                ('outputnode.template', 'inputnode.image'),
+            ]),
+        ])  # fmt:skip
+
+    # Segment the anatomical reference, unless the derivatives have a FreeSurfer
+    # aseg of it, which has the labels SynthSeg writes. A tissue-class dseg in the
+    # derivatives is used as the dseg; otherwise the dseg is made from the aseg.
+    precomputed_aseg = (precomputed or {}).get('anat_aseg')
+    precomputed_dseg = (precomputed or {}).get('anat_dseg')
+    if precomputed_aseg:
+        synthseg_anat_wf = anat_reference_wf
+    else:
+        synthseg_anat_wf = init_synthseg_wf()
+        workflow.connect([
+            (pad_anat_reference_wf, synthseg_anat_wf, [
+                ('outputnode.padded_image', 'inputnode.padded_image'),
+            ]),
+            (anat_reference_wf, synthseg_anat_wf, [
+                ('outputnode.template', 'inputnode.original_image'),
+            ]),
+            (synthseg_anat_wf, outputnode, [('outputnode.qc_file', 'segmentation_qc')]),
+        ])  # fmt:skip
 
     # Synthstrip is used a lot elsewhere, so make boilerplate for the anatomy-specific
     # version here. TODO: get version number automatically
-    workflow.__postdesc__ = f"""\
+    if precomputed_aseg and precomputed_dseg:
+        workflow.__postdesc__ = """\
+The tissue-class segmentation and the *FreeSurfer* segmentation were taken from the
+same derivatives. """
+    elif precomputed_aseg:
+        workflow.__postdesc__ = """\
+The tissue-class segmentation was derived from the *FreeSurfer* segmentation in the
+same derivatives. """
+    elif precomputed_dseg:
+        workflow.__postdesc__ = f"""\
+The tissue-class segmentation was taken from the same derivatives, and the image was
+segmented into regions with SynthSeg [@synthseg1; @synthseg2] from *FreeSurfer*
+{FS_VERSION}. """
+    elif precomputed:
+        workflow.__postdesc__ = f"""\
+The image was segmented with SynthSeg [@synthseg1; @synthseg2] from *FreeSurfer*
+{FS_VERSION}. """
+    else:
+        workflow.__postdesc__ = f"""\
 The brain was extracted from the {anat_modality} image with SynthStrip [@synthstrip], and the
 image was segmented with SynthSeg [@synthseg1; @synthseg2], both from *FreeSurfer*
 {FS_VERSION}. """
-    if config.workflow.force_nocsf_synthstrip:
+    if config.workflow.force_nocsf_synthstrip and precomputed:
+        workflow.__postdesc__ += """\
+A brain mask excluding CSF at the brain border (SynthStrip `--no-csf` [@synthstrip])
+was used to restrict any nonlinear registration to a template that was estimated
+here. """
+    elif config.workflow.force_nocsf_synthstrip:
         workflow.__postdesc__ += """\
 A second brain mask excluding CSF at the brain border (SynthStrip `--no-csf`)
 was used to restrict the nonlinear registration to the template. """
@@ -410,12 +502,29 @@ was used to restrict the nonlinear registration to the template. """
     # Perform registrations. This one anchors ACPC alignment: its rigid component
     # becomes acpc_transform/acpc_inv_transform, used throughout for every
     # ACPC-space anatomical output, regardless of which (if any) standard spaces
-    # were requested.
-    anat_normalization_wf = init_anat_normalization_wf(
-        acpc_anchor,
-        has_rois=has_rois,
-        nonlinear=needs_nonlinear,
-    )
+    # were requested. With a precomputed registration to the anchor, the rigid
+    # component comes from that registration's affine instead.
+    precomputed_transforms = (precomputed or {}).get('transforms', {})
+    precomputed_source = (precomputed or {}).get('generated_by')
+    if acpc_anchor.fullname in precomputed_transforms:
+        anat_normalization_wf = init_precomputed_normalization_wf(
+            acpc_anchor,
+            precomputed_transforms[acpc_anchor.fullname],
+            nonlinear=needs_nonlinear,
+            generated_by=precomputed_source,
+        )
+    else:
+        if precomputed:
+            config.loggers.workflow.info(
+                'The precomputed derivatives have no transform to %s, the template that '
+                'anchors AC-PC alignment: registering the precomputed reference to it.',
+                acpc_anchor.fullname,
+            )
+        anat_normalization_wf = init_anat_normalization_wf(
+            acpc_anchor,
+            has_rois=has_rois,
+            nonlinear=needs_nonlinear,
+        )
 
     # One nonlinear normalization per template and cohort, not per requested
     # resolution: a res- label changes only the grid the template was fetched on,
@@ -515,7 +624,33 @@ was used to restrict the nonlinear registration to the template. """
         std_lps_wf = _lps_chain(spec)
 
         norm_wf = registrations.get(spec.fullname)
-        if norm_wf is None:
+        if norm_wf is None and spec.fullname in precomputed_transforms:
+            # The derivatives already registered the reference to this template:
+            # chain that registration after the anchor's ACPC transform.
+            registration_spec = replace(spec, resolution=None)
+            reg_lps_wf = _lps_chain(registration_spec)
+            norm_wf = init_precomputed_normalization_wf(
+                spec,
+                precomputed_transforms[spec.fullname],
+                moving_is_acpc=True,
+                generated_by=precomputed_source,
+                name=f'anat_normalization_{_spec_node_label(registration_spec)}_wf',
+            )
+            registrations[spec.fullname] = norm_wf
+            workflow.connect([
+                (reg_lps_wf, norm_wf, [
+                    ('outputnode.template_lps', 'inputnode.template_image'),
+                    ('outputnode.mask_lps', 'inputnode.template_mask'),
+                ]),
+                (anat_normalization_wf, norm_wf, [
+                    ('outputnode.to_template_rigid_transform', 'inputnode.acpc_transform'),
+                    ('outputnode.from_template_rigid_transform', 'inputnode.acpc_inv_transform'),
+                ]),
+                (rigid_acpc_resample_head, norm_wf, [
+                    ('output_image', 'inputnode.anatomical_reference'),
+                ]),
+            ])  # fmt:skip
+        elif norm_wf is None:
             # Register to the default resolution; a res- label only picks the grid
             registration_spec = replace(spec, resolution=None)
             reg_lps_wf = _lps_chain(registration_spec)
@@ -618,6 +753,31 @@ was used to restrict the nonlinear registration to the template. """
         name='acpc_aseg_to_dseg',
     )
 
+    if precomputed_dseg:
+        rigid_acpc_resample_dseg = pe.Node(
+            ants.ApplyTransforms(
+                input_image_type=0,
+                float=True,
+                interpolation=_label_interpolation(),
+            ),
+            name='rigid_acpc_resample_dseg',
+        )
+        workflow.connect([
+            (anat_reference_wf, rigid_acpc_resample_dseg, [('outputnode.dseg', 'input_image')]),
+            (anchor_lps_wf, rigid_acpc_resample_dseg, [
+                ('outputnode.template_lps', 'reference_image'),
+            ]),
+            (anat_normalization_wf, rigid_acpc_resample_dseg, [
+                ('outputnode.to_template_rigid_transform', 'transforms'),
+            ]),
+            (rigid_acpc_resample_dseg, outputnode, [('output_image', 't1_seg')]),
+        ])  # fmt:skip
+    else:
+        workflow.connect([
+            (rigid_acpc_resample_aseg, acpc_aseg_to_dseg, [('output_image', 'in_file')]),
+            (acpc_aseg_to_dseg, outputnode, [('out_file', 't1_seg')]),
+        ])  # fmt:skip
+
     # What to do about T2ws?
     if anat_modality == 'T2w':
         workflow.connect([
@@ -636,7 +796,6 @@ was used to restrict the nonlinear registration to the template. """
     elif num_additional_t2ws > 0:
         t2w_preproc_wf = init_t2w_preproc_wf(
             num_t2ws=num_additional_t2ws,
-            t2w_anchors=t2w_anchors,
             do_biascorr=t2w_do_biascorr,
             name='t2w_preproc_wf',
         )
@@ -645,13 +804,6 @@ was used to restrict the nonlinear registration to the template. """
                 ('output_image', 'inputnode.t1_brain'),
             ]),
             (rigid_acpc_resample_mask, t2w_preproc_wf, [('output_image', 'inputnode.t1_mask')]),
-            (anat_reference_wf, t2w_preproc_wf, [
-                ('outputnode.valid_list', 'inputnode.anat_valid_list'),
-                ('outputnode.template_transforms', 'inputnode.anat_template_transforms'),
-            ]),
-            (anat_normalization_wf, t2w_preproc_wf, [
-                ('outputnode.to_template_rigid_transform', 'inputnode.acpc_transform'),
-            ]),
             (inputnode, t2w_preproc_wf, [('t2w', 'inputnode.t2w_images')]),
             (t2w_preproc_wf, outputnode, [
                 ('outputnode.t2_preproc', 't2_preproc'),
@@ -668,30 +820,9 @@ was used to restrict the nonlinear registration to the template. """
             (anat_modality.lower(), 'inputnode.images'),
         ]),
 
-        # Make a single anatomical reference. Pad it.
-        (anat_reference_wf, pad_anat_reference_wf, [
-            ('outputnode.template', 'inputnode.image'),
-        ]),
         (anat_reference_wf, outputnode, [
             ('outputnode.template_transforms', 'anat_template_transforms'),
         ]),
-
-        # SynthStrip
-        (pad_anat_reference_wf, synthstrip_anat_wf, [
-            ('outputnode.padded_image', 'inputnode.padded_image'),
-        ]),
-        (anat_reference_wf, synthstrip_anat_wf, [
-            ('outputnode.template', 'inputnode.original_image'),
-        ]),
-
-        # SynthSeg
-        (pad_anat_reference_wf, synthseg_anat_wf, [
-            ('outputnode.padded_image', 'inputnode.padded_image'),
-        ]),
-        (anat_reference_wf, synthseg_anat_wf, [
-            ('outputnode.template', 'inputnode.original_image'),
-        ]),
-        (synthseg_anat_wf, outputnode, [('outputnode.qc_file', 'segmentation_qc')]),
 
         # Make AC-PC transform, do nonlinear registration if requested
         (inputnode, anat_normalization_wf, [('roi', 'inputnode.roi')]),
@@ -753,8 +884,6 @@ was used to restrict the nonlinear registration to the template. """
         (rigid_acpc_resample_mask, outputnode, [('output_image', 't1_mask')]),
         (rigid_acpc_resample_head, outputnode, [('output_image', 't1_preproc')]),
         (rigid_acpc_resample_aseg, outputnode, [('output_image', 't1_aseg')]),
-        (rigid_acpc_resample_aseg, acpc_aseg_to_dseg, [('output_image', 'in_file')]),
-        (acpc_aseg_to_dseg, outputnode, [('out_file', 't1_seg')]),
 
         # Reports
         (outputnode, seg2msks, [('t1_seg', 'in_file')]),
@@ -793,7 +922,9 @@ was used to restrict the nonlinear registration to the template. """
         ]),
     ])  # fmt:skip
     write_native_anat = any(spec.space in NATIVE_FRAMES for spec in output_spaces)
-    if write_native_anat:
+    if write_native_anat and precomputed_dseg:
+        workflow.connect([(anat_reference_wf, outputnode, [('outputnode.dseg', 'anat_dseg')])])
+    elif write_native_anat:
         anat_aseg_to_dseg = pe.Node(
             mrtrix3.LabelConvert(
                 in_lut=in_lut,
@@ -827,14 +958,33 @@ was used to restrict the nonlinear registration to the template. """
         ants.ApplyTransforms(input_image_type=0, float=True, interpolation=_label_interpolation()),
         name='written_acpc_aseg',
     )
-    written_acpc_dseg = pe.Node(
-        mrtrix3.LabelConvert(
-            in_lut=in_lut,
-            in_config=in_config,
-            out_file='acpc_dseg.nii.gz',
-        ),
-        name='written_acpc_dseg',
-    )
+    if precomputed_dseg:
+        written_acpc_dseg = pe.Node(
+            ants.ApplyTransforms(
+                input_image_type=0,
+                float=True,
+                interpolation=_label_interpolation(),
+            ),
+            name='written_acpc_dseg',
+        )
+        written_dseg_port = 'output_image'
+        workflow.connect([
+            (anat_reference_wf, written_acpc_dseg, [('outputnode.dseg', 'input_image')]),
+        ])  # fmt:skip
+    else:
+        written_acpc_dseg = pe.Node(
+            mrtrix3.LabelConvert(
+                in_lut=in_lut,
+                in_config=in_config,
+                out_file='acpc_dseg.nii.gz',
+            ),
+            name='written_acpc_dseg',
+        )
+        written_dseg_port = 'out_file'
+        workflow.connect([
+            (written_acpc_aseg, written_acpc_dseg, [('output_image', 'in_file')]),
+        ])  # fmt:skip
+
     workflow.connect([
         (anchor_lps_wf, acpc_anat_grid, [('outputnode.template_lps', 'fixed_image')]),
         (anat_reference_wf, acpc_anat_grid, [('outputnode.bias_corrected', 'zooms_image')]),
@@ -842,9 +992,12 @@ was used to restrict the nonlinear registration to the template. """
         (anat_reference_wf, written_acpc_preproc, [('outputnode.bias_corrected', 'input_image')]),
         (synthstrip_anat_wf, written_acpc_mask, [('outputnode.brain_mask', 'input_image')]),
         (synthseg_anat_wf, written_acpc_aseg, [('outputnode.aparc_image', 'input_image')]),
-        (written_acpc_aseg, written_acpc_dseg, [('output_image', 'in_file')]),
     ])  # fmt:skip
-    for node in (written_acpc_preproc, written_acpc_mask, written_acpc_aseg):
+    resampled_written = [written_acpc_preproc, written_acpc_mask, written_acpc_aseg]
+    if precomputed_dseg:
+        resampled_written.append(written_acpc_dseg)
+
+    for node in resampled_written:
         workflow.connect([
             (acpc_anat_grid, node, [('out_file', 'reference_image')]),
             (anat_normalization_wf, node, [
@@ -872,7 +1025,7 @@ was used to restrict the nonlinear registration to the template. """
         ]),
         (written_acpc_preproc, anat_derivatives_wf, [('output_image', 'inputnode.t1_preproc')]),
         (written_acpc_mask, anat_derivatives_wf, [('output_image', 'inputnode.t1_mask')]),
-        (written_acpc_dseg, anat_derivatives_wf, [('out_file', 'inputnode.t1_seg')]),
+        (written_acpc_dseg, anat_derivatives_wf, [(written_dseg_port, 'inputnode.t1_seg')]),
         (written_acpc_aseg, anat_derivatives_wf, [('output_image', 'inputnode.t1_aseg')]),
     ])  # fmt:skip
 
@@ -890,15 +1043,8 @@ was used to restrict the nonlinear registration to the template. """
         # is the image DRBUDDI and unpile actually register to. They
         # are different images, so both are written. They exist only in ACPC, so
         # the written copies are moved onto the anatomical-resolution grid as is.
-        written_t2_preproc = pe.Node(
-            ants.ApplyTransforms(
-                input_image_type=0,
-                float=True,
-                interpolation=_resample_interpolation(),
-                transforms=['identity'],
-            ),
-            name='written_t2_preproc',
-        )
+        # With --anat-modality T2w the primary anatomical already is the
+        # space-ACPC_desc-preproc_T2w output, so only t2w_unfatsat is written.
         written_t2w_unfatsat = pe.Node(
             ants.ApplyTransforms(
                 input_image_type=0,
@@ -912,23 +1058,36 @@ was used to restrict the nonlinear registration to the template. """
             (inputnode, anat_derivatives_wf, [('t2w', 'inputnode.t2w_source_files')]),
             # From outputnode, not t2w_preproc_wf: with --anat-modality T2w the
             # T2w is the primary anatomical and t2w_preproc_wf does not exist.
-            (outputnode, written_t2_preproc, [('t2_preproc', 'input_image')]),
             (outputnode, written_t2w_unfatsat, [('t2w_unfatsat', 'input_image')]),
-            (acpc_anat_grid, written_t2_preproc, [('out_file', 'reference_image')]),
             (acpc_anat_grid, written_t2w_unfatsat, [('out_file', 'reference_image')]),
-            (written_t2_preproc, anat_derivatives_wf, [
-                ('output_image', 'inputnode.t2_preproc'),
-            ]),
             (written_t2w_unfatsat, anat_derivatives_wf, [
                 ('output_image', 'inputnode.t2w_unfatsat'),
             ]),
         ])  # fmt:skip
 
+        if anat_modality != 'T2w':
+            written_t2_preproc = pe.Node(
+                ants.ApplyTransforms(
+                    input_image_type=0,
+                    float=True,
+                    interpolation=_resample_interpolation(),
+                    transforms=['identity'],
+                ),
+                name='written_t2_preproc',
+            )
+            workflow.connect([
+                (outputnode, written_t2_preproc, [('t2_preproc', 'input_image')]),
+                (acpc_anat_grid, written_t2_preproc, [('out_file', 'reference_image')]),
+                (written_t2_preproc, anat_derivatives_wf, [
+                    ('output_image', 'inputnode.t2_preproc'),
+                ]),
+            ])  # fmt:skip
+
     workflow.__desc__ = desc
     return workflow
 
 
-def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_preproc_wf'):
+def init_t2w_preproc_wf(num_t2ws, do_biascorr=True, name='t2w_preproc_wf'):
     """Build a workflow that brings the T2w images into ACPC alongside a T1w reference.
 
     DRBUDDI and unpile use the result as their structural target. Several T2ws
@@ -941,13 +1100,9 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
     are averaged there: resampling the merged reference instead would
     interpolate the T2ws a second time.
 
-    A T1w and a T2w acquired in the same session share the head position, and
-    the T1w merge has already found where that session's head is. When a T2w
-    has a T1w from its own session (an anchor), the registration therefore
-    starts from that T1w's transforms into ACPC, carried to the T2w reference
-    by the T2w's own merge transform, so it only has to remove the motion
-    between the two scans. Without an anchor it starts from an ``antsAI``
-    search over rotations.
+    The registration starts from an ``antsAI`` search over rotations, also when a
+    T1w and a T2w come from the same session: the head can move between two scans
+    of a session by more than the registration recovers on its own.
 
     The run stops if the result does not cover the T1w brain (see
     :class:`~qsiprep.interfaces.anatomical.CheckT2wPlacement`).
@@ -958,20 +1113,12 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
 
         from qsiprep.workflows.anatomical.volume import init_t2w_preproc_wf
 
-        wf = init_t2w_preproc_wf(
-            num_t2ws=2,
-            t2w_anchors=[('sub-01_ses-01_T1w.nii.gz',), ()],
-        )
+        wf = init_t2w_preproc_wf(num_t2ws=2)
 
     Parameters
     ----------
     num_t2ws : int
         Number of T2w images.
-    t2w_anchors : list of tuple of str, optional
-        For each T2w, in input order, the T1w images of its session (see
-        :func:`qsiprep.utils.bids.same_session_images`). The first T2w the T2w
-        reference kept that has a T1w the T1w template kept anchors the
-        registration. ``None`` leaves it unanchored.
     do_biascorr : bool, optional
         Whether to apply N4 bias correction to the T2ws. Default is True.
 
@@ -981,11 +1128,6 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
         List of T2w images
     t1_brain, t1_mask
         The skull-stripped ACPC T1w and its brain mask
-    anat_valid_list, anat_template_transforms
-        The T1w images the T1w template kept, and each one's transform from the
-        template, in the same order
-    acpc_transform
-        The transform from ACPC to the T1w template
 
     Outputs
     -------
@@ -997,12 +1139,6 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
         of bias-corrected images.
 
     """
-    if t2w_anchors is None:
-        t2w_anchors = [()] * num_t2ws
-    if len(t2w_anchors) != num_t2ws:
-        raise ValueError(f'Got {len(t2w_anchors)} sets of T2w anchors for {num_t2ws} T2w images')
-    anchored = any(t2w_anchors)
-
     workflow = Workflow(name=name)
     inputnode = pe.Node(
         niu.IdentityInterface(
@@ -1010,9 +1146,6 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
                 't2w_images',
                 't1_brain',
                 't1_mask',
-                'anat_valid_list',
-                'anat_template_transforms',
-                'acpc_transform',
             ]
         ),
         name='inputnode',
@@ -1030,12 +1163,7 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
         f'The T2w {"image" if num_t2ws == 1 else "reference"} was registered to the '
         'AC-PC-aligned T1w reference with an affine transform estimated by `antsRegistration`, '
     )
-    if anchored:
-        workflow.__postdesc__ += (
-            'initialized by the transform of the T1w image from the same session.\n'
-        )
-    else:
-        workflow.__postdesc__ += 'initialized by a global search over rotations with `antsAI`.\n'
+    workflow.__postdesc__ += 'initialized by a global search over rotations with `antsAI`.\n'
 
     synthstrip_anat_wf = init_synthstrip_wf(
         do_padding=True, unfatsat=True, name='synthstrip_anat_wf'
@@ -1047,65 +1175,17 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
         name='t2_brain_to_t1_brain',
         n_procs=config.nipype.omp_nthreads,
     )
-    # The initialization below replaces the center-of-mass one from affine.json,
-    # which the SyN fieldmap workflow still relies on
-    t2_brain_to_t1_brain.inputs.initial_moving_transform_com = traits.Undefined
 
-    if anchored:
-        anchor_transforms = pe.Node(
-            niu.Function(
-                function=_anchor_transforms,
-                input_names=[
-                    't2w_images',
-                    't2w_anchors',
-                    't2w_valid_list',
-                    't2w_template_transforms',
-                    'anat_valid_list',
-                    'anat_template_transforms',
-                ],
-                output_names=['session_transform', 't2w_transform'],
-            ),
-            name='anchor_transforms',
-        )
-        anchor_transforms.inputs.t2w_anchors = [list(anchors) for anchors in t2w_anchors]
-        # antsRegistration applies the first-listed initial transform to an ACPC
-        # point first: ACPC -> T1w template, then T1w template -> session T1w.
-        # The T2w of that session shares the T1w's head position. With several
-        # T2ws the moving image is their merge, so a third transform, inverted,
-        # carries the point on: session T2w -> T2w reference.
-        initial_transforms = pe.Node(
-            niu.Merge(2 if num_t2ws == 1 else 3, ravel_inputs=True), name='initial_transforms'
-        )
-        workflow.connect([
-            (inputnode, anchor_transforms, [
-                ('t2w_images', 't2w_images'),
-                ('anat_valid_list', 'anat_valid_list'),
-                ('anat_template_transforms', 'anat_template_transforms'),
-            ]),
-            (t2w_template_wf, anchor_transforms, [
-                ('outputnode.valid_list', 't2w_valid_list'),
-                ('outputnode.template_transforms', 't2w_template_transforms'),
-            ]),
-            (inputnode, initial_transforms, [('acpc_transform', 'in1')]),
-            (anchor_transforms, initial_transforms, [('session_transform', 'in2')]),
-            (initial_transforms, t2_brain_to_t1_brain, [('out', 'initial_moving_transform')]),
-        ])  # fmt:skip
-        if num_t2ws > 1:
-            t2_brain_to_t1_brain.inputs.invert_initial_moving_transform = [False, False, True]
-            workflow.connect([
-                (anchor_transforms, initial_transforms, [('t2w_transform', 'in3')]),
-            ])  # fmt:skip
-    else:
-        rotation_search_wf = init_rotation_search_wf(transform='Rigid')
-        workflow.connect([
-            (synthstrip_anat_wf, rotation_search_wf, [
-                ('outputnode.brain_image', 'inputnode.moving_image'),
-            ]),
-            (inputnode, rotation_search_wf, [('t1_brain', 'inputnode.fixed_image')]),
-            (rotation_search_wf, t2_brain_to_t1_brain, [
-                ('outputnode.initial_transform', 'initial_moving_transform'),
-            ]),
-        ])  # fmt:skip
+    rotation_search_wf = init_rotation_search_wf(transform='Rigid')
+    workflow.connect([
+        (synthstrip_anat_wf, rotation_search_wf, [
+            ('outputnode.brain_image', 'inputnode.moving_image'),
+        ]),
+        (inputnode, rotation_search_wf, [('t1_brain', 'inputnode.fixed_image')]),
+        (rotation_search_wf, t2_brain_to_t1_brain, [
+            ('outputnode.initial_transform', 'initial_moving_transform'),
+        ]),
+    ])  # fmt:skip
 
     rigid_resample_mask = pe.Node(
         ants.ApplyTransforms(input_image_type=0, float=True, interpolation=_label_interpolation()),
@@ -1115,8 +1195,10 @@ def init_t2w_preproc_wf(num_t2ws, t2w_anchors=None, do_biascorr=True, name='t2w_
 
     workflow.connect([
         (inputnode, t2w_template_wf, [('t2w_images', 'inputnode.images')]),
+        # Bias-corrected for the same reason as the T1w brain; the single-T2w unfatsat image
+        # handed to DRBUDDI and unpile is made from this input too
         (t2w_template_wf, synthstrip_anat_wf, [
-            ('outputnode.template', 'inputnode.original_image'),
+            ('outputnode.bias_corrected', 'inputnode.original_image'),
         ]),
         (synthstrip_anat_wf, t2_brain_to_t1_brain, [('outputnode.brain_image', 'moving_image')]),
         (inputnode, t2_brain_to_t1_brain, [('t1_brain', 'fixed_image')]),
@@ -1207,70 +1289,6 @@ def _pick(in_list, index):
     if isinstance(in_list, str):
         in_list = [in_list]
     return in_list[index]
-
-
-def _session_transform(anchors, valid_list, template_transforms):
-    """Return the transform from the T1w template to the first anchor the template kept."""
-    import os
-
-    # nipype hands a one-item list over as the item itself
-    if isinstance(valid_list, str):
-        valid_list, template_transforms = [valid_list], [template_transforms]
-    kept = [os.path.abspath(path) for path in valid_list]
-    for anchor in anchors:
-        if os.path.abspath(anchor) in kept:
-            transform = template_transforms[kept.index(os.path.abspath(anchor))]
-            return transform[0] if isinstance(transform, list | tuple) else transform
-    raise RuntimeError(
-        'None of the T1w images from this T2w session were kept for the T1w template: '
-        + ', '.join(os.path.basename(anchor) for anchor in anchors)
-    )
-
-
-def _anchor_transforms(
-    t2w_images,
-    t2w_anchors,
-    t2w_valid_list,
-    t2w_template_transforms,
-    anat_valid_list,
-    anat_template_transforms,
-):
-    """Return the transforms that lead from the T1w template to the T2w reference.
-
-    They pass through one session: the first T2w the T2w reference kept whose
-    session has a T1w the T1w template kept. ``session_transform`` goes from the
-    T1w template to that T1w, and ``t2w_transform`` from the T2w reference to
-    that T2w, so it is applied inverted.
-    """
-    import os
-
-    from qsiprep.workflows.anatomical.volume import _session_transform
-
-    # nipype hands a one-item list over as the item itself
-    if isinstance(t2w_images, str):
-        t2w_images = [t2w_images]
-    if isinstance(t2w_valid_list, str):
-        t2w_valid_list, t2w_template_transforms = [t2w_valid_list], [t2w_template_transforms]
-    anchors_of = {
-        os.path.abspath(t2w): anchors for t2w, anchors in zip(t2w_images, t2w_anchors, strict=True)
-    }
-    for t2w, t2w_transform in zip(t2w_valid_list, t2w_template_transforms, strict=True):
-        anchors = anchors_of.get(os.path.abspath(t2w))
-        if not anchors:
-            continue
-        try:
-            session_transform = _session_transform(
-                anchors, anat_valid_list, anat_template_transforms
-            )
-        except RuntimeError:
-            continue
-        if isinstance(t2w_transform, list | tuple):
-            t2w_transform = t2w_transform[0]
-        return session_transform, t2w_transform
-    raise RuntimeError(
-        'No T2w image kept for the T2w reference has a T1w image from its session in the T1w '
-        'template: ' + ', '.join(os.path.basename(t2w) for t2w in t2w_valid_list)
-    )
 
 
 def _dilate_mask(in_file, iterations=8):
@@ -1903,6 +1921,366 @@ with symmetric normalization (SyN) in `antsRegistration` [@ants]. """
     return workflow
 
 
+def init_precomputed_anat_wf(precomputed, name='precomputed_anat_wf') -> Workflow:
+    """Provide a precomputed anatomical reference in place of QSIPrep's own.
+
+    Stands in for both :func:`init_anat_template_wf` and the anatomical
+    :func:`init_synthstrip_wf`, and for :func:`init_synthseg_wf` when the
+    derivatives have a FreeSurfer segmentation: its outputnode has the ports of
+    all three, so it can be connected wherever any of them is. The reference is
+    used as it is, in the frame the derivatives define, so the derivatives'
+    transforms to templates stay valid for it.
+
+    .. workflow::
+        :graph2use: orig
+        :simple_form: yes
+
+        from qsiprep.workflows.anatomical.volume import init_precomputed_anat_wf
+
+        wf = init_precomputed_anat_wf(
+            {
+                'anat_preproc': 'sub-01_desc-preproc_T1w.nii.gz',
+                'anat_mask': 'sub-01_desc-brain_mask.nii.gz',
+                'template_transforms': ['identity.txt'],
+            }
+        )
+
+    Parameters
+    ----------
+    precomputed : dict
+        The precomputed reference, as returned by
+        :func:`~qsiprep.utils.bids.collect_anatomical_derivatives`.
+
+    Inputs
+    ------
+    images
+        The raw anatomical images the reference was computed from
+
+    Outputs
+    -------
+    template, bias_corrected
+        The precomputed reference
+    valid_list
+        The raw anatomical images the derivatives have a transform for
+    template_transforms
+        The transform from each raw image to the reference, in order
+    brain_mask
+        The precomputed brain mask
+    brain_image
+        The reference, masked
+    aparc_image
+        The precomputed FreeSurfer ``aseg`` on the reference's grid, if there is one
+    dseg
+        The precomputed tissue classes, relabeled to *QSIPrep*'s (1 CSF, 2 gray
+        matter, 3 white matter), if there are any
+    """
+    workflow = Workflow(name=name)
+    inputnode = pe.Node(niu.IdentityInterface(fields=['images']), name='inputnode')
+    outputnode = pe.Node(
+        niu.IdentityInterface(
+            fields=[
+                'template',
+                'bias_corrected',
+                'valid_list',
+                'template_transforms',
+                'brain_image',
+                'brain_mask',
+                'aparc_image',
+                'dseg',
+            ]
+        ),
+        name='outputnode',
+    )
+    precomputed_files = pe.Node(
+        niu.IdentityInterface(
+            fields=[
+                'anat_preproc',
+                'anat_mask',
+                'anat_aseg',
+                'anat_dseg',
+                'template_transforms',
+            ],
+        ),
+        name='precomputed_files',
+    )
+    precomputed_files.inputs.anat_preproc = precomputed['anat_preproc']
+    precomputed_files.inputs.anat_mask = precomputed['anat_mask']
+    precomputed_files.inputs.template_transforms = precomputed['template_transforms']
+    if precomputed.get('anat_aseg'):
+        precomputed_files.inputs.anat_aseg = precomputed['anat_aseg']
+        workflow.connect([(precomputed_files, outputnode, [('anat_aseg', 'aparc_image')])])
+
+    if precomputed.get('anat_dseg'):
+        precomputed_files.inputs.anat_dseg = precomputed['anat_dseg']
+        relabel_dseg = pe.Node(
+            niu.Function(function=_relabel_tissue_dseg),
+            name='relabel_dseg',
+        )
+        workflow.connect([
+            (precomputed_files, relabel_dseg, [('anat_dseg', 'in_file')]),
+            (relabel_dseg, outputnode, [('out', 'dseg')]),
+        ])  # fmt:skip
+
+    # The images the derivatives have a transform for, like TemplateDimensions'
+    # valid list: images they dropped (e.g. for their resolution) are left out
+    if precomputed.get('anat_images'):
+        outputnode.inputs.valid_list = precomputed['anat_images']
+        # The parent still connects the raw images; nipype only keeps connected nodes
+        workflow.add_nodes([inputnode])
+    else:
+        workflow.connect([(inputnode, outputnode, [('images', 'valid_list')])])
+
+    apply_mask = pe.Node(ApplyMask(), name='apply_mask')
+    workflow.connect([
+        (precomputed_files, apply_mask, [
+            ('anat_preproc', 'in_file'),
+            ('anat_mask', 'in_mask'),
+        ]),
+        (precomputed_files, outputnode, [
+            ('anat_preproc', 'template'),
+            ('anat_preproc', 'bias_corrected'),
+            ('template_transforms', 'template_transforms'),
+            ('anat_mask', 'brain_mask'),
+        ]),
+        (apply_mask, outputnode, [('out_file', 'brain_image')]),
+    ])  # fmt:skip
+    return workflow
+
+
+def init_precomputed_normalization_wf(
+    spec,
+    transforms,
+    nonlinear=True,
+    moving_is_acpc=False,
+    generated_by=None,
+    name='anat_normalization_wf',
+) -> Workflow:
+    """Derive the ACPC transforms from a precomputed registration to a template.
+
+    A drop-in replacement for :func:`init_anat_normalization_wf`, with the same
+    inputs and outputs, for a template the derivatives already registered the
+    anatomical reference to. sMRIPrep writes that registration as an ITK
+    composite of an affine followed by a SyN warp (the ``precise`` flavor of
+    niworkflows' ``RobustMNINormalization``, which QSIPrep's own registration
+    also uses).
+
+    For the template that anchors AC-PC alignment (``moving_is_acpc=False``),
+    the AC-PC transform is the rigid component of that affine, extracted as
+    QSIPrep does from its own registration. For every template, the transforms
+    between AC-PC space and the template are the precomputed transform chained
+    with the AC-PC rigid transform, written as one composite.
+
+    .. workflow::
+        :graph2use: orig
+        :simple_form: yes
+
+        from qsiprep.utils.spaces import SpaceSpec
+        from qsiprep.workflows.anatomical.volume import init_precomputed_normalization_wf
+
+        wf = init_precomputed_normalization_wf(
+            SpaceSpec(space='MNI152NLin2009cAsym'),
+            {
+                'forward': 'sub-01_from-T1w_to-MNI152NLin2009cAsym_mode-image_xfm.h5',
+                'reverse': 'sub-01_from-MNI152NLin2009cAsym_to-T1w_mode-image_xfm.h5',
+            },
+        )
+
+    Parameters
+    ----------
+    spec : :class:`~qsiprep.utils.spaces.SpaceSpec`
+        The template.
+    transforms : dict
+        The precomputed ``forward`` (anatomical reference to template) and
+        ``reverse`` composite transforms.
+    nonlinear : bool, optional
+        Also produce the transforms between AC-PC space and the template. With
+        ``False`` only the AC-PC transform is produced.
+    moving_is_acpc : bool, optional
+        Take the AC-PC transforms from ``inputnode`` (another template anchors
+        AC-PC alignment) instead of extracting them here.
+    generated_by : str, optional
+        The pipeline that wrote the derivatives, for the boilerplate.
+
+    Inputs
+    ------
+    template_image, template_mask
+        The template and its brain mask, in LPS orientation
+    anatomical_reference
+        The anatomical reference: in its own frame for the anchor, or in AC-PC
+        space with ``moving_is_acpc``. Only used for the report.
+    acpc_transform, acpc_inv_transform
+        The AC-PC transform and its inverse. Only used with ``moving_is_acpc``.
+    brain_mask, nonlinear_brain_mask, roi
+        Unused; present so this workflow connects like
+        :func:`init_anat_normalization_wf`.
+
+    Outputs
+    -------
+    to_template_nonlinear_transform, from_template_nonlinear_transform
+        Composite transforms from AC-PC space to the template and back
+    to_template_rigid_transform, from_template_rigid_transform
+        The AC-PC transform and its inverse (anchor only)
+    to_template_affine_transform
+        The affine component of the precomputed registration (anchor only)
+    out_report
+        Reportlet of the anatomical reference resampled into the template
+    """
+    if moving_is_acpc and not nonlinear:
+        raise ValueError(
+            'moving_is_acpc=True has nothing to do without the nonlinear transforms.',
+        )
+
+    workflow = Workflow(name=name)
+    inputnode = pe.Node(
+        niu.IdentityInterface(
+            fields=[
+                'template_image',
+                'template_mask',
+                'anatomical_reference',
+                'brain_mask',
+                'nonlinear_brain_mask',
+                'roi',
+                'acpc_transform',
+                'acpc_inv_transform',
+            ]
+        ),
+        name='inputnode',
+    )
+    outputnode = pe.Node(
+        niu.IdentityInterface(
+            fields=[
+                'to_template_nonlinear_transform',
+                'to_template_rigid_transform',
+                'to_template_affine_transform',
+                'from_template_nonlinear_transform',
+                'from_template_rigid_transform',
+                'out_report',
+            ]
+        ),
+        name='outputnode',
+    )
+    source = f'*{generated_by}*' if generated_by else 'the precomputed derivatives'
+    precomputed_files = pe.Node(
+        niu.IdentityInterface(fields=['forward', 'reverse']),
+        name='precomputed_files',
+    )
+    precomputed_files.inputs.forward = transforms['forward']
+    precomputed_files.inputs.reverse = transforms['reverse']
+
+    # Both branches feed the AC-PC transforms through this node
+    acpc_buffer = pe.Node(
+        niu.IdentityInterface(fields=['acpc_transform', 'acpc_inv_transform']),
+        name='acpc_buffer',
+    )
+    if moving_is_acpc:
+        desc = ''
+        workflow.connect([
+            (inputnode, acpc_buffer, [
+                ('acpc_transform', 'acpc_transform'),
+                ('acpc_inv_transform', 'acpc_inv_transform'),
+            ]),
+        ])  # fmt:skip
+    else:
+        template_ref = _TEMPLATE_CITATIONS.get(spec.space, '')
+        desc = f"""\
+The anatomical reference was reoriented into AC-PC alignment with the rigid
+(6-degree-of-freedom) component of the affine part of the registration to the
+{spec.fullname} template{template_ref} computed by {source}. """
+        # The AC-PC rigid comes from the composite's affine, so a composite with
+        # more than one affine (or none) is an error rather than a silent choice
+        disassemble_transform = pe.Node(
+            DisassembleTransform(single_affine=True),
+            name='disassemble_transform',
+        )
+        extract_rigid_transform = pe.Node(AffineToRigid(), name='extract_rigid_transform')
+        workflow.connect([
+            (precomputed_files, disassemble_transform, [('forward', 'in_file')]),
+            (disassemble_transform, extract_rigid_transform, [
+                (('out_transforms', _get_affine_component), 'affine_transform'),
+            ]),
+            (disassemble_transform, outputnode, [
+                (('out_transforms', _get_affine_component), 'to_template_affine_transform'),
+            ]),
+            (extract_rigid_transform, acpc_buffer, [
+                ('rigid_transform', 'acpc_transform'),
+                ('rigid_transform_inverse', 'acpc_inv_transform'),
+            ]),
+            (acpc_buffer, outputnode, [
+                ('acpc_transform', 'to_template_rigid_transform'),
+                ('acpc_inv_transform', 'from_template_rigid_transform'),
+            ]),
+        ])  # fmt:skip
+
+    if not nonlinear:
+        # Nothing reads inputnode here, but the parent connects to it like any
+        # normalization workflow, and nipype only keeps nodes that are connected
+        workflow.add_nodes([inputnode])
+        workflow.__desc__ = desc
+        return workflow
+
+    desc += f"""\
+The transforms between AC-PC space and the {spec.fullname} template were obtained by
+composing the AC-PC transform with the nonlinear registration to the template
+computed by {source}. """
+
+    # In antsApplyTransforms order. From AC-PC space to the template: undo the AC-PC
+    # rigid, then the precomputed registration. Back: the precomputed inverse, then
+    # the AC-PC rigid.
+    forward_chain = pe.Node(niu.Merge(2), name='forward_chain')
+    reverse_chain = pe.Node(niu.Merge(2), name='reverse_chain')
+    compose_forward = pe.Node(
+        AssembleCompositeTransform(out_file='to_template_xfm.h5'),
+        name='compose_forward',
+    )
+    compose_reverse = pe.Node(
+        AssembleCompositeTransform(out_file='from_template_xfm.h5'),
+        name='compose_reverse',
+    )
+
+    # The report resamples the reference through the composed transform, so it
+    # shows the transform QSIPrep writes rather than the one it was built from.
+    report_chain = pe.Node(niu.Merge(1 if moving_is_acpc else 2), name='report_chain')
+    resample_report = pe.Node(
+        ants.ApplyTransforms(input_image_type=0, float=True, interpolation='Linear'),
+        name='resample_report',
+    )
+    normalization_report = pe.Node(
+        SimpleBeforeAfterRPT(
+            before_label=config.workflow.anat_modality,
+            after_label=spec.fullname,
+        ),
+        name='normalization_report',
+    )
+    workflow.connect([
+        (precomputed_files, forward_chain, [('forward', 'in1')]),
+        (acpc_buffer, forward_chain, [('acpc_inv_transform', 'in2')]),
+        (acpc_buffer, reverse_chain, [('acpc_transform', 'in1')]),
+        (precomputed_files, reverse_chain, [('reverse', 'in2')]),
+        (forward_chain, compose_forward, [('out', 'transforms')]),
+        (reverse_chain, compose_reverse, [('out', 'transforms')]),
+        (compose_forward, outputnode, [('out_file', 'to_template_nonlinear_transform')]),
+        (compose_reverse, outputnode, [('out_file', 'from_template_nonlinear_transform')]),
+        (compose_forward, report_chain, [('out_file', 'in1')]),
+        (inputnode, resample_report, [
+            ('anatomical_reference', 'input_image'),
+            ('template_image', 'reference_image'),
+        ]),
+        (report_chain, resample_report, [('out', 'transforms')]),
+        (resample_report, normalization_report, [('output_image', 'before')]),
+        (inputnode, normalization_report, [
+            ('template_image', 'after'),
+            ('template_mask', 'wm_seg'),
+        ]),
+        (normalization_report, outputnode, [('out_report', 'out_report')]),
+    ])  # fmt:skip
+    if not moving_is_acpc:
+        # The anchor's reference is in its own frame: into AC-PC space first
+        workflow.connect([(acpc_buffer, report_chain, [('acpc_transform', 'in2')])])
+
+    workflow.__desc__ = desc
+    return workflow
+
+
 def init_dl_prep_wf(name='dl_prep_wf') -> Workflow:
     """Prepare images for use in the FreeSurfer deep learning functions."""
     workflow = Workflow(name=name)
@@ -2281,9 +2659,15 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
         size. An ``anat`` or ``dwiref`` space also writes the anatomical, brain
         mask and dseg once in the anatomical frame, with no ``space-`` entity.
     has_t2w : bool, optional
-        Whether a T2w template and its unfatsat variant are written.
+        Whether a T2w template and its unfatsat variant are written. With
+        ``--anat-modality T2w`` only the unfatsat variant is: the primary
+        anatomical already is ``space-ACPC_desc-preproc_T2w``.
     """
     workflow = Workflow(name='anat_derivatives_wf')
+    # With T2w as the primary anatomical, ds_t1_preproc writes the bias-corrected
+    # T2w reference as space-ACPC_desc-preproc_T2w. A second T2w preproc sink would
+    # resolve to the same path with a different image.
+    write_t2_preproc = has_t2w and config.workflow.anat_modality != 'T2w'
     standard_specs = [spec for spec in output_spaces if spec.is_template]
     write_native_anat = any(spec.space in NATIVE_FRAMES for spec in output_spaces)
 
@@ -2344,18 +2728,6 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
             config.workflow.subject_anatomical_reference == 'sessionwise'
         )
         t2_name.inputs.anatomical_contrast = 'T2w'
-
-        ds_t2_preproc = pe.Node(
-            DerivativesDataSink(
-                compress=True,
-                base_directory=config.execution.output_dir,
-                space='ACPC',
-                desc='preproc',
-                keep_dtype=True,
-            ),
-            name='ds_t2_preproc',
-            run_without_submitting=True,
-        )
 
         ds_t2w_unfatsat = pe.Node(
             DerivativesDataSink(
@@ -2477,10 +2849,25 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
     if has_t2w:
         workflow.connect([
             (inputnode, t2_name, [('t2w_source_files', 'in_files')]),
-            (inputnode, ds_t2_preproc, [('t2_preproc', 'in_file')]),
             (inputnode, ds_t2w_unfatsat, [('t2w_unfatsat', 'in_file')]),
-            (t2_name, ds_t2_preproc, [('out', 'source_file')]),
             (t2_name, ds_t2w_unfatsat, [('out', 'source_file')]),
+        ])  # fmt:skip
+
+    if write_t2_preproc:
+        ds_t2_preproc = pe.Node(
+            DerivativesDataSink(
+                compress=True,
+                base_directory=config.execution.output_dir,
+                space='ACPC',
+                desc='preproc',
+                keep_dtype=True,
+            ),
+            name='ds_t2_preproc',
+            run_without_submitting=True,
+        )
+        workflow.connect([
+            (inputnode, ds_t2_preproc, [('t2_preproc', 'in_file')]),
+            (t2_name, ds_t2_preproc, [('out', 'source_file')]),
         ])  # fmt:skip
 
     if write_native_anat:
@@ -2663,6 +3050,34 @@ def init_anat_derivatives_wf(output_spaces, has_t2w=False) -> Workflow:
             ])  # fmt:skip
 
     return workflow
+
+
+def _relabel_tissue_dseg(in_file, newpath=None):
+    """Relabel an fMRIPrep/sMRIPrep tissue dseg to QSIPrep's classes.
+
+    fMRIPrep and sMRIPrep write 1 for gray matter, 2 for white matter and 3 for
+    CSF; QSIPrep's dseg has 1 for CSF, 2 for gray matter and 3 for white matter.
+    The output goes to ``newpath``, by default the working directory, never next
+    to the input, which is in a derivatives dataset that may be read-only.
+    """
+    import os
+
+    import nibabel as nb
+    import numpy as np
+    from nipype.utils.filemanip import fname_presuffix
+
+    if newpath is None:
+        newpath = os.getcwd()
+
+    img = nb.load(in_file)
+    labels = np.asanyarray(img.dataobj).astype(np.uint8)
+    lut = np.zeros(256, dtype=np.uint8)
+    lut[[1, 2, 3]] = [2, 3, 1]
+    out_file = fname_presuffix(in_file, suffix='_qsiprep', newpath=newpath)
+    out = nb.Nifti1Image(lut[labels], img.affine, img.header)
+    out.set_data_dtype(np.uint8)
+    out.to_filename(out_file)
+    return out_file
 
 
 def _seg2msks(in_file, newpath=None):

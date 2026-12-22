@@ -41,6 +41,14 @@ and the reason. A flagged version prints a ``FLAGGED`` warning with that
 reason. If yours is flagged, upgrade as soon as you can and check whether
 the flaw affects outputs you have already produced.
 
+Versions 1.0.2 through 26.2.0 are flagged because Patch2Self writes the
+wrong data into the last volumes of some series
+(:ref:`details <patch2self_warning>`).
+The flaw is in the DIPY release those versions are built on, so no *QSIPrep*
+release avoids it yet. Runs that use any other ``--denoise-method`` are not
+affected and need no action. We will recommend ``patch2self`` again once the
+next DIPY release includes the fix.
+
 Both checks time out after a second and are skipped silently when the
 network is unavailable.
 
@@ -56,6 +64,28 @@ the traceback. The Nipype tutorial's `Errors and Crashes
 <https://miykael.github.io/nipype_tutorial/notebooks/basic_error_and_crashes.html>`_
 page explains how to read them. Rerunning with the same ``--work-dir`` picks
 up after the last successful node.
+
+
+.. _validation_errors:
+
+**********************
+BIDS validation errors
+**********************
+
+Unless ``--skip-bids-validation`` is given, *QSIPrep* first runs the BIDS
+Validator on the requested participants (:ref:`input_validation`) and prints
+its report. Each issue in the report starts with ``[ERROR]`` or ``[WARNING]``
+and a code, followed by the files it was found in. Warnings do not stop the
+run. Errors stop it before any processing, with the message::
+
+    RuntimeError: The BIDS validator found errors in <bids_dir>; ...
+
+``NOT_INCLUDED`` means that a file's name or location is not part of the BIDS
+specification. Rename the file, or list it in a ``.bidsignore`` file at the top
+of the dataset if it should stay.
+
+If the message instead says that the validator stopped before it finished, the
+validator itself failed and the dataset was not checked.
 
 
 .. _grouping_errors:
@@ -130,6 +160,12 @@ FAQ
   ``--hmc-method shoreline`` is scheduled for removal. ``--hmc-method
   tortoise`` handles the same non-shelled data and also corrects eddy
   currents.
+
+**QSIPrep warned me not to use patch2self.**
+  The DIPY release *QSIPrep* is built on misplaces the last volumes of any
+  series whose number of volumes is not a multiple of 5. Use ``dwidenoise``,
+  ``dwidenoise2`` or ``svht`` until the next DIPY release fixes it
+  (:ref:`details <patch2self_warning>`).
 
 **How do I use the GPU with Apptainer?**
   Add ``--nv`` to the ``apptainer run`` call and pass ``--gpu`` with the tasks

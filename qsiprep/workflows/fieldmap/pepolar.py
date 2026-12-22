@@ -23,6 +23,36 @@ from ...interfaces.nilearn import EnhanceB0
 from ..anatomical import init_synthstrip_wf
 
 
+def pepolar_files_by_polarity(unit):
+    """Split the files of a PEPOLAR unit by phase encoding relative to its first DWI series.
+
+    They can be fieldmaps (``epi``), DWI series of the unit or borrowed ones.
+
+    Returns
+    -------
+    forward, reverse : list of str
+        The files encoded like the first DWI series, DWI series of the unit first, and the
+        files encoded against it. Both are empty for other units.
+    """
+    if not unit.is_pepolar:
+        return [], []
+    signatures = {
+        path: unit.grouping.files[path].signature
+        for path in dict.fromkeys((*unit.dwi_files, *unit.extra_b0))
+    }
+    lead = signatures[unit.dwi_files[0]]
+    return tuple(
+        [
+            path
+            for path, signature in signatures.items()
+            if signature.pe_dir
+            and signature.pe_dir[0] == lead.pe_dir[0]
+            and signature.pe_polarity == polarity
+        ]
+        for polarity in (lead.pe_polarity, -lead.pe_polarity)
+    )
+
+
 def init_prepare_dwi_epi_wf(omp_nthreads, orientation='LPS', name='prepare_epi_wf'):
     """Build a workflow that prepares a 3D b=0 reference for distortion estimation.
 

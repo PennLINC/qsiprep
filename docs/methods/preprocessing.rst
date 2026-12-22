@@ -23,6 +23,8 @@ every output that includes it reuses that result.
    complex signal :footcite:p:`cordero2019complex`, and ``svht_denoise``
    denoises its rotation onto the real axis :footcite:p:`nordic`; either
    removes the noise floor.
+   ``patch2self`` is not recommended until the next DIPY release fixes a bug
+   that misplaces the last volumes of a series (:ref:`details <patch2self_warning>`).
 2. **Gibbs unringing**, off by default: ``mrdegibbs`` :footcite:p:`mrdegibbs`
    for full Fourier acquisitions, TORTOISE's ``rpg`` :footcite:p:`pfgibbs`
    for partial Fourier, or ``svht_denoise``, which covers full Fourier and
@@ -104,7 +106,10 @@ correction.
 
 The voxelwise gradient deviation map (see :ref:`outputs`) is computed
 separately, with ``CreateGradientNonlinearityBMatrix``, and does not depend
-on whether spatial correction was applied.
+on whether spatial correction was applied. The tool is given the transforms
+that resampled the data, from the output grid back to the corrected native
+frame, so each voxel's gradient deviation is evaluated where that tissue sat
+in the scanner and rotated into the frame of the rotated b-vectors.
 
 Known limitations:
 
@@ -112,9 +117,10 @@ Known limitations:
   :ref:`gradient_files`).
 * No gradient deviation map is written for outputs assembled by
   ``--distortion-group-merge``; the spatial correction is still applied.
-* The deviation map is oriented by a rigid registration TORTOISE estimates
-  itself, not by the coregistration *QSIPrep* applied. The two are close but
-  not identical, and this is recorded in the sidecar.
+* The deviation map is rotated by the linear part of the transforms that
+  resampled the data. A nonlinear stage, such as an intramodal template warp,
+  moves where the coefficients are evaluated but does not rotate the map,
+  just as it does not rotate the b-vectors.
 
 
 **********
