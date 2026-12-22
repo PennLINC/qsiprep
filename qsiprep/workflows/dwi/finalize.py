@@ -325,6 +325,8 @@ def init_dwi_finalize_wf(
                 'cnr_map',
                 'bval_files',
                 'bvec_files',
+                # The acquired b-vectors, in the frame of bvec_files.
+                'acquired_bvec_file',
                 'b0_ref_image',
                 'dwiref',
                 'dwiref_wm_seg',
@@ -819,7 +821,7 @@ def init_dwi_finalize_wf(
                     ('outputnode.rotated_bvecs', 'final_bvec_file'),
                 ]),
                 (inputnode, gradient_plot, [
-                    ('bvec_files', 'orig_bvec_files'),
+                    ('acquired_bvec_file', 'orig_bvec_files'),
                     ('bval_files', 'orig_bval_files'),
                     ('original_files', 'source_files'),
                 ]),

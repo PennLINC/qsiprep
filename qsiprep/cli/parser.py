@@ -47,6 +47,7 @@ def _build_parser(**kwargs):
         Action,
         ArgumentDefaultsHelpFormatter,
         ArgumentParser,
+        BooleanOptionalAction,
     )
     from functools import partial
     from pathlib import Path
@@ -219,6 +220,27 @@ def _build_parser(**kwargs):
 
             existing = getattr(namespace, self.dest, None) or []
             setattr(namespace, self.dest, [*existing, *[str(s) for s in specs]])
+
+    class DerivativesAction(Action):
+        """Collect ``--derivatives`` entries as ``{name: path}``.
+
+        Each entry is ``name=path``, or a bare path, which is named after its folder.
+        """
+
+        def __call__(self, parser, namespace, values, option_string=None):
+            datasets = dict(getattr(namespace, self.dest, None) or {})
+            for value in values:
+                name, sep, location = value.partition('=')
+                if not sep:
+                    location = value
+                    name = Path(value).name
+                path = Path(location)
+                if not name or not path.is_dir():
+                    parser.error(f'{option_string}: not a directory: <{location}>.')
+                if name in datasets:
+                    parser.error(f'{option_string}: duplicate derivatives name "{name}".')
+                datasets[name] = path.absolute()
+            setattr(namespace, self.dest, datasets)
 
     def _path_exists(path, parser):
         """Ensure a given path exists."""
@@ -446,6 +468,21 @@ def _build_parser(**kwargs):
             'Path to a PyBIDS database directory, for faster indexing. This is '
             'especially useful for large datasets. The directory is created if it does not '
             'already exist.'
+        ),
+    )
+    g_bids.add_argument(
+        '--derivatives',
+        action=DerivativesAction,
+        nargs='+',
+        metavar='[NAME=]PATH',
+        help=(
+            'One or more derivatives datasets with precomputed results to reuse, each as '
+            'NAME=PATH or a bare PATH (named after its folder). QSIPrep reuses an '
+            'anatomical reference from sMRIPrep, or from the anatomical stage of '
+            'fMRIPrep: the preprocessed T1w, its brain mask, and its transforms to '
+            'template spaces. Bias correction, skull stripping, and the registrations to '
+            'the templates the derivatives already cover are then skipped. Only used with '
+            '--anat-modality T1w.'
         ),
     )
     g_bids.add_argument(
@@ -1161,9 +1198,12 @@ def _build_parser(**kwargs):
     )
     g_exec.add_argument(
         '--stop-on-first-crash',
-        action='store_true',
-        default=False,
-        help='Stop on the first crash, even if a work directory was specified.',
+        action=BooleanOptionalAction,
+        default=True,
+        help=(
+            'Stop at the first node that crashes. With --no-stop-on-first-crash, '
+            'QSIPrep keeps running every node that does not depend on the crashed one.'
+        ),
     )
     g_exec.add_argument(
         '--resource-monitor',

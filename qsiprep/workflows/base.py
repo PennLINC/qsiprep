@@ -70,7 +70,9 @@ from ..interfaces import (
 from ..interfaces.images import SamplingGrid
 from ..interfaces.itk import InvertITKAffine
 from ..utils.bids import (
+    anatomical_reference_mismatch,
     check_output_names_are_bids_unique,
+    collect_anatomical_derivatives,
     collect_data,
     get_source_file,
 )
@@ -666,6 +668,53 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
     # this is the only scope where they are available -- the anatomical workflows
     # receive counts, not paths. Resolved separately per contrast so a normalized
     # T1w does not silently decide the T2w's fate (or vice versa).
+    precomputed_anat = None
+    if config.execution.derivatives and config.workflow.anat_modality == 'T1w':
+        sessionwise = config.workflow.subject_anatomical_reference == 'sessionwise'
+        precomputed_anat = collect_anatomical_derivatives(
+            config.execution.derivatives,
+            subject_id,
+            anat_images=subject_data['t1w'],
+            session_id=session_ids[0] if (sessionwise and session_ids) else None,
+            contrast='T1w',
+        )
+        if precomputed_anat is None:
+            config.loggers.workflow.warning(
+                'None of the --derivatives datasets has a preprocessed T1w for '
+                f'sub-{subject_id}: running the anatomical preprocessing.'
+            )
+        else:
+            config.loggers.workflow.info(
+                'Using the precomputed T1w reference from derivatives dataset "%s" (%s), '
+                'built with --subject-anatomical-reference %s, with transforms to: %s; '
+                'tissue classes: %s; aseg: %s.',
+                precomputed_anat['dataset'],
+                precomputed_anat['anat_preproc'],
+                precomputed_anat['subject_anatomical_reference'] or '(not recorded)',
+                ', '.join(precomputed_anat['transforms']) or 'no templates',
+                precomputed_anat['anat_dseg'] or 'none, made from the aseg',
+                precomputed_anat['anat_aseg'] or 'none, SynthSeg will run',
+            )
+            if precomputed_anat['dropped_images']:
+                config.loggers.workflow.warning(
+                    'Derivatives dataset "%s" has no from-orig_to-T1w transform for %s, '
+                    'so its T1w reference was computed without them (for example, '
+                    'because their resolution differs from the others): leaving them out.',
+                    precomputed_anat['dataset'],
+                    ', '.join(precomputed_anat['dropped_images']),
+                )
+
+            mismatch = anatomical_reference_mismatch(
+                precomputed_anat,
+                config.workflow.subject_anatomical_reference,
+            )
+            if mismatch:
+                config.loggers.workflow.warning(mismatch)
+    elif config.execution.derivatives:
+        config.loggers.workflow.warning(
+            'Precomputed anatomical derivatives are only used with --anat-modality T1w.'
+        )
+
     anat_preproc_wf = init_anat_preproc_wf(
         num_anat_images=num_anat_images,
         num_additional_t2ws=additional_t2ws,
@@ -674,6 +723,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
         acpc_anchor=acpc_anchor,
         do_biascorr=anat_biascorrect_enabled(subject_data.get(info_modality)),
         t2w_do_biascorr=anat_biascorrect_enabled(subject_data.get('t2w')),
+        precomputed=precomputed_anat,
     )
 
     workflow.connect([
@@ -1167,6 +1217,8 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 ('outputnode.cnr_map', 'inputnode.cnr_map'),
                 ('outputnode.bval_files', 'inputnode.bval_files'),
                 ('outputnode.bvec_files', 'inputnode.bvec_files'),
+                ('outputnode.acquired_bvec_file', 'inputnode.acquired_bvec_file'),
+                ('outputnode.original_files', 'inputnode.original_files'),
                 ('outputnode.b0_ref_image', 'inputnode.b0_ref_image'),
                 ('outputnode.dwi_mask', 'inputnode.dwi_mask'),
                 ('outputnode.b0_indices', 'inputnode.b0_indices'),
@@ -1316,6 +1368,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
             bval_name = f'inputnode.{output_wfname}_bval'
             bvec_name = f'inputnode.{output_wfname}_bvec'
             original_bvec_name = f'inputnode.{output_wfname}_original_bvec'
+            acquired_bvec_name = f'inputnode.{output_wfname}_acquired_bvec'
             original_bids_name = f'inputnode.{output_wfname}_original_image'
             raw_concatenated_image_name = f'inputnode.{output_wfname}_raw_concatenated_image'
             confounds_name = f'inputnode.{output_wfname}_confounds'
@@ -1348,6 +1401,7 @@ documentation](https://qsiprep.readthedocs.io/en/latest/methods/index.html \
                 (dwi_preproc_wf, final_merge_wf, [
                     ('outputnode.raw_concatenated', raw_concatenated_image_name),
                     ('outputnode.original_bvecs', original_bvec_name),
+                    ('outputnode.acquired_bvec_file', acquired_bvec_name),
                     ('outputnode.original_files', original_bids_name),
                     ('outputnode.carpetplot_data', carpetplot_name),
                     ('outputnode.confounds', confounds_name),

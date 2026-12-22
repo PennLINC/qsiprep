@@ -685,3 +685,178 @@ def test_two_dwiref_specs_of_one_size_share_a_unit_grid(tmp_path):
         grid = f'output_grid_distortiongroup_1mm_sub_01_{unit}'
         edges = _edges_into(wf, f'dwi_sampling_grids_sub_01_{unit}')
         assert edges == {(grid, 'out_file', 'in1'), (grid, 'out_file', 'in2')}
+
+
+@pytest.mark.parametrize(
+    ('hmc_method', 'sdc_method'),
+    [('eddy', 'topup'), ('tortoise', 'drbuddi'), ('shoreline', 'topup')],
+)
+def test_acquired_bvecs_precede_hmc(
+    tmp_path,
+    monkeypatch,
+    hmc_method,
+    sdc_method,
+):
+    """Test that the acquired b-vectors are the pre-HMC ones, for every backend.
+
+    eddy and DIFFPREP rotate their output b-vectors for head motion, so the
+    backend's bvec_files are not what was acquired (#1230).
+    """
+    from qsiprep.tests.test_workflows_native import SRC, _cfg, _rpe_unit, _StubLayout
+    from qsiprep.workflows.dwi.base import init_dwi_preproc_wf
+
+    monkeypatch.setenv('FSLDIR', '/tmp/fakefsl')
+    cfg = _cfg(hmc_method=hmc_method, sdc_method=sdc_method, layout=_StubLayout())
+    cfg.workflow.anat_modality = 't1w'
+    cfg.workflow.dwi2anat_dof = 6
+    cfg.workflow.hmc_transform = 'Affine'
+    cfg.workflow.diffprep_config = None
+    cfg.workflow.tortoise_gpu_cpu_ratio = None
+    cfg.workflow.gpu = None
+    cfg.workflow.shoreline_model = 'tensor' if hmc_method == 'shoreline' else None
+    cfg.workflow.impute_slice_threshold = 0
+    wf = init_dwi_preproc_wf(
+        _rpe_unit(tmp_path),
+        t2w_sdc=False,
+        output_prefix='sub-01',
+        source_file=SRC,
+    )
+    sources = {dest: (src, source) for src, source, dest in _edges_into(wf, 'outputnode')}
+    assert sources['acquired_bvec_file'] == ('acquired_bvecs', 'bvec_file')
+    pre_hmc = sources['original_bvecs'][0]
+    assert _edges_into(wf, 'acquired_bvecs') == {
+        (pre_hmc, 'outputnode.dwi_file', 'dwi_file'),
+        (pre_hmc, 'outputnode.bvec_file', 'bvec_file'),
+    }
+
+
+def test_gradient_plot_inputs(tmp_path):
+    """Test that the plot's acquired panel and source labels reach it (#1230)."""
+    wf = _build_finalize(tmp_path, ['acpc'])
+    edges = _edges_into(wf, 'gradient_plot')
+    assert ('inputnode', 'acquired_bvec_file', 'orig_bvec_files') in edges
+    assert ('inputnode', 'original_files', 'source_files') in edges
+    assert not {edge for edge in edges if edge[1] == 'bvec_files'}
+
+
+def test_finalize_gets_plot_inputs(tmp_path):
+    """Test that the subject workflow hands finalize the inputs of the sampling scheme.
+
+    Without original_files the plot labeled every volume's phase encoding
+    "unknown" and colored all source files as one (#1230).
+    """
+    from nipype.pipeline.engine import Workflow
+
+    wf = _subject_wf(tmp_path, '--output-spaces', 'acpc')
+
+    def into_finalize(workflow):
+        fields = set()
+        for src, dest, data in workflow._graph.edges(data=True):
+            if isinstance(dest, Workflow) and dest.name.startswith('dwi_finalize'):
+                fields |= {(src.name, source, target) for source, target in data['connect']}
+
+            if isinstance(src, Workflow):
+                fields |= into_finalize(src)
+        return fields
+
+    fields = into_finalize(wf)
+    assert fields, 'no connections into a dwi_finalize workflow were found'
+    for source, target in (
+        ('outputnode.acquired_bvec_file', 'inputnode.acquired_bvec_file'),
+        ('outputnode.original_files', 'inputnode.original_files'),
+    ):
+        assert {(src, s, t) for src, s, t in fields if (s, t) == (source, target)}, target
+
+
+def test_source_files_have_phase_encoding(tmp_path, monkeypatch):
+    """Test that each path original_files will carry has its own phase encoding.
+
+    The merge nodes write original_files from their bids_dwi_files, and the plot
+    looks each one up in source_pe_dirs; a path missing there is labeled
+    "unknown" (#1230).
+    """
+    from qsiprep.interfaces.dwi_merge import MergeDWIs
+    from qsiprep.tests.test_workflows_native import SRC, _cfg, _rpe_unit, _StubLayout
+    from qsiprep.utils.spaces import dwi_specs_of, parse_output_spaces
+    from qsiprep.workflows.dwi.base import init_dwi_preproc_wf
+    from qsiprep.workflows.dwi.finalize import init_dwi_finalize_wf
+
+    monkeypatch.setenv('FSLDIR', '/tmp/fakefsl')
+    cfg = _cfg(hmc_method='eddy', sdc_method='topup', layout=_StubLayout())
+    cfg.workflow.anat_modality = 't1w'
+    cfg.workflow.dwi2anat_dof = 6
+    cfg.workflow.hmc_transform = 'Affine'
+    cfg.workflow.impute_slice_threshold = 0
+    cfg.workflow.output_spaces = ['acpc']
+    cfg.workflow.b1_biascorrect_stage = 'final'
+    cfg.workflow.intramodal_template_iters = 0
+    cfg.execution.output_dir = str(tmp_path / 'out')
+    unit = _rpe_unit(tmp_path)
+
+    preproc = init_dwi_preproc_wf(unit, t2w_sdc=False, output_prefix='sub-01', source_file=SRC)
+    merged_paths = set()
+    for name in preproc.list_node_names():
+        node = preproc.get_node(name)
+        if isinstance(node.interface, MergeDWIs) and node.inputs.bids_dwi_files:
+            merged_paths |= set(node.inputs.bids_dwi_files)
+
+    finalize = init_dwi_finalize_wf(
+        unit=unit,
+        name='dwi_finalize_wf',
+        source_file=SRC,
+        output_prefix='sub-01',
+        dwi_specs=dwi_specs_of(parse_output_spaces(['acpc'])),
+    )
+    pe_dirs = finalize.get_node('gradient_plot').inputs.source_pe_dirs
+
+    assert merged_paths == set(unit.dwi_files)
+    assert {pe_dirs.get(path) for path in merged_paths} == {'j', 'j-'}
+
+
+@pytest.mark.parametrize('strategy', ['concat', 'average'])
+def test_merged_plot_inputs(tmp_path, strategy):
+    """Test that a merged sampling scheme plots the acquired b-vectors (#1230).
+
+    The merger's out_bvec is also bvecs_t1, so plotting it as the acquired panel
+    drew the final b-vectors twice.
+    """
+    from nipype.pipeline.engine import Workflow
+
+    wf = _subject_wf(tmp_path, '--distortion-group-merge', strategy, '--output-spaces', 'acpc')
+
+    def merge_workflows(workflow):
+        found = []
+        for node in workflow._graph.nodes():
+            if isinstance(node, Workflow):
+                if node.get_node('distortion_merger') is not None:
+                    found.append((workflow, node))
+                found += merge_workflows(node)
+        return found
+
+    plotted = 0
+    for parent, merge_wf in merge_workflows(wf):
+        into_merge = {
+            target
+            for _, _, data in parent._graph.in_edges(merge_wf, data=True)
+            for source, target in data['connect']
+            if source == 'outputnode.acquired_bvec_file'
+        }
+        fields = merge_wf.get_node('inputnode').inputs.copyable_trait_names()
+        # Every merged unit hands over its acquired b-vectors.
+        assert into_merge
+        assert into_merge == {
+            f'inputnode.{field}' for field in fields if field.endswith('_acquired_bvec')
+        }
+
+        if merge_wf.get_node('gradient_plot') is None:
+            continue
+        plotted += 1
+        edges = _edges_into(merge_wf, 'gradient_plot')
+        assert ('distortion_merger', 'acquired_bvec', 'orig_bvec_files') in edges
+        assert ('distortion_merger', 'acquired_original_images', 'source_files') in edges
+        assert ('merge_acquired_bvec', 'out', 'acquired_bvec_files') in _edges_into(
+            merge_wf,
+            'distortion_merger',
+        )
+
+    assert plotted

@@ -67,6 +67,9 @@ def init_distortion_group_merge_wf(
         One input for each input image. path to the corresponding final bvec file
     ``[workflow_name]_original_bvec...``
         One input for each input image. Path to the original bvec file
+    ``[workflow_name]_acquired_bvec...``
+        One input for each input image. The acquired (pre-HMC) b-vectors in the
+        LPS+ world frame of the final ones, for the sampling-scheme report
     ``[workflow_name]_original_image...``
         One input for each input image. Path to the original dwi file
     ``[workflow_name]_raw_concatenated_image``
@@ -160,6 +163,7 @@ def init_distortion_group_merge_wf(
         '_bval',
         '_bvec',
         '_original_bvec',
+        '_acquired_bvec',
         '_b0_ref',
         '_cnr',
         '_carpetplot_data',
@@ -198,6 +202,7 @@ def init_distortion_group_merge_wf(
     merge_bval = pe.Node(niu.Merge(num_inputs), name='merge_bval')
     merge_bvec = pe.Node(niu.Merge(num_inputs), name='merge_bvec')
     merge_original_bvec = pe.Node(niu.Merge(num_inputs), name='merge_original_bvec')
+    merge_acquired_bvec = pe.Node(niu.Merge(num_inputs), name='merge_acquired_bvec')
     merge_original_image = pe.Node(niu.Merge(num_inputs), name='merge_original_image')
     merge_b0_refs = pe.Node(niu.Merge(num_inputs), name='merge_b0_refs')
     merge_fieldmap_motion = pe.Node(niu.Merge(num_inputs), name='merge_fieldmap_motion')
@@ -216,6 +221,7 @@ def init_distortion_group_merge_wf(
             (inputnode, merge_bval, [(input_name + '_bval', merge_input_name)]),
             (inputnode, merge_bvec, [(input_name + '_bvec', merge_input_name)]),
             (inputnode, merge_original_bvec, [(input_name + '_original_bvec', merge_input_name)]),
+            (inputnode, merge_acquired_bvec, [(input_name + '_acquired_bvec', merge_input_name)]),
             (inputnode, merge_original_image, [
                 (input_name + '_original_image', merge_input_name),
             ]),
@@ -257,6 +263,7 @@ def init_distortion_group_merge_wf(
         (merge_bval, distortion_merger, [('out', 'bval_files')]),
         (merge_bvec, distortion_merger, [('out', 'bvec_files')]),
         (merge_original_bvec, distortion_merger, [('out', 'original_bvec_files')]),
+        (merge_acquired_bvec, distortion_merger, [('out', 'acquired_bvec_files')]),
         (merge_original_image, distortion_merger, [('out', 'bids_dwi_files')]),
         (merge_raw_concatenated_image, distortion_merger, [('out', 'raw_concatenated_files')]),
         (merge_b0_refs, distortion_merger, [('out', 'b0_refs')]),
@@ -329,10 +336,12 @@ def init_distortion_group_merge_wf(
         )
         workflow.connect([
             (outputnode, gradient_plot, [('bvecs_t1', 'final_bvec_file')]),
+            # out_bvec is bvecs_t1, the final b-vectors: the acquired panel takes
+            # the pre-HMC ones, aligned with the merged volumes (#1230).
             (distortion_merger, gradient_plot, [
-                ('out_bvec', 'orig_bvec_files'),
+                ('acquired_bvec', 'orig_bvec_files'),
                 ('out_bval', 'orig_bval_files'),
-                ('original_images', 'source_files'),
+                ('acquired_original_images', 'source_files'),
             ]),
             (gradient_plot, ds_report_gradients, [('plot_file', 'in_file')]),
         ])  # fmt:skip
