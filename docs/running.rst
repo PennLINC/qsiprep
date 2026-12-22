@@ -910,9 +910,10 @@ restarted with the same working directory and picks up where it left off.
 ``--subject-anatomical-reference sessionwise`` and ``root`` otherwise).
 ``--config-file`` loads the settings of a previous run (its ``qsiprep.toml``
 is in the log directory); command-line options override it.
-``--stop-on-first-crash`` stops at the first failed node instead of running
-everything that does not depend on it. ``--resource-monitor`` records
-memory and CPU use per node. ``--notrack`` opts out of usage reporting.
+A run stops at the first failed node (``--stop-on-first-crash``, the default);
+``--no-stop-on-first-crash`` keeps running everything that does not depend on
+it. ``--resource-monitor`` records memory and CPU use per node.
+``--notrack`` opts out of usage reporting.
 ``-v``/``--verbose`` raises the log level; ``-vvv`` is debug. ``--version``
 prints the version and exits.
 
